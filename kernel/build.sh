@@ -23,8 +23,9 @@ key() {
 }
 
 in_container() {
-  local image=php-linux-kernel-build
-  docker build --quiet --tag "$image" - <Dockerfile >/dev/null
+  local image
+  # 別の worktree のビルドと取り違えないように、タグではなく ID で動かす
+  image=$(docker build --quiet - <Dockerfile)
   docker run --rm --init --user "$(id -u):$(id -g)" \
     --volume "$PWD:/kernel" --workdir /kernel \
     --env JOBS="${JOBS:-4}" --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 \

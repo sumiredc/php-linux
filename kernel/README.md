@@ -40,3 +40,8 @@ kernel/build.sh check   # 出力の検査と、SHA-256 の不一致などのテ�
 ```sh
 gh workflow run ci.yml --ref main
 ```
+
+## 補足
+
+- wasm2c 付属のランタイム (`wasm-rt*`) は含まない。ただし、wasm2c が変換結果に書き出す補助コード (Apache-2.0) は `libkernel.a` に入る。バイナリを配る前に扱いを確認する (PRD §2.4)。
+- ビルド用コンテナの gcc などは版を固定していない。更新しても `key` は変わらないため、取り込むときは `main` で workflow を手動で動かす。
