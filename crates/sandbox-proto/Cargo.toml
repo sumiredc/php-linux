@@ -1,0 +1,9 @@
+[package]
+name = "sandbox-proto"
+description = "sandbox-ffi とワーカーの間のプロトコル定義"
+license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
