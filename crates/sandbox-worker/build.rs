@@ -79,6 +79,9 @@ fn build_fixture(kernel: &Path) {
         // kernel/compile.sh と同じ指定
         .flag("-fstack-clash-protection")
         .flag("--param=stack-clash-protection-guard-size=12")
+        // Ubuntu の gcc は既定で有効にし、aarch64 ではリンクに ld.so の記号が必要になる。
+        // カーネルを作る Debian の gcc に合わせて外す
+        .flag("-fno-stack-protector")
         .compile("fixture");
     println!(
         "cargo::rustc-link-arg-tests={}/libfixture.a",
