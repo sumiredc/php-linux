@@ -313,11 +313,14 @@ mod linked {
         assert!(start_time.elapsed() < TIMEOUT / 2);
         assert!(alive(&pid));
 
-        // 少しずつ書き続けると終了状態は届かないが、呼ぶ側は期限でやめられ、VM も使える
+        // 少しずつ書き続けると終了状態は普通届かないが、呼ぶ側は期限でやめられ、VM も使える。
+        // ホストが 50 ms 以上止まると、出力が途切れたとみなされて届くこともある
         let script = "while :; do echo; done & exit 0";
         let mut session = start(&machine, command(&["sh", "-c", script]));
         let deadline = Instant::now() + Duration::from_millis(500);
-        assert!(drive(&mut session, b"", deadline).is_none());
+        if let Some(output) = drive(&mut session, b"", deadline) {
+            assert_eq!(output.end, SUCCESS);
+        }
         assert!(Instant::now() < deadline + Duration::from_secs(5));
         drop(session);
         assert!(alive(&pid));
