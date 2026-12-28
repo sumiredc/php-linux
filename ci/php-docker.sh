@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 # PHP の検査を Docker の中で動かす。CI と手元の両方で使う。
-# 引数を渡すと、検査の代わりにそのコマンドを動かす (例: ci/php-docker.sh composer update)。
+#   ci/php-docker.sh       .so を使わない検査
+#   ci/php-docker.sh --vm  lib/ の .so で、本物の VM を動かすテスト。先に ci/ffi.sh を実行しておく
+# 続けて引数を渡すと、検査の代わりにそのコマンドを動かす (例: ci/php-docker.sh composer update)。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-image=php-linux-ci:php-8.3
+name=php
+if [[ ${1-} == --vm ]]; then
+  name=php-vm
+  shift
+fi
+image=php-linux-ci:$name-8.3
 
-docker build --quiet --tag "$image" - <ci/php.Dockerfile
+docker build --quiet --tag "$image" - <"ci/$name.Dockerfile"
 
+# lib/ のヘッダーには .so の絶対パスが入るため、コンテナの中でも同じ場所に置く
 docker run --rm --init \
   --user "$(id -u):$(id -g)" \
-  --volume "$PWD:/work" --workdir /work \
+  --volume "$PWD:$PWD" --workdir "$PWD" \
   --env HOME=/tmp \
-  "$image" "${@:-ci/php.sh}"
+  "$image" "${@:-ci/$name.sh}"

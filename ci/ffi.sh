@@ -27,3 +27,6 @@ for name in 'a b' 日本語 'a"b' $'a\n'; do
   done
   [[ -z $(ls -A "$dir/$name") ]]
 done
+
+# この後の PHP のテスト (ci/php-vm.sh) で使う
+./install.sh lib

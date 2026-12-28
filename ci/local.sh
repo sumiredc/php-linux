@@ -14,7 +14,7 @@ in_rust_container() { # シェルのコマンド
   # CI と同じく毎回まっさらな状態からビルドする。ホストの target/ とも混ざらない
   docker run --rm --init \
     --user "$(id -u):$(id -g)" \
-    --volume "$PWD:/work" --workdir /work \
+    --volume "$PWD:$PWD" --workdir "$PWD" \
     --env CARGO_TARGET_DIR=/tmp/target \
     --env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
     "$image" sh -ec "$1"
@@ -25,12 +25,13 @@ case ${1-light} in
     in_rust_container 'ci/selftest.sh; ci/rust.sh'
     ci/php-docker.sh
     ;;
-  # ci/kernel.sh と同じ順番。道具が違うため、2 つのコンテナに分ける
+  # ci/kernel.sh と同じ順番。道具が違うため、コンテナを分ける
   kernel)
     kernel/build.sh
     kernel/build.sh check
     images/fetch.sh
     in_rust_container 'ci/worker.sh; ci/ffi.sh'
+    ci/php-docker.sh --vm
     ;;
   *)
     sed -n '2,4s/^# //p' "$0" >&2

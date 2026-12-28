@@ -9,3 +9,4 @@ kernel/test.sh
 images/fetch.sh
 ci/worker.sh
 ci/ffi.sh
+ci/php-docker.sh --vm
