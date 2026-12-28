@@ -32,13 +32,17 @@ base=$(git rev-parse HEAD)
 
 all=$(cd "$ci/areas" && printf '%s\n' * | jq -Rsc 'split("\n")[:-1]')
 
-has_rust() { # パス
+areas_for() { # パス
   git checkout -q --detach "$base"
   mkdir -p "$(dirname "$1")"
   echo changed >"$1"
   git add .
   git commit -qm change
-  "$ci/detect.sh" "$base" | jq 'any(. == "rust")'
+  "$ci/detect.sh" "$base"
+}
+
+has_rust() { # パス
+  areas_for "$1" | jq 'any(. == "rust")'
 }
 
 check '文書だけ' '[]' "$(has_rust README.md >/dev/null; "$ci/detect.sh" "$base")"
@@ -47,6 +51,10 @@ check 'crate' true "$(has_rust crates/a/src/lib.rs)"
 check '日本語のパス' true "$(has_rust crates/a/日本語.rs)"
 check 'Cargo.lock' true "$(has_rust Cargo.lock)"
 check 'ツールチェーン' true "$(has_rust rust-toolchain.toml)"
+check 'PHP だけ' '["php"]' "$(areas_for php/src/Config.php)"
+check 'composer.lock' '["php"]' "$(areas_for composer.lock)"
+check 'PHP の検査の設定' '["php"]' "$(areas_for phpstan.neon)"
+check 'crate だけなら PHP は対象外' false "$(areas_for crates/a/src/lib.rs | jq 'any(. == "php")')"
 check 'workflow' "$all" "$(has_rust .github/workflows/ci.yml >/dev/null; "$ci/detect.sh" "$base")"
 check 'ci' "$all" "$(has_rust ci/rust.sh >/dev/null; "$ci/detect.sh" "$base")"
 

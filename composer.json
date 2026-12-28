@@ -1,0 +1,31 @@
+{
+    "name": "sumiredc/php-linux",
+    "description": "PHP から FFI で使う、Linux サンドボックスのエンジン",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.3",
+        "ext-ffi": "*"
+    },
+    "require-dev": {
+        "laravel/pint": "^1.33",
+        "phpstan/phpstan": "^2.4",
+        "phpunit/phpunit": "^12.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "PhpLinux\\": "php/src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "PhpLinux\\Tests\\": "php/tests/"
+        }
+    },
+    "config": {
+        "platform": {
+            "php": "8.3.0"
+        },
+        "sort-packages": true
+    }
+}

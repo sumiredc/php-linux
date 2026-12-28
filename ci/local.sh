@@ -15,3 +15,5 @@ docker run --rm --init \
   --env CARGO_TARGET_DIR=/tmp/target \
   --env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
   "$image" sh -ec 'ci/selftest.sh; ci/rust.sh'
+
+ci/php-docker.sh

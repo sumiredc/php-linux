@@ -52,7 +52,16 @@ jobs:
       - run: rustup toolchain install # 版は rust-toolchain.toml に従う
       - run: ci/rust.sh
 
-  # PHP のジョブはここに置く (#11)
+  php:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.areas), 'php')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/php-docker.sh
 
   # 必須チェックはこのジョブだけにする
   gate:
@@ -61,7 +70,7 @@ jobs:
       - changes
       # kernel (#3)
       - rust
-      # php (#11)
+      - php
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
