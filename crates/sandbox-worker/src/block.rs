@@ -15,7 +15,8 @@ mod tests;
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::Path;
 
 use crate::host_functions;
 use crate::memory::OutOfRange;
@@ -53,8 +54,9 @@ const FLAG_READ_ONLY: u32 = 1;
 /// 検査を済ませた、起動に使えるイメージ。
 ///
 /// 調べるのはスーパーブロックだけで、壊れていないことは保証しない。中が壊れていると、ゲストは
-/// エラーにせず root の基本シェルで起動することがある。起動後に、ゲストの `/run/kw-base` の
-/// `upper=` が `none` でないことを確かめる。
+/// エラーにせず root の基本シェルで起動することがある。使う側は、起動後にゲストの `/run/kw-base` を
+/// 読み、`upper=tmpfs`、`dev=/dev/wda`、`fstype=erofs` の行が全てあることを確かめる。読めないときも
+/// 含めて、それ以外は失敗とみなす。
 #[derive(Debug)]
 pub struct Image {
     file: File,
@@ -112,7 +114,16 @@ impl From<io::Error> for ImageError {
 }
 
 impl Image {
-    /// 読み取り用に開いたファイルを検査する。以後は、この fd を `pread` で読むだけになる。
+    /// 読み取り専用で開いて検査する。パイプなどでも待たされない。
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ImageError> {
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        Self::new(file)
+    }
+
+    /// 開いてあるファイルを検査する。読み取り専用で開いた物を渡す ([`open`](Self::open))。以後は、この fd を `pread` で読むだけになる。
     pub fn new(file: File) -> Result<Self, ImageError> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {

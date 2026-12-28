@@ -4,10 +4,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# 版を上げるときは、sha256 を必ず一緒に直す。kernel/pins.toml の unkernel と同じ版にする
+# 版を上げるときは、sha256 を必ず一緒に直す
 version=0.3.0-261211-8c60aa6
 sha256=562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc
 url=https://github.com/pithings/unkernel/releases/download/v$version/alpine.erofs
+
+if ! grep -qxF "version = \"$version\"" ../kernel/pins.toml; then
+  echo "イメージの版 $version が、kernel/pins.toml の unkernel の版と違う" >&2
+  exit 1
+fi
 
 out=out/alpine.erofs
 partial=$out.$$.partial

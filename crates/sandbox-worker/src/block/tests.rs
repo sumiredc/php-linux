@@ -168,8 +168,15 @@ fn image_is_checked_before_boot() {
         "{result:?}"
     );
 
-    let directory = Image::new(File::open("/").unwrap());
-    assert!(matches!(directory, Err(ImageError::NotAFile)));
+    assert!(matches!(Image::open("/"), Err(ImageError::NotAFile)));
+    let fifo = std::env::temp_dir().join(format!("php-linux-fifo-{}", std::process::id()));
+    let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: path は NUL で終わる文字列
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let result = Image::open(&fifo);
+    std::fs::remove_file(&fifo).unwrap();
+    assert!(matches!(result, Err(ImageError::NotAFile)));
+    assert!(matches!(Image::open(&fifo), Err(ImageError::Io(_))));
     let write_only = File::options().write(true).open("/dev/null").unwrap();
     assert!(matches!(Image::new(write_only), Err(ImageError::NotAFile)));
 }
