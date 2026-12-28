@@ -1,0 +1,5 @@
+^crates/
+^Cargo\.(toml|lock)$
+^rust-toolchain\.toml$
+^\.?(rustfmt|clippy)\.toml$
+^\.cargo/

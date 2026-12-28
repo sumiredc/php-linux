@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# 同じ PR の古い実行だけを取り消す。main の実行は取り消さない
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+# ジョブを足すとき: ci/areas/<領域> を作り、同じ名前のジョブを if 付きで置き、gate の needs に加える
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      areas: ${{ steps.detect.outputs.areas }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: ci/selftest.sh
+      - id: detect
+        env:
+          # PR ではマージ結果を checkout するため、その 1 つ目の親がマージ先になる
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          areas=$(ci/detect.sh "$BASE")
+          echo "areas=$areas" | tee -a "$GITHUB_OUTPUT"
+
+  # kernel のジョブはここに置く (#3)
+
+  rust:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.areas), 'rust')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install # 版は rust-toolchain.toml に従う
+      - run: ci/rust.sh
+
+  # PHP のジョブはここに置く (#11)
+
+  # 必須チェックはこのジョブだけにする
+  gate:
+    if: always()
+    needs:
+      - changes
+      # kernel (#3)
+      - rust
+      # php (#11)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: ci/gate.sh <<<"$NEEDS"
