@@ -1,11 +1,14 @@
 //! カーネルを別のスレッドで起動し、コンソール越しに操作する。
 
+#![allow(dead_code, reason = "使わない物がテストごとに違う")]
+
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
-use sandbox_worker::{Config, Exit, Handle, Vm};
+use sandbox_worker::{Config, Exit, Handle, Vm, VsockStream};
 
 /// 止まったときに、CI の期限を待たずに失敗させる
 pub const TIMEOUT: Duration = Duration::from_secs(60);
@@ -21,7 +24,6 @@ pub struct Finished {
     pub exit: Exit,
     pub console: String,
     /// VM のスレッドが使った CPU 時間
-    #[allow(dead_code, reason = "使わないテストもある")]
     pub cpu: Duration,
 }
 
@@ -63,6 +65,27 @@ impl Machine {
                 self.console()
             );
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// ゲストのサービスが待ち受けを始めるまで、繋ぎ直す。
+    pub fn connect(&self, port: u32) -> VsockStream {
+        let start = Instant::now();
+        loop {
+            let stream = self.handle.connect(port).unwrap();
+            let error = loop {
+                match stream.finish_connect() {
+                    Ok(()) => return stream,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        assert!(start.elapsed() < TIMEOUT, "{}", self.console());
+                        stream.wait(Some(TIMEOUT));
+                    }
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
+            assert!(start.elapsed() < TIMEOUT, "{}", self.console());
+            thread::sleep(Duration::from_millis(5));
         }
     }
 

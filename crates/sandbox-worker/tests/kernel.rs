@@ -111,27 +111,6 @@ mod linked {
         }
     }
 
-    /// ゲストのサービスが待ち受けを始めるまで、繋ぎ直す。
-    fn connect(machine: &Machine, port: u32) -> VsockStream {
-        let start = Instant::now();
-        loop {
-            let stream = machine.handle.connect(port).unwrap();
-            let error = loop {
-                match stream.finish_connect() {
-                    Ok(()) => return stream,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        assert!(start.elapsed() < TIMEOUT, "{}", machine.console());
-                        stream.wait(Some(TIMEOUT));
-                    }
-                    Err(error) => break error,
-                }
-            };
-            assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-            assert!(start.elapsed() < TIMEOUT, "{}", machine.console());
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
     /// `input` を送り切り、相手が閉じるまでに届いたデータを返す。
     fn exchange(mut stream: &VsockStream, mut input: &[u8]) -> Vec<u8> {
         let start = Instant::now();
@@ -173,7 +152,7 @@ mod linked {
     fn session_service_accepts_a_connection_during_boot() {
         // コンソールを待たず、起動と同時に繋ぎ始める
         let machine = Machine::boot(config(128));
-        let mut stream = &connect(&machine, 1022);
+        let mut stream = &machine.connect(1022);
         // 最初のフレームは OPEN でなければならない。違うと ERROR (5) が返り、接続が閉じる
         stream.write_all(&[2, 0, 0, 0]).unwrap();
         let mut answer = Vec::new();
@@ -193,7 +172,7 @@ mod linked {
         assert_eq!(answer.first(), Some(&5), "{answer:?}");
 
         // 待っている間に VM が止まると、すぐに分かる
-        let stream = connect(&machine, 1022);
+        let stream = machine.connect(1022);
         let read = |mut stream: &VsockStream| stream.read(&mut [0]).unwrap_err().kind();
         assert_eq!(read(&stream), ErrorKind::WouldBlock);
         machine.wait_for(PROMPT);
@@ -220,9 +199,9 @@ mod linked {
         // カーネルが待機に入ってから繋ぎ、割り込みだけで起こす
         machine.wait_for("listening on port 5000");
         thread::sleep(Duration::from_millis(100));
-        let lines = exchange(&connect(&machine, 5000), &data);
+        let lines = exchange(&machine.connect(5000), &data);
         assert!(lines == b"y\n".repeat(SIZE / 2), "{} バイト", lines.len());
-        let output = exchange(&connect(&machine, 5001), &[]);
+        let output = exchange(&machine.connect(5001), &[]);
         assert!(output == data, "{} バイト", output.len());
         assert_eq!(machine.finish().exit, Exit::Halt(Halt::PowerOff));
     }
