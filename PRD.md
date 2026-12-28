@@ -1,0 +1,467 @@
+# PRD: PHP-FFI Rust Linux Sandbox Engine
+
+最初のバージョンは **v0.1.0**。
+
+## 目的
+
+PHP アプリケーションから、隔離された使い捨ての Linux VM を起動し、信頼できないコードや OS 依存のコマンドを安全に実行できるようにする。
+
+**ゴール**
+- **安全性**: ゲスト内の処理が、ホスト OS と PHP プロセスに影響を与えない。
+- **可搬性**: Docker デーモン、KVM、root に依存せず、PHP アプリケーションと同梱物だけで動く。
+- **堅牢性**: 常駐プロセス（Swoole / RoadRunner / FrankenPHP）や PHP-FPM で繰り返し使っても、メモリリークやクラッシュを起こさない。
+
+**用途**
+1. 利用者が入力した Python やシェルスクリプトなどを実行し、結果だけを PHP に返す。
+2. AI エージェントが使うコマンド実行とファイル操作の環境（v0.1.0）、エージェント本体の実行環境（v0.2.0）。
+3. PDF 変換など、OS に依存する CLI ツールをイメージに同梱し、サーバーの環境差をなくして実行する（速度は §2.1 の制約を受ける）。
+
+**スコープ外**
+- PHP 自身による CPU エミュレータの実装。
+- クラウド基盤としてのマルチテナント管理機能。
+
+## 1. 結論
+
+- **エンジン**: unkernel の Linux カーネル (`unkernel.wasm`) を wasm2c で C に変換し、ネイティブコードにして Rust から動かす。go-linux が Go で行っていること (wasm2go) の Rust 版にあたる。
+- **不採用**: namespace + cgroups はホストカーネルを共有し、権限も要る。Firecracker 等の MicroVM は KVM が要る。どちらも「PHP + 同梱物だけで完結」に反する。
+- **成立性**: 検証済み。JS エンジン・KVM・root なしで Linux が起動し、シェルが動いた（§3）。
+- **最大の制約**: ゲストの CPU はエミュレーションで、JIT なしの計算はネイティブの数十倍〜100 倍以上遅い（処理による。§3）。v0.1.0 では独自の JIT を実装して緩和する（§5.4）。
+
+## 2. 決定事項
+
+### 2.1 独自の JIT で高速化し、KVM には依存しない
+
+- ゲストの命令を基本ブロック単位でホストの機械語に変換する JIT を実装し、v0.1.0 に含める。go-linux の `BasicBlockJIT` を手本にする。
+- KVM は動く環境を狭めるため使わない。
+- go-linux の JIT を実測すると、ネイティブの 3〜14 倍遅い（§3）。本方式も同程度と見込む。
+- User Mode Linux は計算がほぼネイティブの速度だが、ゲストのコードがホストの CPU で直接動き、隔離を目的とした製品でもないため採用しない。
+- **AI エージェント**: v0.1.0 では、エージェント本体と LLM の呼び出しは VM の外に置き、コマンド実行とファイル操作だけを VM で行う。エージェントごと VM で動かすのは v0.2.0 とする。
+- **v0.1.0 の対象**: 信頼できないスクリプトの実行、CLI ツール、小〜中規模の計算。
+- **v0.1.0 の対象外**: 動画変換など、JIT があっても実用にならない重い処理。
+
+### 2.2 カーネルは PHP プロセス内ではなく、同梱ワーカーで動かす
+
+`.so` が VM ごとに同梱の実行ファイルを起動し、socketpair で通信する。常駐デーモンは使わない。
+
+| 観点 | PHP プロセス内 | ワーカー（採用） |
+| --- | --- | --- |
+| エンジンの異常終了 | PHP ごと落ちる。`catch_unwind` は SIGSEGV・abort・スタック溢れを捕捉できない | ワーカーだけが落ち、エラーとして返る |
+| タイムアウト | カーネル側の協調が必要 | SIGKILL で確実に止まる |
+| 脱出された場合 | PHP のメモリ（DB 認証情報など）に届く | seccomp・rlimit で絞り、PHP の環境変数と fd を渡さないプロセスに留まる |
+| メモリリーク | 常駐 PHP に蓄積する | プロセス終了で必ず回収される |
+| シグナル・fork | wasm2c のガードページ用 SIGSEGV ハンドラが PHP と競合しうる | 分離される |
+| コスト | なし | プロセス起動の分だけ遅い。`exec` が必要 |
+
+配布物は「共有ライブラリ + 同梱バイナリ」になる。
+
+### 2.3 依存関係
+
+- **unkernel**: 依存する。カーネル、ゲスト CPU の模倣 (kwemu)、VM 内の基本環境を部品として組み込む。版は固定し、配布版を SHA-256 で検証して使う。供給が止まる場合に備えてソースを保管し、自分たちでもビルドできることを確認する。
+- **go-linux**: 依存しない。JIT や通信処理の移植元として参考にし、移植したコードには MIT の著作権表示を残す。
+
+### 2.4 ライセンス
+
+`unkernel.wasm` は Linux と BusyBox を含む GPL-2.0-only で、変換後のコードも同じ扱いになる。
+
+- **ワーカー**: GPL-2.0-only。配布時は対応ソースの提供が必要。Apache-2.0 のみの crate は GPL-2.0 と両立しないため使わない（MIT とのデュアルは可）。wasm2c 付属のランタイム (`wasm-rt-*`) も Apache-2.0 のため組み込まず、メモリ、テーブル、trap の処理は Rust で自作する。
+- **`.so` と PHP パッケージ**: MIT を想定。プロセスを分けることで GPL 部分との境界が明確になる。
+- **公開方針（決定）**: 最初は public リポジトリでソースだけを公開し、ビルド済みバイナリは配らない。カーネルはビルド時に取得し、リポジトリに含めない。バイナリを配る場合は、事前に専門家の確認を取る（生成された C に残る wasm2c のテンプレート部分の扱いを含む）。
+
+## 3. 技術検証の結果 (2026-12-28)
+
+環境: Intel i7-1068NG7、OrbStack 上の x86_64 Linux コンテナ、unkernel 0.3.0-261211-8c60aa6、wabt 1.0.36。各 1〜2 回の測定で、目安として扱う。
+
+| 項目 | 結果 |
+| --- | --- |
+| `/init` 到達 | 約 19 ms |
+| 起動からシェル、電源断まで | 73〜152 ms |
+| 最大 RSS（ゲストメモリ 128 MiB） | 34〜35 MB |
+| 実行ファイル（strip 後、initramfs 1.6 MB は別） | 15 MB |
+
+| 処理 | ネイティブ | 本方式 | V8 (JIT なし) | V8 (JIT あり) |
+| --- | ---: | ---: | ---: | ---: |
+| シェルのループ 2 万回 | 0.08 s | 3.1 s | 4.2 s | 2.4 s |
+| 8 MiB の `sha256sum` | 0.05 s | 1.6〜1.8 s | 2.3 s | 0.7 s |
+
+本方式と V8 の値は起動時間を含む（V8 の起動は約 0.75〜0.85 s）。
+
+go-linux v0.4.0 とネイティブの比較（同じ PC の x86_64 コンテナ、`python:3.13-alpine`、起動時間を除く。JIT なしは小さい量で測り、換算した）:
+
+| 処理 | JIT なし | JIT あり |
+| --- | ---: | ---: |
+| シェルのループ 100 万回 | 88 倍遅い | 10 倍遅い |
+| `sha256sum` 256 MiB | 37 倍 | 3.4 倍 |
+| Python の整数計算 500 万回 | 123 倍 | 14 倍 |
+| Python の小数計算 500 万回 | 109 倍 | 12 倍 |
+| Python の起動 | 32 倍 | 11 倍 |
+
+### タスク切替の実現方法
+
+カーネルはタスクごとに独立した wasm スタックを要求する。これが Rust で動かす際の最大の難所だった。
+
+- **wasmtime**: 52.0.1 でカーネルのコンパイルは 2.5 s、AOT 済みの読み込みは 5 ms で通る。しかし stack-switching は Tier 3 で x86_64 Linux 限定のため、aarch64 要件を満たせない。
+- **wasm2c（採用）**: 変換後は普通の C 関数なので、スタック切替を自前で持てる。検証では `ucontext` を使い、切替 370〜770 回、スタック最大 30 本で正常に動いた。
+
+### 未検証
+
+vsock 経由のコマンド実行、ディスクイメージ (erofs) からの起動、aarch64 ホスト、Rust への組み込み、PHP からの呼び出し。いずれも Phase 0〜2 で確認する。
+
+## 4. アーキテクチャ
+
+```text
+PHP アプリケーション
+  └ PhpLinux\Sandbox (PHP ラッパー)
+      └ FFI → libphp_linux_sandbox.so (Rust, MIT)
+               入力検証 / ワーカー起動 / 期限監視 / 出力上限
+                 │ posix_spawn + socketpair
+                 ▼
+             php-linux-worker (Rust + 変換済み C, GPL-2.0-only)
+               rlimit・seccomp を自身に適用
+               WASI / block / vsock ホスト、タスク切替
+                 └ Linux カーネル (wasm2c) + kwemu
+                     └ ゲストプロセス (aarch64)
+```
+
+### セキュリティ境界
+
+ゲストカーネル自体は境界とみなさない（起動ログにも "does not have kernel memory protection" と出る）。境界は次の 4 層。
+
+1. **線形メモリ境界**: 変換済みコードのメモリアクセスをガードページで閉じ込める。
+2. **ホスト関数の引数検査**: ゲストから来るポインタと長さに加え、ブロック要求（セグメント数、位置、長さの整合）と vsock（ヘッダーの長さ、接続数、送信待ちの量）も検査する。ゲストから始まる vsock 接続は全て拒否する。カーネルのコンソール出力は末尾の一定量だけ残す。
+3. **ワーカーの権限**:
+   - 空の環境変数で起動し、通信路とイメージ以外の fd を全て閉じる（PHP や拡張が開いた DB 接続などを渡さない）。
+   - `PR_SET_NO_NEW_PRIVS` と `PR_SET_DUMPABLE=0` を設定し、カーネルを動かす前に全スレッドへ seccomp を適用する。
+   - メモリ領域は seccomp の適用前に全て確保する。適用後は、実行可能メモリの新たな確保と、実行権限への変更を拒否する。許可するシステムコールの一覧は x86_64 と aarch64 で別に作る。
+4. **ワーカーを信頼しない**: `.so` もフレーム長、出力の累計、JSON の大きさと型を検査し、違反があればワーカーを SIGKILL する。
+
+ゲストが返す出力、終了コード、ファイルは、PHP 側では常に信頼できない値として扱う。
+
+wasm2c のメモリ検査を無効にするビルド設定は使わない。
+
+### コマンド実行の流れ
+
+1. ワーカーがカーネルを起動し、ゲストの vsock ポート 1022（unkernel のセッションサービス）に接続する。
+2. 引数・環境変数・作業ディレクトリ・ユーザーを OPEN フレームで送り（ユーザーを省略すると root になるため、必ず送る）、stdin を流す。
+3. stdout / stderr / 終了状態を別々のフレームで受け取る。
+4. VM はセッションを閉じるまで使い回す。複数の実行の間で、ファイルと残っているプロセスは引き継がれる。
+5. ファイルの読み書きは、セッションプロトコルに専用の機能がないため、ゲスト内でシェルの定型手順を実行して行う（unkernel の `js/core/guest-files.ts` と同じ方式）。
+6. PHP とワーカー間の通信は、逐次の入出力を流せるフレーム形式にする（v0.2.0 で API として公開する）。通信路には、後から別プロセスへ渡せる Unix ソケット (socketpair) を使う。
+
+go-linux の `internal/session` と `internal/vsock`、`internal/kernel` が移植の手本になる（MIT）。
+
+### ワーカーが用意するホスト機能
+
+カーネルの import は全て用意しないと起動しない。
+
+- 実装するもの: WASI（時計、乱数、コンソール、`poll_oneoff`、initrd）、`wasm_switch_to`、block、vsock、割り込み通知 (`wasm_host_irqs`)。
+- それ以外のデバイスは、初期化関数が `-ENODEV` を返す。
+- 待機中の `poll_oneoff` は、タイマー、割り込み、通信路のどれでも解除できるようにする。
+- タスクごとのホスト側スタックにはガードページを付ける。
+- ページサイズは実行時に取得し、4 KiB 以外の環境では起動時に明示的なエラーにする。
+
+## 5. 仕様
+
+### 5.1 C ABI
+
+JSON だけではバイナリの stdin / stdout を表現できない（UTF-8 のみ）ため、**メタデータは JSON、バイト列は長さ付きバッファ**に分ける。
+
+```c
+typedef struct sandbox_session sandbox_session;  /* 不透明型。1 つが 1 VM */
+typedef struct sandbox_result  sandbox_result;   /* 不透明型 */
+
+const char* sandbox_version(void);               /* 静的領域。解放不要 */
+uint32_t    sandbox_abi_version(void);
+
+/* 以下の sandbox_result* は NULL を返さない。失敗も result として返す */
+sandbox_result* sandbox_open(const char* config_json, size_t config_len,
+                             sandbox_session** out);   /* 失敗時 *out = NULL */
+sandbox_result* sandbox_exec(sandbox_session*,
+                             const char* request_json, size_t request_len,
+                             const char* stdin_data,   size_t stdin_len);
+sandbox_result* sandbox_write_file(sandbox_session*,
+                             const char* path, size_t path_len,
+                             const char* data, size_t data_len);
+/* 内容は sandbox_result_stdout で受け取る */
+sandbox_result* sandbox_read_file(sandbox_session*,
+                             const char* path, size_t path_len, size_t max_bytes);
+void sandbox_close(sandbox_session*);            /* NULL 可。VM を破棄する */
+
+/* 返るポインタは sandbox_result_free まで有効 */
+const char* sandbox_result_meta(const sandbox_result*, size_t* len);  /* JSON */
+const char* sandbox_result_stdout(const sandbox_result*, size_t* len);
+const char* sandbox_result_stderr(const sandbox_result*, size_t* len);
+void sandbox_result_free(sandbox_result*);       /* NULL 可 */
+```
+
+1 つのセッションを複数スレッドから同時に使うことはできない。
+
+- バイト列も `char*` + 長さで受け渡す。PHP の FFI は、文字列を `uint8_t*` に直接渡せないため。長さ 0 のときも、返るポインタは NULL にしない。
+- `sandbox_close` はワーカーを終了させ、回収まで待って戻る。`close` 後のポインタの使用は未定義で、PHP 側で防ぐ。`sandbox_exec` とファイル操作は、`session` が NULL なら `invalid_request` を返す。
+- C ヘッダーは `cbindgen` で生成する。FFI はプリプロセッサに対応しないため、指令を含まない FFI 用ヘッダーも別に生成し、両者の一致を CI で確認する。
+- 公開関数は全て `catch_unwind` で包み、panic を `engine_error` に変換する。panic が PHP 側へ伝わらないようにするため、`panic = "abort"` は使わない。
+- `.so` が確保したメモリは、必ず `.so` の解放関数で解放する。
+
+**`sandbox_open` の設定**
+
+| フィールド | 既定値 | 内容 |
+| --- | --- | --- |
+| `image` | 基本イメージ | イメージの登録名。パスは受け付けない（§5.2） |
+| `memory_limit_mb` | 128 | ゲストの RAM。カーネルとファイル変更分を含む。64〜2048 |
+| `boot_timeout_ms` | 5000 | 起動の期限 |
+| `session_timeout_ms` | 600000 | セッション全体の期限。超えたら VM を破棄する |
+| `idle_timeout_ms` | 120000 | 最後の呼び出しの完了からこの時間が経ったら VM を破棄する |
+| `io_timeout_ms` | 5000 | ファイル操作 1 回の期限 |
+| `jit` | `false` | JIT を使う（§5.4） |
+
+**`sandbox_exec` のリクエスト**
+
+| フィールド | 既定値 | 内容 |
+| --- | --- | --- |
+| `command` | 必須 | 文字列の配列。シェルは介さない |
+| `env` | `{}` | ホストの環境変数は一切引き継がない |
+| `cwd` | `/work` | |
+| `user` | `user` (uid 1000) | root は明示した場合だけ |
+| `timeout_ms` | 5000 | この実行の期限（実時間） |
+| `output_limit_bytes` | 8 MiB | stdout と stderr の合計 |
+
+- 未知のフィールドと範囲外の値は `invalid_request` にする。期限に 0（無期限）は指定できない。
+- 引数、環境変数、`cwd` の合計は 64 KiB 未満（セッションプロトコルの上限）。
+- 実際の期限は、指定値とセッションの残り時間の短い方。どちらで切れたかを `error.code` に入れる。
+
+**ファイル操作**
+
+- 絶対パスだけを受け付け、通常ファイルだけを扱う。`user` は `exec` の既定と同じ。
+- `write_file` は、親ディレクトリを作り、一時ファイルに書いてから置き換える。
+- `read_file` は、`max_bytes` を超えたら `file_error` (`too_large`) とし、途中までの内容は返さない。
+- `open` 時に、`user` が書き込める `/work` を用意する。
+
+**結果のメタデータ**
+
+```json
+{
+  "status": "exited",
+  "exit_code": 0,
+  "signal": null,
+  "duration_ms": 180,
+  "session_alive": true,
+  "error": null
+}
+```
+
+失敗時の `error` は次の形にする。
+
+```json
+{ "code": "not_found", "message": "..." }
+```
+
+| `status` | 意味 | PHP での扱い |
+| --- | --- | --- |
+| `ok` | `open`、ファイル操作の成功 | 戻り値 |
+| `exited` | コマンドが終了した。`exit_code` が 0 以外でもこれ | 戻り値 |
+| `signaled` | ゲスト内でシグナルにより終了（OOM kill を含む） | 戻り値 |
+| `start_failed` | コマンドがない、ユーザーがいないなどで開始できない | `CommandStartException` |
+| `file_error` | ファイル操作の失敗。`not_found` / `permission_denied` / `not_regular_file` / `no_space` / `too_large` | `FileException` |
+| `timeout` | 期限超過（`open` とファイル操作を含む）。それまでの出力は返す | `TimeoutException` |
+| `output_limit` | 出力上限超過。上限までの出力は返す | `OutputLimitException` |
+| `session_closed` | VM が既にない。`idle_timeout` / `session_timeout` / `worker_died` | `SessionClosedException` |
+| `invalid_request` | 入力の誤り | `InvalidArgumentException` |
+| `engine_error` | カーネルパニック、ゲストの電源断、ワーカーの異常終了など | `EngineException` |
+
+- 例外からも、途中までの出力、`error`、`session_alive` を取得できるようにする。
+- **`timeout`、`output_limit`、`engine_error` のときは、必ず VM ごと破棄し、`session_alive` を `false` にする。** 終了シグナルは直接の子プロセスにしか届かず、コマンドだけを確実に止められないため。VM を残したい場合は、ゲストの `timeout` コマンドで内側に短い期限を付ける。
+- コマンドが正常に終了しても、背景で起動したプロセスは VM に残る。
+
+真偽値だけの結果は「コマンドの失敗」と「基盤の失敗」を区別できないため設けない。
+
+### 5.2 PHP API
+
+```php
+$session = Sandbox::open(new Config(image: 'python', memoryLimitMb: 256));
+try {
+    $session->writeFile('/work/main.py', $code);
+    $result = $session->exec(['python3', '/work/main.py'], stdin: $bytes, timeoutMs: 10000);
+    $result->exitCode;
+    $result->stdout;                       // バイナリセーフ
+    $report = $session->readFile('/work/report.json');
+} finally {
+    $session->close();                     // __destruct でも閉じる
+}
+
+// 1 回だけ使う場合の近道。実行後に VM を破棄する
+$result = Sandbox::run(['uname', '-a']);
+```
+
+主なシグネチャ:
+
+```php
+Sandbox::open(?Config $config = null): Session
+Sandbox::run(array $command, string $stdin = '', ?Config $config = null, array $env = [], int $timeoutMs = 5000): Result
+Session::exec(array $command, string $stdin = '', array $env = [], string $cwd = '/work', string $user = 'user', int $timeoutMs = 5000, int $outputLimitBytes = 8388608): Result
+Session::writeFile(string $path, string $data): void
+Session::readFile(string $path, int $maxBytes = 8388608): string
+Session::close(): void   // 何度呼んでもよい。以後の操作は SessionClosedException
+// Result: stdout, stderr, exitCode, signal, durationMs
+```
+
+- **ファイルの場所**: ワーカーと基本イメージは `.so` と同じディレクトリから探し、環境変数や PATH では探さない。`.so` の場所は、FFI 用ヘッダーの生成時に絶対パスで埋め込む。
+- **イメージの登録**: 使えるイメージは、`.so` と同じディレクトリの設定ファイルに名前とパスで登録する。`.so` が照合し、未登録の名前は `invalid_request` にする。
+- **版の照合**: 起動時に ABI の版と、`.so`・ワーカー間のプロトコルの版を照合し、違えば `engine_error` にする。
+- 結果は PHP の文字列へコピーし、`finally` で直ちに `sandbox_result_free` を呼ぶ。`CData` は利用者に渡さない。
+- **FFI の有効化**: `ffi.enable` の既定値は `preload` で、SAPI が `cli` の場合を除き、FFI は preload したコードからしか使えない。
+  - FFI を呼ぶ PHP クラスを全て preload の対象にし、束縛は `FFI::scope()` で取得する。
+  - `opcache.preload` は 1 ファイルしか指定できないため、アプリの preload から `require` できるファイルを同梱する。`opcache.preload_user` を使う構成では `ffi.preload` を使う。
+  - `ffi.enable=true` は全スクリプトに FFI を開放するため推奨しない。
+- **セッションの分離**: `Sandbox::open()` は毎回、新しいワーカープロセスと VM を作る。VM の共有プールや、ID で既存の VM を探す機能は設けない。
+  - `Session` の clone と serialize は禁止する。
+  - `open()` した PHP プロセスの ID を記録し、fork した子プロセスから使われたら例外にする。子プロセスで破棄されたときは通信路の fd を閉じるだけにし、親の VM には触れない。
+  - 利用者やジョブごとに `open()` し、singleton や static 変数に入れないことを文書に明記する（Octane、Swoole、キューのワーカー）。
+- **長いセッション**: エージェントでの利用は数分以上続くため、CLI やキューのワーカーを基本とする。セッションはリクエストをまたげない。
+- **呼び出し中の占有**: 呼び出しは同期で、実行中は PHP-FPM のワーカー、FrankenPHP のスレッド、Swoole のプロセス全体が塞がる。非同期 API は v0.1.0 に含めない。同時実行数の上限は、利用側の設定とキューで管理する。
+- **PHP 側の期限**: `max_execution_time` は VM の待ち時間を数えないことがあるため、当てにしない。FPM の `request_terminate_timeout` は VM の期限より長くする。`.so` は `EINTR` で再試行する。
+- 対象は PHP 8.3 以上、NTS / ZTS 両対応。
+
+### 5.3 リソース制限
+
+| 対象 | 手段 |
+| --- | --- |
+| 時間 | `.so` が期限を監視し、超えたらワーカーを SIGKILL して回収する |
+| メモリ | 領域ごとに固定の上限を設ける: ゲスト RAM + タスクのスタック + JIT のコード領域 + 固定分 |
+| フォークボム | タスク 1 つごとにホスト側のスタックも使うため、タスク数に上限を設け、超えたら VM を破棄する |
+| CPU | ゲストの実行はホストの 1 スレッドまで。`RLIMIT_CPU` でも制限する |
+| その他の rlimit | `RLIMIT_CORE` = 0、`RLIMIT_FSIZE` = 0、`RLIMIT_NOFILE` は必要数。`RLIMIT_AS` は、ガードページ用の 8 GiB の予約を見込んで決める |
+| 巨大ファイル | ゲストの変更はゲスト RAM 上のみ。ホストのディスクは使わない |
+| 巨大出力 | `output_limit_bytes` で打ち切る |
+| VM の破棄漏れ | 下記の「破棄漏れへの対策」 |
+
+**破棄漏れへの対策**
+
+上から順に働き、どれかが漏れても次で止まるようにする。
+
+1. **明示的な破棄**: `close()`。
+2. **オブジェクトの破棄**: `__destruct`。
+3. **リクエスト終了時**: `register_shutdown_function` で、開いたままのセッションを全て閉じる。致命的エラーでは `finally` と `__destruct` が実行されないため必要。一覧は、`__destruct` を妨げないよう `WeakMap` で持つ。Swoole、RoadRunner、キューのワーカーではリクエストごとには動かないため、1、2、5 に頼る。FrankenPHP の worker モードでの動作は Phase 2 で確認する。
+4. **PHP プロセスの終了**: ワーカーが通信路の切断を検知して終了する。他のワーカーが通信路を引き継いで切断が伝わらなくなるのを防ぐため、`.so` が開く fd には全て close-on-exec を付ける。fork した子プロセスが通信路を持ち続ける場合は、5 で止まる。
+5. **期限**: `idle_timeout_ms` と `session_timeout_ms` はワーカー自身が、カーネルとは別のスレッドで監視して終了する。PHP 側の状態にも、ゲストの状態にも依存しない。
+
+自分で終了したワーカーは、`.so` が次の呼び出し時に回収する。停止には pidfd を使い、再利用された PID を誤って止めないようにする。他のコードに先に回収されていてもエラーにしない。
+
+### 5.4 JIT
+
+**接続方法**: カーネルはゲストの実行を `kw_run`、アドレス空間の変更を `kw_set_pgd`、`kw_flush_tlb_all`、`kw_flush_tlb_range` で行う。wasm2c の変換後はどれも普通の C 関数なので、ビルド時に定義を改名し、JIT 側の関数に差し替える（同じファイル内からも呼ばれるため、リンカの置き換えでは漏れる）。フラッシュと `kw_set_pgd` は、元の関数と JIT の両方を呼ぶ。`kw_run` の入口では毎回、排他モニタを解除する。go-linux は別のカーネルビルドを使うため、接続部分は流用できない。kwemu 自身の JIT は使わない (`kw_host_jit_caps` は 0)。
+
+**動作**: 変換できる命令は機械語で実行し、未対応の命令は元の `kw_run`（kwemu）に任せる。対応命令が少ない段階でも正しく動くため、段階的に実装できる。
+
+**安全性**: 信頼できないコードから機械語を作るため、次を必須とする。
+- 変換器とは独立した検証器が、機械語を実行前に検査する。次を確認し、通らないブロックは kwemu で実行する。
+  - メモリアクセスが、読み書きの権限を確認した上でゲストのメモリ内に収まる（投機実行中も含む）。
+  - 分岐がブロックと所定の出口の外へ出ない。ループは必ず命令数の上限を消費する。
+  - 予約レジスタとスタックポインタを壊さず、ホストのアドレスをゲストに見せない。
+- 同じ仮想アドレスを、書き込み可能かつ実行可能にしない。コード領域は同じメモリを書き込み用と実行用の 2 か所に写し、seccomp の適用前に確保する。JIT が無効なら実行可能領域を作らない。
+- 設定 `jit` の既定値は `false`。Phase 4 の検査を通った時点で、既定で有効にするか判断する。
+
+**更新時の確認**: unkernel の版を上げるときは、`KW_ABI_VERSION`、構造体の配置、対応命令を照合する。aarch64 ホストでは、命令キャッシュの同期と、ホストにない拡張命令を kwemu に任せる判定も必要。
+
+**規模**: go-linux の該当部分は、x86_64 ゲスト用を除いて約 2 万行（arm64 / x86_64 の両ホスト分、テスト別）。v0.1.0 で最大の作業になる。移植元は MIT で、著作権表示を残す。
+
+### 5.5 v0.1.0 に含めないもの
+
+ネットワーク、VM のプール、ホストディレクトリのマウント、x86_64 ゲスト、複数 CPU、スナップショット、対話的な端末、逐次の入出力 API、非同期 API、macOS / Windows での実行（開発は Linux コンテナで行う）。ゲスト内の ASLR は既定の無効のままとする（VM の隔離には影響しない）。
+
+## 6. リポジトリ構成
+
+```text
+crates/
+  sandbox-ffi/      cdylib。C ABI、ワーカー管理 (MIT)
+  sandbox-proto/    .so とワーカー間のフレーム定義 (MIT)
+  sandbox-worker/   カーネルホスト (GPL-2.0-only)
+  sandbox-jit/      変換器と検証器 (MIT、go-linux から移植)
+kernel/
+  pins.toml         unkernel の版と SHA-256
+  build.sh          取得 → 検証 → wasm2c → C
+php/src/            PHP ラッパー
+php/tests/          PHPUnit
+images/             erofs イメージの作成手順
+```
+
+- イメージの要件: ボリュームラベル `kwroot`、`/bin/sh`、`/sbin/init`、セッションサービス (`kwbox tty serve`) を起動する設定、uid 1000 の `user`。基本イメージは unkernel の Alpine とする。条件を満たさないイメージは、エラーにならず root の基本シェルで起動してしまうため、`open` は起動前にラベルを検査し、起動後に指定したイメージで動いていることを確認する。違えば `engine_error` にする。
+- 変換後の C は約 150 MB になるためコミットしない。ビルド時に生成し、CI でキャッシュする。
+- unkernel は開発が速く、ホスト側の ABI も変わりうる。版は固定し、更新は起動テストを通してから行う。
+- `kernel/build.sh` の実行後、`cargo build --release` で `.so` とワーカーを生成できるようにする（x86_64 / aarch64 の Linux）。
+- ビルドは固定した Rust ツールチェーンのコンテナで行う。
+
+## 7. 実装フェーズ
+
+リスクの高い順に進めるため、エンジンを FFI より先に置く。
+
+### Phase 0: エンジンの成立確認（Rust）
+- wasm2c の生成物を `build.rs` で Rust に組み込み、検証用 C ホストを Rust へ移植する。
+- wasm2c のランタイムとホスト機能（§4）を Rust で実装する。
+- スタック切替を crate（`corosensei` など、ライセンス要確認）に置き換える。
+- vsock とセッションプロトコルを実装し、`uname -a` の出力と終了コードを取得する。
+- **完了条件**: x86_64 と aarch64 の両方で成功する。
+- **中止条件**: aarch64 で動かない場合は、対応範囲かエンジンを見直す。
+
+### Phase 1: 縦に 1 本通す
+- ワーカー、`.so`、PHP ラッパーをつなぎ、`Sandbox::open()` から `exec`、`writeFile`、`readFile` まで、実際の VM で動かす。モックは作らない。イメージの読み込み（Alpine、Python 入り）も含める。
+- **完了条件**: CLI と FPM（preload 構成）の両方で、バイナリの stdin / stdout とファイルが一致する。1 つのセッションで続けて実行でき、ファイルが引き継がれる。同時に開いた 2 つのセッションの間では、ファイルもプロセスも見えない。
+
+### Phase 2: 制限と隔離
+- 期限、メモリ、出力上限、seccomp、rlimit、ホスト関数の引数検査。
+- **完了条件**: 次の全てで PHP が生存し、期待どおりの `status` が返る。
+
+| 状況 | 期待する `status` |
+| --- | --- |
+| 無限ループ、`SIGTERM` を無視するコマンド | `timeout` |
+| ゲストのメモリ枯渇 | `signaled`、またはカーネルパニックなら `engine_error` |
+| フォークボム | `timeout`、またはタスク数の上限なら `engine_error` |
+| 巨大な出力 | `output_limit` |
+| ワーカーの強制終了 | `engine_error`、次の呼び出しは `session_closed` |
+
+- **完了条件（権限）**: ワーカーの `/proc/<pid>/environ` と `/proc/<pid>/fd` に余分なものがない。許可していないシステムコールで停止する。
+- **完了条件（API）**: 未知のフィールド、未登録のイメージ、clone / serialize、fork 後の使用、`close()` 後の使用が、全て仕様どおりのエラーになる。
+- **完了条件（破棄漏れ）**: `close()` の呼び忘れ、例外、致命的エラー、`exit()`、PHP の SIGKILL の全てで、ワーカーが残らない。対策 1〜4 を無効にしても、期限で終了する。
+
+### Phase 3: JIT
+1. `kw_run` などの差し替えと、全命令を kwemu に任せる素通しの実装。結果が変わらないことを確認する。
+2. x86_64 ホスト: 整数演算、分岐、メモリアクセスと、その検証器。
+3. x86_64 ホスト: ベクトル、浮動小数点、暗号命令。
+4. aarch64 ホスト: 同じ範囲。
+
+- **完了条件（正しさ）**: 命令単位とプログラム単位の差分テストで、kwemu と結果が一致する。
+- **完了条件（速度、x86_64）**: ネイティブに対する遅さが、シェルのループ 15 倍、`sha256sum` 6 倍、Python の整数計算 20 倍、Python の起動 15 倍以内（go-linux の実測に余裕を加えた値）。
+- **完了条件（速度、aarch64）**: JIT なしに比べ、シェルのループと `sha256sum` が 8 倍以上速い（go-linux の公表値 12〜13 倍に余裕を加えた値。ネイティブ比は実測後に定める）。
+- **見直し条件**: 手順 2 の時点でシェルのループが 2 倍に届かなければ、続行するか判断する。
+
+### Phase 4: 堅牢化と v0.1.0 の公開
+- CLI と FPM での 1 万回の連続実行で、ゾンビプロセスと fd の漏れがなく、1,000 回目以降の PHP プロセスの RSS の増加が 5 MB 以内。
+- PHP 8.3 以上の各版、NTS / ZTS で結合テストが通る。FrankenPHP の worker モードで、複数スレッドから別々のセッションを同時に使える。
+- JIT の検証器、ホスト関数、フレーム解析のファジング（対象ごとに 24 時間でクラッシュ 0）、`.so` の AddressSanitizer / Valgrind 検査。
+- `catch_unwind` による panic 防御を、全ての公開関数でテストする。
+- x86_64 / aarch64 のビルド手順とライセンス文書の整備。ビルド済みバイナリの配布は、安定後に改めて判断する。
+- unkernel をソースからビルドしたカーネルでも起動することを確認する。
+- `v0.1.0` のタグを付け、ソースを公開する。
+
+### v0.2.0: エージェントごと VM で動かす
+- 許可リスト式ネットワーク（既定は全て遮断）。仲介はワーカー側に置き、VM が外に触れる経路をワーカーだけに絞る。
+- API キーの中継。キーはホスト側で付け、VM には渡さない。
+- 逐次の入出力。FFI のコールバックではなく、PHP から順に読み取る関数で提供する。
+- 長時間の実行管理（中止、無応答の検知）と、エージェント入りイメージ。
+- 着手前に、エージェントが実用的な速度で動くかを go-linux の VM で測る。
+
+### 時期未定
+スナップショットによる起動短縮（go-linux の公表値で復元 2〜3 ms）、x86_64 ゲスト。
+
+## 8. 主なリスク
+
+| リスク | 対応 |
+| --- | --- |
+| 計算が遅く用途に合わない | Phase 1 で実際のスクリプトを測り、JIT の目標値を見直す |
+| JIT の実装が長引く | kwemu に任せる構造で段階的に進め、Phase 2 までの成果は JIT なしで使える状態に保つ |
+| JIT の欠陥による脱出や計算の誤り | 検証器、差分テスト、ワーカー分離、既定は無効 |
+| unkernel への依存（新しく、変化が速い） | 版の固定、ソースの保管、起動テスト |
+| 変換コードやホスト関数の欠陥による脱出 | ワーカー分離、seccomp、ファジング |
+| PHP の `disable_functions` で `exec` / `proc_open` が禁止 | 影響なし。ワーカーは `.so` が OS の機能で直接起動する |
+| FFI が禁止 | `.so` を使えない。`proc_open` が使えるなら、PHP からワーカーを直接起動する経路を後から足せる |
+| OS やコンテナの設定でプロセス起動が禁止 | 別に起動しておいたワーカーへ Unix ソケットで接続する方式を後から足せる。v0.1.0 では対象外 |
+| Python の起動が遅い | Phase 1 で測定し、問題ならスナップショットを前倒しする |
+| 1 つのセッション内で、前のコマンドの影響が残る | 仕様として明記する。信頼の境界が異なる利用者には、必ず別のセッションを使う |
