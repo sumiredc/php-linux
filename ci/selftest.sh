@@ -65,12 +65,16 @@ echo '(' >broken/areas/rust
 check '正規表現の誤りなら失敗' 失敗 "$(broken/detect.sh "$base" >/dev/null 2>&1 && echo 成功 || echo 失敗)"
 
 # --- 集約 ---
-gate() { # changes の結果 rust の結果
-  jq -n --arg c "$1" --arg r "$2" '{changes: {result: $c}, rust: {result: $r}}' |
+gate() { # changes の結果 rust の結果 [選ばれた領域]
+  jq -n --arg c "$1" --arg r "$2" --arg a "${3-[]}" \
+    '{changes: {result: $c, outputs: {areas: $a}}, rust: {result: $r}}' |
     "$ci/gate.sh" >/dev/null 2>&1 && echo 成功 || echo 失敗
 }
 
-check '全て成功' 成功 "$(gate success success)"
+check '全て成功' 成功 "$(gate success success '["rust"]')"
+check '選ばれたのに飛ばされた' 失敗 "$(gate success skipped '["rust"]')"
+check '領域と同じ名前のジョブがない' 失敗 "$(gate success success '["rust","php"]')"
+check '領域が空' 失敗 "$(gate success success '')"
 check '対象外は飛ばす' 成功 "$(gate success skipped)"
 check 'ジョブの失敗' 失敗 "$(gate success failure)"
 check 'ジョブの取り消し' 失敗 "$(gate success cancelled)"
@@ -81,8 +85,8 @@ check '空の入力' 失敗 "$("$ci/gate.sh" </dev/null >/dev/null 2>&1 && echo 
 check 'needs が空' 失敗 "$(echo '{}' | "$ci/gate.sh" >/dev/null 2>&1 && echo 成功 || echo 失敗)"
 
 # needs への追加を忘れると、そのジョブの失敗を集約ジョブが見落とす
-jobs=$(sed -n '/^jobs:/,$p' "$workflow" | sed -nE 's/^  ([a-z0-9_-]+):$/\1/p' | grep -vx gate | sort)
-needs=$(sed -n '/^  gate:$/,$p' "$workflow" | sed -nE 's/^      - ([a-z0-9_-]+)$/\1/p' | sort)
+jobs=$(sed -n '/^jobs:/,$p' "$workflow" | sed -nE 's/^  ([A-Za-z0-9_-]+):([[:space:]].*)?$/\1/p' | grep -vx gate | sort)
+needs=$(sed -n '/^  gate:$/,$p' "$workflow" | sed -nE 's/^      - ([A-Za-z0-9_-]+)$/\1/p' | sort)
 check '集約ジョブが全てのジョブを待つ' "$jobs" "$needs"
 
 exit $((failures > 0))

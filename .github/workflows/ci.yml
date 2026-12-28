@@ -17,7 +17,7 @@ defaults:
   run:
     shell: bash
 
-# ジョブを足すとき: ci/areas/<領域> を作り、if で領域を指定し、gate の needs に加える
+# ジョブを足すとき: ci/areas/<領域> を作り、同じ名前のジョブを if 付きで置き、gate の needs に加える
 jobs:
   changes:
     runs-on: ubuntu-latest

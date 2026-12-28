@@ -26,7 +26,7 @@ matches() { # grep の引数。正規表現の誤り (終了コード 2) は「�
 
 selected=()
 for area in "$areas_dir"/*; do
-  if matches '^(\.github/workflows|ci)/' || matches -f "$area"; then
+  if matches '^(\.github/(workflows|actions)|ci)/' || matches -f "$area"; then
     selected+=("\"$(basename "$area")\"")
   fi
 done
