@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # main で実行すると、カーネルのキャッシュを作り直す
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -32,13 +34,46 @@ jobs:
       - run: ci/selftest.sh
       - id: detect
         env:
-          # PR ではマージ結果を checkout するため、その 1 つ目の親がマージ先になる
+          # PR ではマージ結果を checkout するため、その 1 つ目の親がマージ先になる。
+          # 手動実行では空になり、全ての領域を対象にする
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
         run: |
           areas=$(ci/detect.sh "$BASE")
           echo "areas=$areas" | tee -a "$GITHUB_OUTPUT"
 
-  # kernel のジョブはここに置く (#3)
+  kernel:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.areas), 'kernel')
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45 # キャッシュがないときの上限。あれば 5 分以内を目標にする
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: key
+        run: |
+          key=$(kernel/build.sh key)
+          echo "prefix=kernel-${{ runner.arch }}-$key-" | tee -a "$GITHUB_OUTPUT"
+      # キャッシュは上書きできないため、末尾に実行番号を付けて保存し、前方一致で最新の物を使う
+      - id: cache
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: kernel/out
+          key: ${{ steps.key.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.key.outputs.prefix }}
+      - run: kernel/build.sh # キャッシュがあれば何もしない
+      - run: ci/kernel.sh
+      # PR からは参照だけにする
+      - if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-matched-key == ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: kernel/out
+          key: ${{ steps.key.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
 
   rust:
     needs: changes
@@ -68,7 +103,7 @@ jobs:
     if: always()
     needs:
       - changes
-      # kernel (#3)
+      - kernel
       - rust
       - php
     runs-on: ubuntu-latest

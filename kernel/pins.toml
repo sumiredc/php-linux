@@ -1,0 +1,14 @@
+# 取得するファイルの版と SHA-256。版を上げるときは url と sha256 を必ず一緒に直す。
+
+# GPL-2.0-only。本体は 1 CPU 用で共有メモリを使わない。複数 CPU 用 (unkernel-smp.wasm、
+# カスタムセクションの差分) は共有メモリとスレッドが要るため使わない。
+[unkernel]
+version = "0.3.0-261211-8c60aa6"
+url = "https://github.com/pithings/unkernel/releases/download/v0.3.0-261211-8c60aa6/unkernel.wasm"
+sha256 = "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b"
+
+# wasm2c だけを使う。aarch64 Linux 用の配布物がないため、ソースからビルドする。
+[wabt]
+version = "1.0.36"
+url = "https://github.com/WebAssembly/wabt/releases/download/1.0.36/wabt-1.0.36.tar.xz"
+sha256 = "aaf2515431912e191561b9d82df98850394af80e48076960161e09704a5ef7c6"

@@ -51,6 +51,7 @@ check 'crate' true "$(has_rust crates/a/src/lib.rs)"
 check '日本語のパス' true "$(has_rust crates/a/日本語.rs)"
 check 'Cargo.lock' true "$(has_rust Cargo.lock)"
 check 'ツールチェーン' true "$(has_rust rust-toolchain.toml)"
+check 'カーネル' '["kernel"]' "$(has_rust kernel/pins.toml >/dev/null; "$ci/detect.sh" "$base")"
 check 'PHP だけ' '["php"]' "$(areas_for php/src/Config.php)"
 check 'composer.lock' '["php"]' "$(areas_for composer.lock)"
 check 'PHP の検査の設定' '["php"]' "$(areas_for phpstan.neon)"
@@ -65,6 +66,7 @@ check '対象の外への移動' '["rust"]' "$("$ci/detect.sh" "$base")"
 
 check '変更なし' '[]' "$("$ci/detect.sh" HEAD)"
 check '比較元がない' "$all" "$("$ci/detect.sh" 0000000000000000000000000000000000000000 2>/dev/null)"
+check '手動実行 (比較元が空)' "$all" "$("$ci/detect.sh" '' 2>/dev/null)"
 check '比較先が不正なら失敗' 失敗 "$("$ci/detect.sh" "$base" no-such-ref >/dev/null 2>&1 && echo 成功 || echo 失敗)"
 
 mkdir -p broken/areas

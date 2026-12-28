@@ -5,12 +5,16 @@ PHP から FFI で使う、Linux サンドボックスのエンジン。開発�
 ## 開発
 
 ```sh
-ci/local.sh        # 軽量 CI と同じ検査を Docker の中で動かす
-ci/php-docker.sh   # PHP の検査だけを動かす
+ci/local.sh              # 軽量 CI と同じ検査を Docker の中で動かす
+ci/php-docker.sh         # PHP の検査だけを動かす
+kernel/build.sh          # カーネルを取得し、静的ライブラリにする (初回は数分かかる)
+kernel/build.sh check    # カーネル CI と同じ検査を Docker の中で動かす
 
 ci/php-docker.sh vendor/bin/pint php   # PHP の整形
 ci/php-docker.sh composer update       # PHP の開発用パッケージの更新
 ```
+
+カーネルのビルドの詳細は [kernel/README.md](kernel/README.md) を参照。
 
 Rust の版は `rust-toolchain.toml` で固定している。PHP は対応する最も低い版 (8.3) で検査する。
 
