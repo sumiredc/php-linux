@@ -19,6 +19,9 @@ const MEMORY_MB: std::ops::RangeInclusive<u32> = 64..=2048;
 const RETRY: Duration = Duration::from_millis(2);
 /// 終わると決めてから、残りを相手が受け取るのを待つ時間
 const GRACE: Duration = Duration::from_secs(5);
+/// ゲストのサービスが先に止まったときに、VM の停止を待つ時間。BusyBox の init は、プロセスを
+/// 止めてから電源を切るまでに、必ず 2 秒待つ
+const SHUTDOWN: Duration = Duration::from_secs(3);
 /// `Failure::Engine` に入れる、パニックの文言とコンソールの末尾それぞれの上限
 const MAX_TEXT: usize = 4096;
 
@@ -226,16 +229,27 @@ impl Control {
 
     /// ゲストとの接続の失敗を、終わる理由にする。
     fn guest_failed(&mut self, error: &io::Error) -> Stop {
-        if error.kind() != ErrorKind::ConnectionAborted {
-            return Stop::Engine(format!("ゲストとの通信に失敗した: {error}"));
-        }
-        // VM が止まった。接続が切れた少し後に、理由が届く
-        self.limit_time();
+        let until = match error.kind() {
+            // VM が止まった。接続が切れた少し後に、理由が届く
+            ErrorKind::ConnectionAborted => {
+                self.limit_time();
+                None
+            }
+            // 電源を切る途中では、VM より先にサービスが止まる
+            ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused => Some(Instant::now() + SHUTDOWN),
+            _ => Some(Instant::now()),
+        };
         loop {
             if let Err(stop) = self.check_vm() {
                 return stop;
             }
-            if let Err(stop) = self.wait(0, None, None) {
+            let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+            if left == Some(Duration::ZERO) {
+                return Stop::Engine(format!("ゲストとの通信に失敗した: {error}"));
+            }
+            if let Err(stop) = self.wait(0, None, left) {
                 return stop;
             }
         }
@@ -416,6 +430,8 @@ fn printable(bytes: &[u8], max: usize) -> String {
         .filter(|c| *c != '\r')
         .map(|c| match c {
             '\n' | '\t' => c,
+            // 行の区切りと、文字の並ぶ向きを変える文字
+            '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => char::REPLACEMENT_CHARACTER,
             c if c.is_control() => char::REPLACEMENT_CHARACTER,
             c => c,
         })
@@ -432,6 +448,17 @@ mod tests {
         assert_eq!(
             printable("\x1b[31m\0日\u{9b}\x7f".as_bytes(), 100),
             "\u{fffd}[31m\u{fffd}日\u{fffd}\u{fffd}"
+        );
+        assert_eq!(
+            printable(
+                "\u{2027}\u{2028}\u{2029}\u{202a}\u{202e}\u{202f}".as_bytes(),
+                100
+            ),
+            "\u{2027}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{202f}"
+        );
+        assert_eq!(
+            printable("\u{2065}\u{2066}\u{2069}\u{206a}".as_bytes(), 100),
+            "\u{2065}\u{fffd}\u{fffd}\u{206a}"
         );
         assert_eq!(printable(b"0123456789", 4), "6789");
         // 文字の途中で切れても、不正な文字列にならない

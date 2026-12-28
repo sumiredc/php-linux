@@ -21,14 +21,15 @@
 
 mod control;
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::{io, mem, panic, thread};
+use std::{io, mem, panic, ptr, thread};
 
 use sandbox_proto::{WORKER_FD, exit_status};
 
 use crate::event::Event;
 use crate::handle::Handle;
+use crate::log::log;
 use crate::vm::{Config, Exit, Halt, Vm};
 use control::Control;
 
@@ -42,6 +43,7 @@ struct VmEnd {
 /// 通信路が切れるか、VM が止まるまで動かし、プロセスを終了する。
 pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
     exit_on_panic();
+    unblock_signals();
     let (socket, handle, end) = match prepare() {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -73,6 +75,17 @@ pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
     // 理由を伝えて終了するのは control に任せる
     loop {
         thread::park();
+    }
+}
+
+/// 起動した側から引き継いだシグナルマスクを空にする。SIGSEGV が止められていると、ゲストの trap を
+/// 処理できずに異常終了する。スレッドはマスクを引き継ぐため、作る前に呼ぶ。
+fn unblock_signals() {
+    // SAFETY: mask は sigemptyset が初期化する。引数が正しいため、どちらも失敗しない
+    unsafe {
+        let mut mask = mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &mask, ptr::null_mut());
     }
 }
 
@@ -141,22 +154,6 @@ fn exit_on_panic() {
         }
         terminate(exit_status::PANIC);
     }));
-}
-
-/// stderr に短い文を書く。読まれないパイプなどで、すぐに書けなければ諦める。
-fn log(text: &str) {
-    let mut fd = libc::pollfd {
-        fd: io::stderr().as_raw_fd(),
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: fd と text は、呼び出しの間は有効。書ける状態のパイプは、PIPE_BUF (4096) 以下の
-    // 書き込みを待たせない
-    unsafe {
-        if libc::poll(&mut fd, 1, 0) == 1 && fd.revents & libc::POLLOUT != 0 {
-            libc::write(fd.fd, text.as_ptr().cast(), text.len().min(libc::PIPE_BUF));
-        }
-    }
 }
 
 /// プロセス全体を直ちに終わらせる。後始末の処理は動かさない。

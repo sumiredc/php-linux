@@ -104,7 +104,7 @@ pub mod exit_status {
     /// 相手が通信路を閉じた。
     pub const CLOSED: i32 = 0;
     /// VM が続けられなくなった。[`Failure::Engine`](crate::Failure::Engine) を送ってある
-    /// (相手が読まずに送れなかった場合を除く)。
+    /// が、相手が 5 秒以内に全てを読まなければ届かない。
     pub const ENGINE: i32 = 1;
     /// 相手がプロトコルに反した。版の違いと、範囲外の設定を含む。
     pub const PROTOCOL: i32 = 2;

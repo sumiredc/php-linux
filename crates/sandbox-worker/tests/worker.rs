@@ -8,7 +8,7 @@ fn worker() {}
 #[cfg(kernel_linked)]
 mod linked {
     use std::collections::BTreeMap;
-    use std::fs::File;
+    use std::fs::{self, File};
     use std::io::{self, Read, Write};
     use std::net::Shutdown;
     use std::os::fd::{AsRawFd, OwnedFd};
@@ -27,6 +27,8 @@ mod linked {
     const TIMEOUT: Duration = Duration::from_secs(60);
     /// 切断から終了までの上限。他のテストと同時に動くため、余裕を見る
     const PROMPT: Duration = Duration::from_secs(3);
+    /// これだけの間進まなければ、詰まったとみなす
+    const SETTLED: Duration = Duration::from_millis(300);
 
     fn spawn(socket: Option<OwnedFd>) -> Child {
         let mut command = Command::new(env!("CARGO_BIN_EXE_php-linux-worker"));
@@ -49,6 +51,11 @@ mod linked {
                 if result < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                // ワーカーが自分で空に戻すことを、全てのテストで前提にする
+                let mut mask = std::mem::zeroed();
+                libc::sigemptyset(&mut mask);
+                libc::sigaddset(&mut mask, libc::SIGSEGV);
+                libc::sigprocmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
                 Ok(())
             });
         }
@@ -221,6 +228,72 @@ mod linked {
             }
         }
 
+        /// スレッドごとの、`/proc/<pid>/task/<tid>/` にあるファイルの中身
+        fn threads(&self, file: &str) -> Vec<String> {
+            fs::read_dir(format!("/proc/{}/task", self.child.id()))
+                .unwrap()
+                .map(|task| fs::read_to_string(task.unwrap().path().join(file)).unwrap())
+                .collect()
+        }
+
+        /// 通信路のスレッドが使った CPU 時間 (utime + stime)
+        fn control_cpu(&self) -> Duration {
+            let stats = self.threads("stat");
+            let stat = stats.iter().find_map(|stat| stat.split_once("(control) "));
+            // 名前の次が 3 番目の項目
+            let fields: Vec<_> = stat.unwrap().1.split(' ').collect();
+            let ticks: u64 = [14, 15]
+                .map(|n| fields[n - 3].parse::<u64>().unwrap())
+                .iter()
+                .sum();
+            // SAFETY: 引数に条件はない
+            let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            Duration::from_millis(ticks * 1000 / per_second as u64)
+        }
+
+        /// ワーカーの出力を読まず、詰まって増えなくなるまで待つ。
+        fn wait_for_blocked_output(&self) {
+            let mut last = 0;
+            let mut since = Instant::now();
+            while last == 0 || since.elapsed() < SETTLED {
+                assert!(since.elapsed() < TIMEOUT);
+                let mut queued = 0;
+                // SAFETY: queued は書き込める
+                let result =
+                    unsafe { libc::ioctl(self.socket.as_raw_fd(), libc::FIONREAD, &mut queued) };
+                assert_eq!(result, 0);
+                if queued != last {
+                    (last, since) = (queued, Instant::now());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// どこにも入らなくなるまで stdin を送る。
+        fn fill_stdin(&self) {
+            let mut bytes = Vec::new();
+            let stdin = Request::Stdin(vec![0; MAX_DATA]);
+            for _ in 0..64 {
+                stdin.encode(&mut bytes).unwrap();
+            }
+            self.socket.set_nonblocking(true).unwrap();
+            let mut sent = 0;
+            let mut since = Instant::now();
+            while since.elapsed() < SETTLED {
+                match (&self.socket).write(&bytes[sent..]) {
+                    Ok(count) => {
+                        assert!(count > 0, "全て送れてしまった");
+                        sent += count;
+                        since = Instant::now();
+                    }
+                    Err(error) => {
+                        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+
         /// 終了を待ち、終了コードと、かかった時間を返す。stdout と stderr には何も出ないこと。
         fn wait(&mut self, limit: Duration) -> (i32, Duration) {
             let start = Instant::now();
@@ -379,6 +452,56 @@ mod linked {
         worker.close();
     }
 
+    fn blocked_output() -> Worker {
+        let worker = Worker::opened();
+        worker.send(&Request::Exec(request(&["yes"])));
+        worker.wait_for_blocked_output();
+        worker
+    }
+
+    fn blocked_stdin() -> Worker {
+        let worker = Worker::opened();
+        worker.send(&Request::Exec(request(&["sleep", "1000"])));
+        worker.fill_stdin();
+        worker
+    }
+
+    #[test]
+    fn waiting_does_not_use_the_cpu() {
+        const WINDOW: Duration = Duration::from_millis(500);
+        for (name, worker) in [
+            ("待機中", Worker::opened()),
+            ("出力が詰まっている", blocked_output()),
+            ("stdin が詰まっている", blocked_stdin()),
+        ] {
+            // 遅い環境では落ち着くまでに時間がかかる。空回りしていれば、何度測っても減らない
+            let measure = || {
+                let before = worker.control_cpu();
+                thread::sleep(WINDOW);
+                worker.control_cpu() - before
+            };
+            let limit = WINDOW / 25;
+            let used: Vec<_> = (0..10)
+                .map_while(|_| Some(measure()).filter(|used| *used > limit))
+                .collect();
+            assert!(used.len() < 10, "{name}: {WINDOW:?} ごとに {used:?}");
+        }
+    }
+
+    #[test]
+    fn inherited_signal_mask_is_cleared() {
+        // spawn が SIGSEGV を止めている。止まったままだと、ゲストの trap で異常終了する
+        let worker = Worker::opened();
+        let threads = worker.threads("status");
+        assert_eq!(threads.len(), 2);
+        for status in threads {
+            let mask = status.lines().find_map(|l| l.strip_prefix("SigBlk:"));
+            let mask = u64::from_str_radix(mask.unwrap().trim(), 16).unwrap();
+            assert_eq!(mask, 0, "{status}");
+        }
+        worker.close();
+    }
+
     #[test]
     fn disconnection_ends_the_worker_in_every_state() {
         let running = |script: &str, wait_ms| {
@@ -405,16 +528,8 @@ mod linked {
             }),
             ("実行中", &|| running("sleep 1000", 100)),
             ("計算中", &|| running("while :; do :; done", 200)),
-            ("出力が詰まっている", &|| running("yes", 500)),
-            ("stdin が詰まっている", &|| {
-                let worker = running("sleep 1000", 0);
-                worker.socket.set_nonblocking(true).unwrap();
-                let data = binary(4_000_000);
-                let error = send_stdin(&worker.socket, &data).unwrap_err();
-                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-                thread::sleep(Duration::from_millis(200));
-                worker
-            }),
+            ("出力が詰まっている", &blocked_output),
+            ("stdin が詰まっている", &blocked_stdin),
             ("残りの stdin を待っている", &|| {
                 let mut worker = running("exit 0", 0);
                 assert_eq!(worker.reply(), Some(SUCCESS));
@@ -425,25 +540,20 @@ mod linked {
             for (name, start) in states {
                 scope.spawn(move || {
                     // fd を持ち続ける者がいても、shutdown なら伝わる
-                    let mut worker = start();
-                    let other = worker.socket.try_clone().unwrap();
-                    worker.socket.shutdown(Shutdown::Both).unwrap();
-                    let shutdown = worker.wait(PROMPT);
-                    drop(other);
-
+                    let shutdown = [Shutdown::Both, Shutdown::Write].map(|how| {
+                        let mut worker = start();
+                        let _other = worker.socket.try_clone().unwrap();
+                        worker.socket.shutdown(how).unwrap();
+                        worker.wait(PROMPT)
+                    });
                     let mut worker = start();
                     let (unused, _) = UnixStream::pair().unwrap();
                     drop(std::mem::replace(&mut worker.socket, unused));
-                    let close = worker.wait(PROMPT);
+                    let results = [shutdown[0], shutdown[1], worker.wait(PROMPT)];
 
-                    assert_eq!((shutdown.0, close.0), (0, 0), "{name}");
-                    writeln!(
-                        io::stderr(),
-                        "切断 ({name}): {:?}, {:?}",
-                        shutdown.1,
-                        close.1
-                    )
-                    .unwrap();
+                    assert_eq!(results.map(|(code, _)| code), [0; 3], "{name}");
+                    let times = results.map(|(_, elapsed)| elapsed);
+                    writeln!(io::stderr(), "切断 ({name}): {times:?}").unwrap();
                 });
             }
         });
@@ -468,6 +578,22 @@ mod linked {
         assert_eq!(worker.run("(sleep 0.3; reboot -f) &").end, SUCCESS);
         let message = worker.engine_failure();
         assert!(message.contains("再起動"), "{message}");
+        worker.expect_exit(exit_status::ENGINE);
+    }
+
+    #[test]
+    fn an_orderly_shutdown_is_reported_as_the_end_of_the_vm() {
+        // VM より先にサービスが止まり、実行中の接続が切れる
+        for (command, reason) in [("poweroff", "電源を切った"), ("reboot", "再起動")] {
+            let mut worker = Worker::opened();
+            let message = engine_message(worker.run(&format!("{command}; sleep 1000")).end);
+            assert!(message.contains(reason), "{message}");
+            worker.expect_exit(exit_status::ENGINE);
+        }
+        // サービスだけが止まったら、いつまでも待たない
+        let mut worker = Worker::opened();
+        let message = engine_message(worker.run("kill -9 $PPID; sleep 1000").end);
+        assert!(message.contains("通信に失敗した"), "{message}");
         worker.expect_exit(exit_status::ENGINE);
     }
 
