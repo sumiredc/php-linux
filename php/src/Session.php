@@ -46,6 +46,7 @@ final class Session
      * @param list<string> $command シェルは介さない
      * @param string $stdin バイト列
      * @param array<string, string> $env ホストの環境変数は引き継がない
+     * @param int $timeoutMs まだ対応していない。既定値のままでも期限は働かず、変えると例外になる (#17)
      *
      * @throws Exception\SandboxException コマンドが終了しなかったとき。終了コードが 0 以外でも投げない
      */

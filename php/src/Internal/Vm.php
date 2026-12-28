@@ -12,6 +12,8 @@ use FFI\CData;
  *
  * `CData` は外に出さない。`.so` が返した結果は、PHP の文字列に写してすぐに解放する。
  *
+ * クロージャの引数には `SensitiveParameter` を付ける。取り込んだ環境変数や stdin が、例外のトレースから見えるため。
+ *
  * @internal
  */
 final class Vm
@@ -33,13 +35,19 @@ final class Vm
 
     public function __destruct()
     {
-        $this->close();
+        // 非同期のシグナルハンドラーの例外が、close() の始まりに割り込むと、閉じないまま終わる。
+        // もう一度呼べば必ず閉じる。閉じてあれば何もしない
+        try {
+            $this->close();
+        } finally {
+            $this->close();
+        }
     }
 
     /**
      * @param \Closure(): string $request
      */
-    public static function open(\Closure $request): self
+    public static function open(#[\SensitiveParameter] \Closure $request): self
     {
         $ffi = self::library();
         $json = self::encode($request, sessionAlive: false);
@@ -58,7 +66,7 @@ final class Vm
     /**
      * @param \Closure(): string $request
      */
-    public function exec(\Closure $request, #[\SensitiveParameter] string $stdin): Outcome
+    public function exec(#[\SensitiveParameter] \Closure $request, #[\SensitiveParameter] string $stdin): Outcome
     {
         $session = $this->session;
         if ($session === null) {
@@ -116,7 +124,7 @@ final class Vm
     /**
      * @param \Closure(): string $request
      */
-    private static function encode(\Closure $request, bool $sessionAlive): string
+    private static function encode(#[\SensitiveParameter] \Closure $request, bool $sessionAlive): string
     {
         try {
             return $request();
@@ -137,18 +145,22 @@ final class Vm
      * @param \Closure(): T $call
      * @return T
      */
-    private static function withoutSignalHandlers(\Closure $call): mixed
+    private static function withoutSignalHandlers(#[\SensitiveParameter] \Closure $call): mixed
     {
         if (!function_exists('pcntl_async_signals') || !pcntl_async_signals()) {
             return $call();
         }
         pcntl_async_signals(false);
+        // try の中で return すると、finally の終わりでハンドラーが例外を投げたときに、戻り値が破棄されずに
+        // 失われる。VM なら、閉じられずに残る
         try {
-            return $call();
+            $value = $call();
         } finally {
             pcntl_async_signals(true);
             pcntl_signal_dispatch();
         }
+
+        return $value;
     }
 
     private static function library(): FFI
@@ -176,7 +188,11 @@ final class Vm
             }
         }
 
-        $version = $ffi->sandbox_abi_version();
+        try {
+            $version = $ffi->sandbox_abi_version();
+        } catch (FFI\Exception $e) {
+            throw self::unusable("ABI の版が分からない: {$e->getMessage()}", $e);
+        }
         if ($version !== self::ABI_VERSION) {
             throw self::unusable("ABI の版が違う (PHP は " . self::ABI_VERSION . "、.so は {$version})");
         }

@@ -6,6 +6,8 @@ namespace PhpLinux\Exception;
 
 /**
  * このライブラリが投げる例外。
+ *
+ * `getMessage()` も信頼できない値として扱う。ゲストが作った文字列や改行を含むことがある。
  */
 interface SandboxException extends \Throwable
 {

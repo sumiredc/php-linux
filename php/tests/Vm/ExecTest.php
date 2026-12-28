@@ -118,6 +118,9 @@ final class ExecTest extends VmTestCase
         self::assertTrue($e->getStdout() === substr($data, 0, 8388608 - 4), strlen($e->getStdout()) . ' バイト');
         self::assertFalse($e->isSessionAlive());
 
+        // .so を呼ぶ前に断るときも、VM がもうないことを伝える
+        $e = self::assertThrows(InvalidArgumentException::class, fn() => $session->exec(["\xff"]));
+        self::assertFalse($e->isSessionAlive());
         self::assertThrows(SessionClosedException::class, fn() => self::sh($session, 'true'));
     }
 

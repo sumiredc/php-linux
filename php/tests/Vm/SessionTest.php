@@ -157,7 +157,7 @@ final class SessionTest extends VmTestCase
     public function testExceptionFromASignalHandlerLeaksNothing(): void
     {
         $caught = 0;
-        $async = pcntl_async_signals(true);
+        $async = pcntl_async_signals(false);
         pcntl_signal(SIGALRM, static fn() => throw new \RuntimeException('alarm'));
         try {
             // .so の呼び出し中に届いたシグナルのハンドラーは、.so から戻った直後に動く
@@ -165,11 +165,15 @@ final class SessionTest extends VmTestCase
                 $killer = proc_open(['sh', '-c', "sleep {$after}; kill -ALRM " . getmypid()], [], $pipes);
                 self::assertIsResource($killer);
                 try {
+                    // try の前に届いても、例外はこの中で投げられる。先に届いていれば $call の中で処理される
+                    pcntl_async_signals(true);
                     $call();
                     usleep(1_000_000); // 呼び出しの後に届くときは、ここで受け取る
                 } catch (\RuntimeException $e) {
                     self::assertSame('alarm', $e->getMessage());
                     $caught++;
+                } finally {
+                    pcntl_async_signals(false);
                 }
                 while (proc_get_status($killer)['running']) {
                     usleep(1000);
