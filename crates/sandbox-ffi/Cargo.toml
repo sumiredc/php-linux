@@ -1,0 +1,19 @@
+[package]
+name = "sandbox-ffi"
+description = "PHP から FFI で使う C ABI とワーカーの管理"
+license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "php_linux_sandbox"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "0.2"
+sandbox-proto = { path = "../sandbox-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -8,3 +8,4 @@ kernel/check.sh
 kernel/test.sh
 images/fetch.sh
 ci/worker.sh
+ci/ffi.sh
