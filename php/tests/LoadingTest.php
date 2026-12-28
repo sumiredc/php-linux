@@ -54,6 +54,12 @@ final class LoadingTest extends TestCase
         $this->assertUnusable('php_linux_sandbox.ffi.h を読み込めない');
     }
 
+    public function testHeaderOfAnotherLibrary(): void
+    {
+        $this->writeHeader('int getpid(void);');
+        $this->assertUnusable('ABI の版が分からない');
+    }
+
     public function testDisabledFfi(): void
     {
         $this->writeHeader('');
