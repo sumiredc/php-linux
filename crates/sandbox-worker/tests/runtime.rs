@@ -2,15 +2,17 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::io::Write;
 use std::mem::{self, offset_of};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::{env, ptr};
 
 use sandbox_worker::{
     Memory, RawFuncRef, RawFuncRefTable, RawMemory, Runtime, Stack, Step, Suspender, Task, Trap,
-    WASM_PAGE_SIZE,
+    WASM_PAGE_SIZE, host_functions,
 };
 
 unsafe extern "C" {
@@ -36,6 +38,7 @@ unsafe extern "C" {
 
     fn fx_recurse(depth: u32) -> u32;
     fn fx_huge_frame() -> u32;
+    fn fx_consume(size: u32, callback: unsafe extern "C" fn());
     fn fx_callback(callback: unsafe extern "C" fn(*mut c_void), argument: *mut c_void);
 
     fn wasm_rt_grow_memory(memory: *mut RawMemory, delta_pages: u64) -> u64;
@@ -44,6 +47,8 @@ unsafe extern "C" {
 }
 
 const STACK_SIZE: usize = 256 * 1024;
+/// ホスト関数用に、`STACK_SIZE` とは別に確保される大きさ
+const HOST_RESERVE: usize = 64 * 1024;
 const PAGES: u64 = 3;
 const SIZE: u32 = (PAGES * WASM_PAGE_SIZE) as u32;
 
@@ -314,6 +319,73 @@ fn stack_exhaustion_traps() {
     assert_eq!(run!(vm, |_| fx_recurse(u32::MAX)), exhausted);
 }
 
+static SHARED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// ロック、malloc、stdout を使う、ありがちなホスト関数の処理
+fn use_locks_and_libc() {
+    let mut shared = SHARED.try_lock().expect("ロックが残っている");
+    shared.push(format!("{:?} {:.3}", std::time::Instant::now(), 1.5));
+    let mut stdout = std::io::stdout().lock();
+    write!(stdout, "").unwrap();
+    print!("{}", shared.len()); // テスト中は、標準ライブラリが別のロックの中に溜める
+    // 大きさごとに malloc の経路が違う
+    for size in [16, 2000, 40_000, 300_000] {
+        shared.push(String::with_capacity(size));
+    }
+    shared.clear();
+    shared.shrink_to_fit();
+}
+
+host_functions! {
+    fn locking() {
+        use_locks_and_libc();
+        Ok(())
+    }
+
+    fn failing_with_a_lock() {
+        let _guard = SHARED_BY_FAILING.lock().unwrap();
+        Err(Trap::Unreachable)
+    }
+}
+
+static SHARED_BY_FAILING: Mutex<()> = Mutex::new(());
+
+/// ゲストがどの深さからホスト関数を呼んでも、ロックや malloc の途中で捨てられないこと。
+#[test]
+fn host_functions_never_run_out_of_stack() {
+    let vm = Vm::new();
+    let total = (STACK_SIZE + HOST_RESERVE) as u32;
+    let (mut done, mut exhausted) = (0, 0);
+    for left in (0..HOST_RESERVE as u32 + 8192).step_by(16) {
+        match run!(vm, |_| fx_consume(total - left, locking)) {
+            Ok(()) => done += 1,
+            Err(trap) => {
+                assert_eq!(trap, Trap::StackExhausted);
+                exhausted += 1;
+                use_locks_and_libc();
+                // 別のスレッドから見ても、malloc が使える
+                if exhausted % 256 == 0 {
+                    std::thread::spawn(|| drop(vec![1_u8; 5000]))
+                        .join()
+                        .unwrap();
+                }
+            }
+        }
+    }
+    assert!(
+        done > 0 && exhausted > HOST_RESERVE / 16,
+        "{done} {exhausted}"
+    );
+}
+
+#[test]
+fn a_host_function_drops_its_values_before_trapping() {
+    let vm = Vm::new();
+    let result = run!(vm, |_| fx_consume(0, failing_with_a_lock));
+    assert_eq!(result, Err(Trap::Unreachable));
+    assert!(SHARED_BY_FAILING.try_lock().is_ok());
+}
+
 #[test]
 fn traps_can_repeat() {
     let vm = Vm::new();
@@ -332,9 +404,12 @@ fn traps_can_repeat() {
     assert_eq!(blocked, 0);
 }
 
-unsafe extern "C" fn suspend(suspender: *mut c_void) {
-    // SAFETY: suspend_in_c が、動いている Task の Suspender を渡す
-    unsafe { &*suspender.cast::<Suspender<'_, ()>>() }.suspend(());
+host_functions! {
+    fn suspend(suspender: *mut c_void) {
+        // SAFETY: suspend_in_c が、動いている Task の Suspender を渡す
+        unsafe { &*suspender.cast::<Suspender<'_, ()>>() }.suspend(());
+        Ok(())
+    }
 }
 
 /// `wasm_switch_to` のように、C から呼ばれた関数の中で中断する。
@@ -485,7 +560,7 @@ crash_test!(guard_of_another_task, SIGSEGV, || {
     });
     vm.runtime.resume(&mut other, &vm.memory);
     // スタックの上の方にある変数の位置から、使える範囲の下にあるガードの中を指す
-    let guard = address.get() - STACK_SIZE;
+    let guard = address.get() - STACK_SIZE - HOST_RESERVE;
     // SAFETY: わざと違反する
     let _ = vm.run(move |_| unsafe { ptr::with_exposed_provenance::<u8>(guard).read_volatile() });
 });
@@ -507,9 +582,43 @@ crash_test!(unknown_trap_code, SIGABRT, || {
     let _: Result<(), _> = vm.run(|_| unsafe { wasm_rt_trap(99) });
 });
 
-unsafe extern "C" fn panicking(_: *mut c_void) {
-    panic!("ホスト関数の不具合");
+host_functions! {
+    fn panicking(_argument: *mut c_void) {
+        panic!("ホスト関数の不具合");
+    }
+
+    fn overflowing(_argument: *mut c_void) {
+        // SAFETY: ホスト関数用の分を自分で使い切り、落ちることを確かめる
+        unsafe { fx_recurse(u32::MAX) };
+        Ok(())
+    }
+
+    fn trusting_the_guest(memory: *mut c_void) {
+        // SAFETY: 範囲を検査せずに読み、落ちることを確かめる
+        unsafe { fx_load8(memory.cast(), SIZE, 0) };
+        Ok(())
+    }
+
+    fn trapping_directly(_argument: *mut c_void) {
+        // SAFETY: 戻らない
+        unsafe { wasm_rt_trap(1) }
+    }
 }
+
+crash_test!(stack_overflow_in_a_host_function, SIGSEGV, || {
+    let vm = Vm::new();
+    let _ = run!(vm, |_| fx_callback(overflowing, ptr::null_mut()));
+});
+
+crash_test!(out_of_bounds_in_a_host_function, SIGSEGV, || {
+    let vm = Vm::new();
+    let _ = run!(vm, |m| fx_callback(trusting_the_guest, m.cast()));
+});
+
+crash_test!(wasm_rt_trap_in_a_host_function, SIGABRT, || {
+    let vm = Vm::new();
+    let _ = run!(vm, |_| fx_callback(trapping_directly, ptr::null_mut()));
+});
 
 crash_test!(panic_does_not_unwind_through_c, SIGABRT, || {
     let vm = Vm::new();

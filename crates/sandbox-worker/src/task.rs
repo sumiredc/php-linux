@@ -12,15 +12,20 @@ use crate::trap::{self, Context, Runtime, Trap};
 /// ため、libc のどのフレームよりも大きく取る。ページサイズの倍数でもある (最大 64 KiB)。
 const GUARD_SIZE: usize = 64 * 1024;
 
+/// ホスト関数のために残しておく大きさ。[`host_functions!`](crate::host_functions) が検査する。
+pub(crate) const HOST_RESERVE: usize = 64 * 1024;
+
 /// ガードページ付きのスタック。
 pub struct Stack(Mapping);
 
 impl Stack {
-    /// `size` は使える大きさで、64 KiB 単位に切り上げる。ガードの分は含まない。
+    /// `size` は変換後の C が使える大きさで、64 KiB 単位に切り上げる。
+    /// この他に、ホスト関数用の 64 KiB とガードを確保する。
     pub fn new(size: usize) -> io::Result<Self> {
         let size = size
             .max(1)
             .checked_next_multiple_of(GUARD_SIZE)
+            .and_then(|size| size.checked_add(HOST_RESERVE))
             .filter(|size| *size <= isize::MAX as usize - GUARD_SIZE)
             .ok_or(io::ErrorKind::InvalidInput)?;
         let mapping = Mapping::reserve(GUARD_SIZE + size)?;
@@ -39,7 +44,8 @@ impl Stack {
     }
 }
 
-// SAFETY: base と limit は 64 KiB 境界にあり、下端にガードがある。使える大きさは 64 KiB 以上
+// SAFETY: base と limit はページ境界にあり (大きさは 64 KiB の倍数)、必要な 16 バイト境界を満たす。
+// 下端にガードがあり、使える大きさは 64 KiB 以上
 unsafe impl corosensei::stack::Stack for Stack {
     fn base(&self) -> StackPointer {
         StackPointer::new(self.0.range().end).unwrap()
@@ -86,8 +92,12 @@ impl<Y: 'static> Task<Y> {
     /// # Safety
     ///
     /// trap したときと、中断したまま Task を破棄したときは、スタックの中身をデストラクターを
-    /// 動かさずに捨てる (longjmp と同じ)。trap か中断が起こりうる間、`body` とそこから呼ぶ関数は、
-    /// デストラクターが動くことを安全性の前提にする値をスタックに置いてはならない。
+    /// 動かさずに捨てる (longjmp と同じ)。そのため:
+    /// - trap か中断が起こりうる所では、デストラクターが動くことを前提にする値 (ロック、借用など)
+    ///   をスタックに置かず、malloc や stdio など libc の処理の途中でもないこと。
+    /// - `body` から呼ぶ C が Rust を呼び返すときは、
+    ///   [`host_functions!`](crate::host_functions) で定義した関数だけを呼ぶこと。
+    /// - ホスト関数は、ゲストから来たポインタの範囲を、アクセス違反に頼らず自分で検査すること。
     pub unsafe fn new<F>(stack: Stack, body: F) -> Self
     where
         F: FnOnce(&Suspender<'_, Y>) + 'static,

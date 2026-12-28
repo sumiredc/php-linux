@@ -13,7 +13,9 @@ mod linked {
     use std::mem::{self, offset_of};
     use std::ptr;
 
-    use sandbox_worker::{Memory, RawFuncRefTable, RawMemory, Runtime, Stack, Step, Task, Trap};
+    use sandbox_worker::{
+        Memory, RawFuncRefTable, RawMemory, Runtime, Stack, Step, Task, Trap, host_functions,
+    };
 
     /// `kernel.h` の `w2c_kernel`
     #[repr(C)]
@@ -40,12 +42,12 @@ mod linked {
         fn w2c_kernel_0x5F_indirect_function_table(kernel: *mut Kernel) -> *mut RawFuncRefTable;
         fn w2c_kernel_0x5Fstart(kernel: *mut Kernel);
         fn w2c_kernel_ret_from_fork(kernel: *mut Kernel, prev: u64, next: u64);
-        fn wasm_rt_trap(code: u32) -> !;
     }
 
-    #[unsafe(no_mangle)]
-    extern "C" fn w2c_env_memory(env: *mut RawMemory) -> *mut RawMemory {
-        env
+    host_functions! {
+        fn w2c_env_memory(env: *mut RawMemory) -> *mut RawMemory {
+            Ok(env)
+        }
     }
 
     /// instantiate してから `entry` を呼ぶ。どちらも Task の中で動かす。
@@ -98,13 +100,11 @@ mod linked {
     }
 
     macro_rules! unimplemented_host_functions {
-        ($($name:ident)*) => {$(
-            #[unsafe(no_mangle)]
-            extern "C" fn $name() -> ! {
-                // SAFETY: Task の中で呼ばれ、戻らない
-                unsafe { wasm_rt_trap(Trap::Unreachable as u32) }
-            }
-        )*};
+        ($($name:ident)*) => {
+            host_functions! {$(
+                fn $name() { Err(Trap::Unreachable) }
+            )*}
+        };
     }
 
     unimplemented_host_functions! {

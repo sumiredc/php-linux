@@ -119,6 +119,15 @@ uint32_t fx_huge_frame(void) {
   return (uint8_t)buffer[0];
 }
 
+/* スタックを size バイト使ってから callback を呼ぶ */
+void fx_consume(uint32_t size, void (*callback)(void)) {
+  __attribute__((unused)) volatile char buffer[size + 1];
+  buffer[0] = 1;
+  buffer[size] = 2;
+  callback();
+  __asm__ volatile("");
+}
+
 /* C のフレームを挟んで Rust を呼ぶ */
 void fx_callback(void (*callback)(void*), void* argument) {
   callback(argument);

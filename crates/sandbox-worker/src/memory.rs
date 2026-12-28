@@ -2,6 +2,7 @@ use std::io;
 use std::ops::Range;
 use std::ptr::NonNull;
 
+use crate::host_functions;
 use crate::mapping::{self, Mapping};
 
 pub const WASM_PAGE_SIZE: u64 = 65536;
@@ -76,31 +77,32 @@ impl Drop for Memory {
     }
 }
 
-/// # Safety
-///
-/// `memory` は、生きている [`Memory`] の [`as_ptr`](Memory::as_ptr) であること。
-#[unsafe(no_mangle)]
-unsafe extern "C" fn wasm_rt_grow_memory(memory: *mut RawMemory, delta_pages: u64) -> u64 {
-    // SAFETY: 呼び出し側の条件による。この関数の間、他に触る者はいない
-    let memory = unsafe { &mut *memory };
-    let old_pages = memory.pages;
-    let Some(pages) = old_pages
-        .checked_add(delta_pages)
-        .filter(|pages| *pages <= memory.max_pages)
-    else {
-        return u32::MAX.into();
-    };
-    // SAFETY: max_pages は予約の中に収まる。size は常に予約の先頭からの長さ
-    let result = unsafe {
-        mapping::allow(
-            memory.data.add(memory.size as usize),
-            (delta_pages * WASM_PAGE_SIZE) as usize,
-        )
-    };
-    if result.is_err() {
-        return u32::MAX.into();
+host_functions! {
+    /// # Safety
+    ///
+    /// `memory` は、生きている [`Memory`] の [`as_ptr`](Memory::as_ptr) であること。
+    fn wasm_rt_grow_memory(memory: *mut RawMemory, delta_pages: u64) -> u64 {
+        // SAFETY: 呼び出し側の条件による。この関数の間、他に触る者はいない
+        let memory = unsafe { &mut *memory };
+        let old_pages = memory.pages;
+        let Some(pages) = old_pages
+            .checked_add(delta_pages)
+            .filter(|pages| *pages <= memory.max_pages)
+        else {
+            return Ok(u32::MAX.into());
+        };
+        // SAFETY: max_pages は予約の中に収まる。size は常に予約の先頭からの長さ
+        let result = unsafe {
+            mapping::allow(
+                memory.data.add(memory.size as usize),
+                (delta_pages * WASM_PAGE_SIZE) as usize,
+            )
+        };
+        if result.is_err() {
+            return Ok(u32::MAX.into());
+        }
+        memory.pages = pages;
+        memory.size = pages * WASM_PAGE_SIZE;
+        Ok(old_pages)
     }
-    memory.pages = pages;
-    memory.size = pages * WASM_PAGE_SIZE;
-    old_pages
 }

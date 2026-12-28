@@ -2,11 +2,12 @@ use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 use std::marker::PhantomData;
 use std::ops::Range;
+use std::sync::atomic::{Ordering, compiler_fence};
 use std::{io, mem, process, ptr};
 
 use corosensei::trap::{CoroutineTrapHandler, TrapHandlerRegs};
 
-use crate::task::Stack;
+use crate::task::{HOST_RESERVE, Stack};
 
 /// VM を続行できなくなった理由。値は `wasm_rt_trap_t` と同じ。
 #[repr(u32)]
@@ -69,6 +70,8 @@ pub(crate) struct Context {
     guard: Span,
     memory: Span,
     escape: Option<Escape>,
+    /// ホスト関数の中にいる。この間の trap はワーカーの不具合とみなす
+    in_host: bool,
 }
 
 thread_local! {
@@ -88,6 +91,7 @@ impl Context {
             guard: guard.into(),
             memory: (0..0).into(),
             escape: None,
+            in_host: false,
         }
     }
 
@@ -106,6 +110,37 @@ pub(crate) fn set_escape(yielder: *const (), function: unsafe fn(*const (), Trap
     let mut context = CURRENT.get().expect("Task の中で呼ばれる");
     context.escape = Some(Escape { yielder, function });
     CURRENT.set(Some(context));
+}
+
+/// ホスト関数に入る。スタックの残りが足りなければ trap する。入る前の状態を返す。
+#[inline(always)]
+pub(crate) fn enter_host() -> bool {
+    let marker = 0_u8;
+    let position = &raw const marker as usize;
+    match CURRENT.get() {
+        Some(context) if position.saturating_sub(context.guard.end) < HOST_RESERVE => {
+            raise(Trap::StackExhausted)
+        }
+        Some(context) => {
+            set_in_host(true);
+            context.in_host
+        }
+        None => false,
+    }
+}
+
+/// `outer` は [`enter_host`] が返した値
+pub(crate) fn leave_host(outer: bool) {
+    set_in_host(outer);
+}
+
+fn set_in_host(in_host: bool) {
+    // シグナルハンドラーが読むため、前後のメモリアクセスと順番を入れ替えさせない
+    compiler_fence(Ordering::SeqCst);
+    if let Some(context) = CURRENT.get() {
+        CURRENT.set(Some(Context { in_host, ..context }));
+    }
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// trap を処理する準備。Task を動かすスレッドごとに 1 つ作る。
@@ -174,22 +209,35 @@ extern "C" fn wasm_rt_is_initialized() -> bool {
     INITIALIZED.get()
 }
 
-/// 動いている Task を捨てて、resume の呼び出し元に戻る。
-///
-/// Task の外で呼ばれるか、値が不正なら、戻る先がないためプロセスを終了する。
+/// 変換後の C が呼ぶ。Rust からは、代わりに `host_functions!` の本体で `Err` を返す。
 #[unsafe(no_mangle)]
 extern "C" fn wasm_rt_trap(code: u32) -> ! {
-    if let Some(trap) = Trap::from_code(code)
-        && let Some(escape) = CURRENT.get().and_then(|context| context.escape)
+    match Trap::from_code(code) {
+        Some(trap) => raise(trap),
+        None => {
+            eprintln!("trap の値が不正: {code}");
+            process::abort()
+        }
+    }
+}
+
+/// 動いている Task を捨てて、resume の呼び出し元に戻る。
+///
+/// Task の外では戻る先がなく、ホスト関数の本体では捨ててよい状態と限らないため、
+/// プロセスを終了する。
+pub(crate) fn raise(trap: Trap) -> ! {
+    if let Some(context) = CURRENT.get()
+        && !context.in_host
+        && let Some(escape) = context.escape
     {
         // SAFETY: CURRENT は今動いている Task の物なので、yielder も生きている
         unsafe { (escape.function)(escape.yielder, trap) };
     }
-    eprintln!("Task の外で trap した: {code}");
+    eprintln!("Task の外か、ホスト関数の中で trap した: {trap:?}");
     process::abort()
 }
 
-/// Task の中の範囲外アクセスとスタック溢れを trap にする。
+/// 変換後の C の範囲外アクセスとスタック溢れを trap にする。
 ///
 /// ここではスタックを切り替えず、割り込まれた側のレジスターを書き換えて戻る。
 /// シグナルマスクと sigaltstack の状態は、カーネルが元に戻す。
@@ -202,7 +250,10 @@ unsafe extern "C" fn on_segv(
     let (info, context) = unsafe { (&*info, &mut *context.cast::<libc::ucontext_t>()) };
     // 0 以下は kill などで送られた物で、si_addr に意味がない
     let is_fault = info.si_code > 0;
-    if is_fault && let Some(current) = CURRENT.get() {
+    if is_fault
+        && let Some(current) = CURRENT.get()
+        && !current.in_host
+    {
         // SAFETY: カーネルが送る SIGSEGV には si_addr がある
         let address = unsafe { info.si_addr() } as usize;
         let trap = if current.memory.contains(address) {
