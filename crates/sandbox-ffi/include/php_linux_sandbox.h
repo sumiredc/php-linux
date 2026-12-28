@@ -36,6 +36,15 @@ uint32_t sandbox_abi_version(void);
 // `config_json` は JSON のオブジェクト。既定値だけなら `{}` を渡す。成功すると `status` は `ok` で、
 // `*out` にセッションが入る。失敗すると `*out` は NULL になる。`out` が NULL なら `invalid_request`。
 //
+// | フィールド | 型 | 既定値 | 内容 |
+// | --- | --- | --- | --- |
+// | `memory_limit_mb` | 整数 | 128 | ゲストの RAM。64 から 2048 |
+// | `image` | null | null | 基本イメージ。登録名の指定には、まだ対応していない |
+// | `jit` | 真偽値 | false | `true` には、まだ対応していない |
+//
+// 未知のフィールド、まだ対応していないフィールド (期限など)、範囲外の値は、無視せずに
+// `invalid_request` にする。同じ名前のフィールドが複数あれば、最後の物を使う。
+//
 // 戻り値は NULL にならない。`sandbox_result_free` で解放する。
 //
 // # Safety
@@ -49,6 +58,20 @@ sandbox_result *sandbox_open(const char *config_json,
 //
 // `request_json` は JSON のオブジェクト。`stdin_data` は、`stdin_len` が 0 なら NULL でもよい。
 // `session` が NULL なら `invalid_request`。
+//
+// | フィールド | 型 | 既定値 | 内容 |
+// | --- | --- | --- | --- |
+// | `command` | 文字列の配列 | 必須 | プログラムと引数。シェルは介さない。プログラムは空にできない |
+// | `env` | オブジェクト | `{}` | 値は文字列。名前は空にできず、`=` を含められない |
+// | `cwd` | 文字列 | `/work` | 空にできない |
+// | `user` | 文字列 | `user` | 名前か uid。1 から 64 バイト |
+//
+// - 今の基本イメージには `/work` も `user` もない。`cwd` と `user` を省略すると `start_failed` になる
+// - `env` が空のときは、省略するか `{}` にする。`[]` は `invalid_request` になる
+// - 文字列は NUL を含められない。全体で 64 KiB 未満 (引数、`名前=値`、`cwd`、`user` の長さと、
+//   それぞれの 3 バイト、固定の 13 バイトの合計が 65535 以下)
+// - 未知のフィールド、まだ対応していないフィールド (`timeout_ms` など)、範囲外の値は、無視せずに
+//   `invalid_request` にする。同じ名前のフィールドが複数あれば、最後の物を使う
 //
 // stdout と stderr の合計が 8 MiB を超えると、VM を破棄して `output_limit` を返す。時間の期限はまだない。
 //
@@ -84,6 +107,9 @@ void sandbox_close(sandbox_session *session);
 // `status` は `ok`、`exited`、`signaled`、`start_failed`、`file_error`、`timeout`、`output_limit`、
 // `session_closed`、`invalid_request`、`engine_error` のどれか。最初の 3 つ以外では、`error` が
 // `{"code": "...", "message": "..."}` になる。`code` は、細かい分類がなければ `status` と同じ値。
+//
+// `error.message`、終了コード、シグナル、stdout、stderr は、ゲストが自由に決められる。信頼せず、表示や
+// ログの前にエスケープする。`error.message` は、約 512 KiB まで長くなりうる。
 //
 // 返すポインタは NULL にならず、`sandbox_result_free` まで有効。`len` は NULL でもよい。
 //
