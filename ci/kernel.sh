@@ -6,4 +6,5 @@ cd "$(dirname "$0")/.."
 [[ $(<kernel/out/key) == "$(kernel/build.sh key)" ]]
 kernel/check.sh
 kernel/test.sh
+images/fetch.sh
 ci/worker.sh

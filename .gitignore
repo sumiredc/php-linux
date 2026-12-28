@@ -3,3 +3,4 @@
 .DS_Store
 /kernel/build/
 /kernel/out/
+/images/out/

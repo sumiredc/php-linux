@@ -104,7 +104,7 @@ go-linux v0.4.0 とネイティブの比較（同じ PC の x86_64 コンテナ�
 
 ### 未検証
 
-ディスクイメージ (erofs) からの起動、PHP からの呼び出し。Phase 1〜2 で確認する。
+PHP からの呼び出し。Phase 1〜2 で確認する。
 
 ### 実装で確認できたこと
 
@@ -112,6 +112,7 @@ Rust に組み込んだカーネルで、x86_64 と aarch64 のカーネル CI�
 
 - 起動と電源断。シェルが出るまでの時間は、最適化したビルドで x86_64 が約 70 ms、aarch64 が約 35〜60 ms
 - vsock 経由のコマンド実行: `uname -a`、stdout と stderr の分離、終了コードとシグナルの区別、1.5 MB のバイナリの往復、1 つの VM での連続実行
+- erofs イメージからの起動: Alpine を `user` (uid 1000) で使え、変更はゲストの RAM だけに入る
 
 ## 4. アーキテクチャ
 
@@ -387,7 +388,9 @@ kernel/
   build.sh          取得 → 検証 → wasm2c → C
 php/src/            PHP ラッパー
 php/tests/          PHPUnit
-images/             erofs イメージの作成手順
+images/
+  fetch.sh          基本イメージの版と SHA-256、取得
+                    (erofs イメージの作成手順もここに置く)
 ```
 
 - イメージの要件: ボリュームラベル `kwroot`、`/bin/sh`、`/sbin/init`、セッションサービス (`kwbox tty serve`) を起動する設定、uid 1000 の `user`。基本イメージは unkernel の Alpine とする。条件を満たさないイメージは、エラーにならず root の基本シェルで起動してしまうため、`open` は起動前にラベルを検査し、起動後に指定したイメージで動いていることを確認する。違えば `engine_error` にする。

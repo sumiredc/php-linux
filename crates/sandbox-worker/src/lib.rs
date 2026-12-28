@@ -9,6 +9,7 @@
 //!     memory_mb: 128,
 //!     cmdline: std::fs::read("kernel/out/cmdline")?,
 //!     initrd: std::fs::read("kernel/out/initrd")?,
+//!     image: None,
 //! };
 //! // メモリの確保と実行は、同じスレッドで行う
 //! let vm = std::thread::spawn(move || Vm::new(config, shared)?.run());
@@ -34,6 +35,7 @@
 )))]
 compile_error!("sandbox-worker は x86_64 と aarch64 の Linux だけに対応する");
 
+mod block;
 mod devices;
 mod event;
 mod handle;
@@ -48,6 +50,7 @@ mod vm;
 mod vsock;
 mod wasi;
 
+pub use block::{Image, ImageError};
 pub use handle::{Handle, Irq};
 #[doc(hidden)]
 pub use host::host_call;

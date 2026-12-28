@@ -29,6 +29,7 @@ case ${1-light} in
   kernel)
     kernel/build.sh
     kernel/build.sh check
+    images/fetch.sh
     in_rust_container ci/worker.sh
     ;;
   *)

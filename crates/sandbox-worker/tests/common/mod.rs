@@ -37,6 +37,7 @@ pub fn config(memory_mb: u32) -> Config {
         memory_mb,
         cmdline: read("cmdline"),
         initrd: read("initrd"),
+        image: None,
     }
 }
 
