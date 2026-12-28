@@ -1,4 +1,5 @@
 ^kernel/
 ^crates/sandbox-(worker|proto)/
+^images/
 ^Cargo\.(toml|lock)$
 ^rust-toolchain\.toml$

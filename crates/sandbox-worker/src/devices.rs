@@ -42,7 +42,6 @@ macro_rules! probes_without_a_device {
 // 使わない引数は宣言しない。どちらの CPU の呼び出し規約でも、余分な引数は無視される
 
 probes_without_a_device! {
-    w2c_unkernel_wasm_driver_block_info -> u32;
     w2c_unkernel_wasm_driver_bt_init -> u32;
     w2c_unkernel_wasm_driver_camera_init -> u64;
     w2c_unkernel_wasm_driver_fb_init -> u64;
@@ -71,8 +70,6 @@ macro_rules! absent_functions {
 absent_functions! {
     w2c_unkernel_kw_host_jit_compile
     w2c_unkernel_kw_host_jit_free
-    w2c_unkernel_wasm_driver_block_reap
-    w2c_unkernel_wasm_driver_block_submit
     w2c_unkernel_wasm_driver_bt_close
     w2c_unkernel_wasm_driver_bt_info
     w2c_unkernel_wasm_driver_bt_open

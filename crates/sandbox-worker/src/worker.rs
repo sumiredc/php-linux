@@ -61,6 +61,8 @@ pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
         memory_mb: memory_mb.recv().expect("control はプロセスの終了まで残る"),
         cmdline: cmdline.to_vec(),
         initrd: initrd.to_vec(),
+        // イメージは #14 で受け取る。それまでは root の基本シェルで動く
+        image: None,
     };
     let reason = match Vm::new(config, handle).and_then(Vm::run) {
         Ok(exit) => describe(exit),
