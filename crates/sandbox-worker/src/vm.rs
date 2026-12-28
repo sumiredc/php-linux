@@ -9,6 +9,7 @@ use std::io;
 use std::mem;
 use std::ptr::NonNull;
 
+use crate::block::Image;
 use crate::handle::Handle;
 use crate::host_functions;
 use crate::memory::{Memory, RawMemory, WASM_PAGE_SIZE};
@@ -29,6 +30,8 @@ pub struct Config {
     pub cmdline: Vec<u8>,
     /// initramfs
     pub initrd: Vec<u8>,
+    /// ルートにするイメージ。None なら、initramfs の基本シェルで起動する
+    pub image: Option<Image>,
 }
 
 /// カーネルが止まった理由
@@ -67,6 +70,7 @@ pub(crate) struct Host {
     pub(crate) memory: Memory,
     pub(crate) handle: Handle,
     pub(crate) wasi: Wasi,
+    pub(crate) image: Option<Image>,
     /// カーネルの割り込みのワード (`wasm_host_irqs`) のアドレス。起動するまでは None
     irq_word: Cell<Option<u64>>,
     /// 動いているタスクの物
@@ -112,11 +116,12 @@ impl Vm {
                 format!("ゲストのメモリ量が不正: {} MiB", config.memory_mb),
             ));
         }
-        let host = Host::new(
+        let mut host = Host::new(
             Memory::new(pages, pages)?,
             handle,
             Wasi::new(config.cmdline, config.initrd),
         );
+        host.image = config.image;
         Ok(Self {
             kernel: Kernel::new(),
             host: Box::new(host),
@@ -216,6 +221,7 @@ impl Host {
             memory,
             handle,
             wasi,
+            image: None,
             irq_word: Cell::new(None),
             suspender: Cell::new(None),
             previous: Cell::new(0),
@@ -356,6 +362,7 @@ mod tests {
             memory_mb: 64,
             cmdline: Vec::new(),
             initrd: Vec::new(),
+            image: None,
         };
         Vm::new(config, Handle::new().unwrap()).unwrap()
     }

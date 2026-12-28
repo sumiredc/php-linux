@@ -1,4 +1,4 @@
-src/vm.rs と src/wasi.rs は go-linux (https://github.com/goccy/go-linux) の internal/kernel を、
+src/block.rs、src/vm.rs、src/wasi.rs は go-linux (https://github.com/goccy/go-linux) の internal/kernel を、
 src/vsock.rs と src/vsock/ は internal/vsock を、src/session.rs は internal/session を手本にした。次はそのライセンス。
 
 MIT License

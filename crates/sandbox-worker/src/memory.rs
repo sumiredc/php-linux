@@ -117,6 +117,12 @@ impl Memory {
         self.write(address, &value.to_le_bytes())
     }
 
+    /// 後で読み書きする範囲を、先に確かめる。
+    pub fn check(&self, address: u64, len: u64) -> Result<(), OutOfRange> {
+        let len = usize::try_from(len).map_err(|_| OutOfRange)?;
+        self.locate(address, len).map(drop)
+    }
+
     /// `len` が 0 でも、アドレスがメモリの外ならエラーにする。
     fn locate(&self, address: u64, len: usize) -> Result<*mut u8, OutOfRange> {
         let end = address.checked_add(len as u64).ok_or(OutOfRange)?;
