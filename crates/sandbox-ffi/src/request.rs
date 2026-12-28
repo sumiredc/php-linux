@@ -248,6 +248,10 @@ mod tests {
             exec(br#"{"command": ["a"], "env": {"A": "b=c"}, "cwd": "/", "user": "0"}"#).unwrap();
         assert_eq!(request.env["A"], "b=c");
         assert_eq!((&*request.cwd, &*request.user), ("/", "0"));
+        // 同じ名前があれば、最後の物を使う
+        let request =
+            exec(br#"{"command": ["a"], "command": ["b"], "env": {"A": "1", "A": "2"}}"#).unwrap();
+        assert_eq!((&*request.command[0], &*request.env["A"]), ("b", "2"));
     }
 
     #[test]

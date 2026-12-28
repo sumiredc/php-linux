@@ -102,7 +102,7 @@ static void errors(void) {
     sandbox_session *session = (sandbox_session *)&fds;
     CHECK(has(sandbox_open(NULL, 2, &session), invalid));
     CHECK(session == NULL);
-    CHECK(has(sandbox_open("{}", SIZE_MAX, &session), invalid));
+    CHECK(has(sandbox_open("{}", SIZE_MAX, &session), "の長さが正しくない"));
 
     sandbox_result *result = sandbox_open("{}", 2, &session);
     CHECK(session == NULL);
@@ -238,7 +238,7 @@ static void reaped_by_others(void) {
     CHECK(pthread_join(thread, NULL) == 0);
 }
 
-// 標準入出力と fd 3 が空いていても、通信路には割り当てない
+// 標準入出力と fd 3 が空いていても、通信路には割り当てない。移した後も close-on-exec が付いている
 static void closed_standard_streams(void) {
     int saved[3];
     for (int fd = 0; fd < 3; fd++) {
@@ -248,10 +248,21 @@ static void closed_standard_streams(void) {
     for (int fd = 0; fd < 4; fd++) {
         close(fd);
     }
-    sandbox_session *session = open_session();
-    for (int fd = 0; fd < 4; fd++) {
-        CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+    enum { MAX_FD = 256 };
+    int before[MAX_FD];
+    for (int fd = 0; fd < MAX_FD; fd++) {
+        before[fd] = fcntl(fd, F_GETFD);
     }
+    sandbox_session *session = open_session();
+    int added = 0;
+    for (int fd = 0; fd < MAX_FD; fd++) {
+        int flags = fcntl(fd, F_GETFD);
+        if (before[fd] == -1 && flags != -1) {
+            CHECK(fd > 3 && (flags & FD_CLOEXEC) != 0);
+            added++;
+        }
+    }
+    CHECK(added == 2); // 通信路と pidfd
     check_works(session);
     sandbox_close(session);
     for (int fd = 0; fd < 3; fd++) {

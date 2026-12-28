@@ -161,6 +161,53 @@ fn a_worker_that_breaks_the_protocol_is_killed() {
 }
 
 #[test]
+fn closing_does_not_wait_for_the_worker_to_cooperate() {
+    let install = opened("exec sleep 30");
+    let session = install.load().open(&json!({})).ok().unwrap();
+    let start = Instant::now();
+    drop(session);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(children(), Vec::<i32>::new());
+}
+
+#[test]
+fn a_worker_that_stops_reading_does_not_cause_a_busy_loop() {
+    // Open (36 バイト) の後は読まないが、応答は送る
+    let install = Install::new();
+    let script = r#"#!/usr/bin/perl
+        open(my $socket, '+<&=', 3) or die;
+        sysread($socket, my $request, 36);
+        shutdown($socket, 0) or die;
+        syswrite($socket, "phpl\1\0\0\0\x81\0\0\0\0");
+        sleep 1;
+        syswrite($socket, "\x82\x0a\0\0\0{\"code\":0}");
+        sleep 30;
+    "#;
+    install.write_worker(script, "755");
+    let session = install.load().open(&json!({})).ok().unwrap();
+    let before = thread_cpu_time();
+    let outcome = session.exec(&root(&["a"]), &[0; 1000]);
+    let used = thread_cpu_time() - before;
+    // 結果は受け取れるが、次の要求は送れない
+    assert_eq!(outcome.meta["exit_code"], 0, "{outcome:?}");
+    assert_eq!(outcome.meta["session_alive"], false);
+    assert!(used < Duration::from_millis(300), "{used:?}");
+    assert_eq!(children(), Vec::<i32>::new());
+}
+
+fn thread_cpu_time() -> Duration {
+    // SAFETY: time は書き込める
+    unsafe {
+        let mut time = mem::zeroed();
+        assert_eq!(
+            libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time),
+            0
+        );
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+}
+
+#[test]
 fn a_worker_that_dies_during_exec_is_reported_once() {
     let install = opened(DIE);
     let session = install.load().open(&json!({})).ok().unwrap();

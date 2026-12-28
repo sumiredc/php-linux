@@ -103,6 +103,8 @@ pub(crate) struct Worker {
     buffer: Box<[u8]>,
     outbox: Vec<u8>,
     sent: usize,
+    /// 送信が失敗した。もう何も送れないが、届く物はまだ読める
+    send_failed: bool,
     /// `StdinEnd` をまだ送っていない
     input_open: bool,
 }
@@ -116,7 +118,12 @@ impl Worker {
         let pid = launch(&path, &theirs)
             .map_err(|e| failed(&format!("ワーカー {} を起動できない", path.display()), e))?;
         drop(theirs);
-        let pidfd = own_pidfd(pid).map_err(|e| failed("ワーカーの pidfd を開けない", e))?;
+        let pidfd = own_pidfd(pid).map_err(|e| match e.raw_os_error() {
+            Some(libc::ESRCH | libc::ECHILD) => {
+                "ワーカーが、起動した直後に終了した (終わり方は不明)".into()
+            }
+            _ => failed("ワーカーの pidfd を開けない", e),
+        })?;
         Ok(Self {
             socket,
             pidfd,
@@ -126,6 +133,7 @@ impl Worker {
             buffer: vec![0; MAX_DATA].into(),
             outbox: preamble().to_vec(),
             sent: 0,
+            send_failed: false,
             input_open: false,
         })
     }
@@ -167,6 +175,7 @@ impl Worker {
             }
             match self.receive()? {
                 Some(_) => return Err(Lost::unexpected()),
+                None if self.send_failed => return Err(Lost::Died),
                 None => self.wait(),
             }
         }
@@ -213,7 +222,7 @@ impl Worker {
 
     /// 送れるだけ送る。失敗しても、終わりの理由が届いていることがあるため、読む側で判断する。
     fn flush(&mut self, input: &mut Input) {
-        loop {
+        while !self.send_failed {
             if self.sent == self.outbox.len() {
                 self.outbox.clear();
                 self.sent = 0;
@@ -236,7 +245,8 @@ impl Worker {
             match usize::try_from(count) {
                 Ok(count) => self.sent += count,
                 Err(_) if interrupted() => {}
-                Err(_) => return,
+                Err(_) if would_block() => return,
+                Err(_) => self.send_failed = true,
             }
         }
     }
@@ -264,7 +274,7 @@ impl Worker {
                 Ok(0) => return Err(Lost::Died),
                 Ok(count) => self.decoder.push(&self.buffer[..count]),
                 Err(_) if interrupted() => {}
-                Err(_) if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock => {
+                Err(_) if would_block() => {
                     return if self.exited {
                         Err(Lost::Died)
                     } else {
@@ -282,7 +292,8 @@ impl Worker {
     /// ワーカー側の fd を持ち続け、切断が伝わらないため。
     fn wait(&mut self) {
         let mut fds = [readable(&self.socket), readable(&self.pidfd)];
-        if !self.outbox.is_empty() {
+        // 送れなくなった通信路は、常に書き込める状態になる。待つと、休まずに回り続ける
+        if !self.outbox.is_empty() && !self.send_failed {
             fds[0].events |= libc::POLLOUT;
         }
         poll(&mut fds, -1);
@@ -435,12 +446,15 @@ fn launch(path: &Path, socket: &OwnedFd) -> io::Result<libc::pid_t> {
 ///
 /// `posix_spawn` と `pidfd_open` の間に、ワーカーが外から止められて回収され、しかも PID が 1 周して
 /// 再利用されると、別のプロセスを指す。自分の子であることを確かめ、そうでなければ何もしない。
+/// 既に回収されていたら、`ESRCH` か `ECHILD` を返す。
 fn own_pidfd(pid: libc::pid_t) -> io::Result<OwnedFd> {
     match pidfd_open(pid) {
         Ok(pidfd) => {
             wait_child(&pidfd, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)?;
             Ok(pidfd)
         }
+        // PID はもう自分の子を指さないため、触れない
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Err(error),
         Err(error) => {
             // fd の上限など。ワーカーは通信路が切れると自分で終わるが、確実に止めて回収する
             // SAFETY: 起動した直後で、上に書いた偶然を除き、PID は自分の子を指す
@@ -538,6 +552,10 @@ fn poll(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> bool {
             return count > 0;
         }
     }
+}
+
+fn would_block() -> bool {
+    io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
 }
 
 fn interrupted() -> bool {
