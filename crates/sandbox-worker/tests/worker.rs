@@ -20,8 +20,8 @@ mod linked {
     use std::time::{Duration, Instant};
 
     use sandbox_proto::{
-        Decoder, Exec, Exit, Failure, IMAGE_FD, MAX_DATA, Message, Open, ReadFile, Reply, Request,
-        WORKER_FD, WriteFile, exit_status, preamble,
+        Decoder, Exec, Exit, Failure, FileErrorCode, IMAGE_FD, MAX_DATA, Message, Open, ReadFile,
+        Reply, Request, WORKER_FD, WriteFile, exit_status, preamble,
     };
 
     /// 止まったときに、CI の期限を待たずに失敗させる
@@ -755,19 +755,71 @@ mod linked {
         worker.send(&Request::Exec(sh("true")));
         refused(worker, order);
 
-        let path = String::from("/tmp/a");
-        let (write, read) = (
-            Request::WriteFile(WriteFile {
-                path: path.clone(),
-                size: 0,
-            }),
-            Request::ReadFile(ReadFile { path, max_bytes: 1 }),
-        );
-        for request in [write, read] {
+        // 内容が、伝えた大きさと違う
+        for data in [&b"1"[..], b"123"] {
             let worker = Worker::opened();
-            worker.send(&request);
-            refused(worker, "ファイル操作");
+            worker.send(&write_file("/tmp/a", 2));
+            send_stdin(&worker.socket, data).unwrap();
+            refused(worker, "size");
         }
+        let worker = Worker::opened();
+        worker.send(&read_file("/tmp/a\0", 1));
+        refused(worker, "NUL");
+        // ReadFile には stdin がない
+        let worker = Worker::opened();
+        worker.send(&read_file("/etc/passwd", 100_000));
+        worker.send(&Request::StdinEnd);
+        refused(worker, order);
+    }
+
+    fn write_file(path: &str, size: u64) -> Request {
+        let path = path.into();
+        Request::WriteFile(WriteFile { path, size })
+    }
+
+    fn read_file(path: &str, max_bytes: u64) -> Request {
+        let path = path.into();
+        Request::ReadFile(ReadFile { path, max_bytes })
+    }
+
+    #[test]
+    fn files_are_written_and_read() {
+        let mut worker = Worker::opened();
+        let data = binary(1_500_000);
+        let size = data.len() as u64;
+        worker.send(&write_file("/work/a/f", size));
+        send_stdin(&worker.socket, &data).unwrap();
+        assert_eq!(worker.reply(), Some(Reply::Done));
+
+        worker.send(&read_file("/work/a/f", size));
+        let mut content = Vec::new();
+        let pause = Duration::from_micros(500);
+        let end = loop {
+            match worker.reply_in_steps(3000, pause).unwrap() {
+                Reply::Stdout(data) => content.extend(data),
+                end => break end,
+            }
+        };
+        assert_eq!(end, Reply::Done);
+        assert!(content == data, "{} バイト", content.len());
+
+        let mut fail = |request, stdin: Option<&[u8]>| {
+            worker.send(&request);
+            if let Some(stdin) = stdin {
+                send_stdin(&worker.socket, stdin).unwrap();
+            }
+            match worker.reply() {
+                Some(Reply::Failed(Failure::File { code, .. })) => code,
+                reply => panic!("{reply:?}"),
+            }
+        };
+        // 使わなかった内容は、次の要求に混ざらない
+        let code = fail(write_file("/etc/f", size), Some(&data));
+        assert_eq!(code, FileErrorCode::PermissionDenied);
+        let code = fail(read_file("/work/a/f", size - 1), None);
+        assert_eq!(code, FileErrorCode::TooLarge);
+        assert_eq!(worker.run("wc -c <a/f").text().0, "1500000\n");
+        worker.close();
     }
 
     #[test]

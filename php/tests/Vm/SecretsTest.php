@@ -26,6 +26,16 @@ final class SecretsTest extends VmTestCase
             $exec(["TOKEN" => "SECRET"]);',
             'withoutSignalHandlers',
         ];
+        yield 'writeFile の前に閉じてある' => ['$session->close(); $session->writeFile("/f", "SECRET");', 'writeFile'];
+        yield 'writeFile 中のハンドラーの例外' => [
+            'pcntl_async_signals(true);
+            pcntl_signal(SIGALRM, fn() => throw new RuntimeException("alarm"));
+            $killer = proc_open(["sh", "-c", "sleep 0.1; kill -ALRM " . getmypid()], [], $pipes);
+            while (true) {
+                $session->writeFile("/work/f", str_repeat("SECRET", 200000));
+            }',
+            'call',
+        ];
         yield 'open の失敗' => ['PhpLinux\Sandbox::open(new PhpLinux\Config(memoryLimitMb: 1));', 'open'];
     }
 

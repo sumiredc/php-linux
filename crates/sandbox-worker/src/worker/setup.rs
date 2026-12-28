@@ -15,6 +15,13 @@ if ! grep -q '^user:[^:]*:1000:' /etc/passwd; then
     echo 'no "user" with uid 1000' >&2
     exit 1
 fi
+# ファイルの読み書き (files.rs) で使う
+for tool in cat chmod mkdir mktemp mv rm stat; do
+    if ! command -v "$tool" >/dev/null; then
+        echo "no $tool" >&2
+        exit 1
+    fi
+done
 exec install -d -o user -m 755 /work"#;
 
 /// 指定したイメージがルートになっていれば、全て含まれる
@@ -33,7 +40,7 @@ pub(super) fn check(stdout: &[u8], stderr: &[u8], status: ExitStatus) -> Result<
     }
     if status != ExitStatus::Code(0) {
         return Err(format!(
-            "イメージに /work を用意できない ({status:?}): {}",
+            "イメージが要件を満たさないか、/work を用意できない ({status:?}): {}",
             String::from_utf8_lossy(stderr).trim_end()
         ));
     }

@@ -16,6 +16,9 @@ const DEFAULT_MEMORY_MB: u32 = 128;
 const DEFAULT_CWD: &str = "/work";
 const DEFAULT_USER: &str = "user";
 const MAX_USER: usize = 64;
+/// Linux の `PATH_MAX` (終端の NUL を除く) と `NAME_MAX`
+const MAX_PATH: usize = 4095;
+const MAX_NAME: usize = 255;
 /// ゲストのセッションプロトコルの OPEN フレームの上限と、その固定部分、項目ごとの見出し。
 const MAX_TOTAL: usize = u16::MAX as usize;
 const FIXED: usize = 10;
@@ -152,6 +155,26 @@ fn check(request: &Exec) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// ファイル操作のパス。シンボリックリンクと `..` は、ゲストが解決する。
+pub(crate) fn path(path: &[u8]) -> Result<String> {
+    let path = str::from_utf8(path).map_err(|_| "path が UTF-8 ではない")?;
+    if path.contains('\0') {
+        return Err("path が NUL を含む".into());
+    }
+    if !path.starts_with('/') {
+        return Err("path が絶対パスではない".into());
+    }
+    if path.len() > MAX_PATH || path.split('/').any(|name| name.len() > MAX_NAME) {
+        return Err(format!(
+            "path が長すぎる (全体は {MAX_PATH} バイト、名前は {MAX_NAME} バイトまで)"
+        ));
+    }
+    if matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
+        return Err("path の最後がファイル名ではない".into());
+    }
+    Ok(path.to_owned())
 }
 
 fn string(value: Value, name: &str) -> Result<String> {
@@ -314,6 +337,39 @@ mod tests {
             exec(json!({"stdin": "secret"})),
             "未知のフィールド: \"stdin\"",
         );
+    }
+
+    #[test]
+    fn only_absolute_paths_of_files_are_accepted() {
+        let long = format!("/{}", "x".repeat(255));
+        let deep = format!("{}{}", "/x".repeat(2047), "y");
+        assert_eq!(deep.len(), 4095);
+        for good in [
+            "/a",
+            "/日本/ -a\n'\"$(b)",
+            "/a/../b",
+            "//a",
+            "/...",
+            &long,
+            &deep,
+        ] {
+            assert_eq!(path(good.as_bytes()).as_deref(), Ok(good));
+        }
+        for (bad, expected) in [
+            (&b""[..], "絶対パス"),
+            (b"secret", "絶対パス"),
+            (b"./secret", "絶対パス"),
+            (b"/secret\0", "NUL"),
+            (b"/secret\xff", "UTF-8"),
+            (b"/", "ファイル名"),
+            (b"/secret/", "ファイル名"),
+            (b"/secret/.", "ファイル名"),
+            (b"/secret/..", "ファイル名"),
+            (format!("{long}x/a").as_bytes(), "長すぎる"),
+            (format!("{deep}y").as_bytes(), "長すぎる"),
+        ] {
+            refused(path(bad), expected);
+        }
     }
 
     #[test]

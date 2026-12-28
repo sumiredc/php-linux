@@ -13,7 +13,9 @@ images/fetch.sh   # 基本イメージ (unkernel の Alpine、約 4 MB) を imag
 - erofs で、ボリュームラベルは `kwroot`
 - `/bin/sh`、`/sbin/init` と、セッションサービス (`kwbox tty serve`) を起動する設定がある
 - `/etc/passwd` に、uid 1000 の `user` がある
-- `cat`、`grep`、`install` (BusyBox か coreutils) がある。VM の起動時に、root で `/work` を作り、持ち主を `user` にするため
+- 次のコマンド (BusyBox か coreutils) がある
+  - `cat`、`grep`、`install`: VM の起動時に、root で `/work` を作り、持ち主を `user` にするため
+  - `cat`、`chmod`、`mkdir`、`mktemp`、`mv` (`-T` が使える物)、`rm`、`stat` (`-c` が使える物): ファイルの読み書きのため
 
 満たさないイメージの `open` は `engine_error` になる。イメージに `/work` があれば、中身はそのまま残り、持ち主と権限 (755) だけが変わる。
 

@@ -32,7 +32,7 @@ pub const SANDBOX_ABI_VERSION: u32 = 1;
 ///
 /// 複数のスレッドから同時に使ってはならない。別々のセッションは、同時に使える。
 ///
-/// fork した子プロセスでは使えない。`sandbox_exec` は `invalid_request` を返し、`sandbox_close` は
+/// fork した子プロセスでは使えない。`sandbox_exec` とファイル操作は `invalid_request` を返し、`sandbox_close` は
 /// 子プロセスの側の後始末だけをする。どちらも、親プロセスの VM には影響しない。
 #[allow(non_camel_case_types)]
 pub struct sandbox_session(Session);
@@ -79,6 +79,32 @@ fn guard_session(session: &mut Session, f: impl FnOnce(&mut Session) -> Outcome)
     })
 }
 
+/// セッションを使う公開関数の本体。`input` で引数を検査してから、`f` を動かす。
+///
+/// # Safety
+///
+/// `session` は NULL か、閉じていないセッションであること。
+unsafe fn call<T>(
+    session: *mut sandbox_session,
+    input: impl FnOnce() -> Result<T, Outcome>,
+    f: impl FnOnce(&mut Session, T) -> Outcome,
+) -> *mut sandbox_result {
+    guard_result(|| {
+        // SAFETY: 呼び出し側が保証する
+        let Some(sandbox_session(session)) = (unsafe { session.as_mut() }) else {
+            return invalid("session が NULL");
+        };
+        match input() {
+            Ok(input) => guard_session(session, |session| f(session, input)),
+            Err(outcome) => outcome.alive(session.is_alive()),
+        }
+    })
+}
+
+fn invalid(message: impl Into<String>) -> Outcome {
+    Outcome::failure(Status::InvalidRequest, message)
+}
+
 fn internal_error() -> Outcome {
     Outcome::failure(Status::EngineError, ".so の内部エラー (panic)")
 }
@@ -89,16 +115,11 @@ fn internal_error() -> Outcome {
 ///
 /// `data` が NULL でなければ、`len` バイトを `'a` の間読めること。
 unsafe fn bytes<'a>(data: *const c_char, len: usize, name: &str) -> Result<&'a [u8], Outcome> {
-    let invalid = |what| {
-        Err(Outcome::failure(
-            Status::InvalidRequest,
-            format!("{name} {what}"),
-        ))
-    };
+    let refused = |what| Err(invalid(format!("{name} {what}")));
     match (data.is_null(), len) {
         (_, 0) => Ok(&[]),
-        (true, _) => invalid("が NULL なのに、長さが 0 ではない"),
-        (_, len) if len > isize::MAX as usize => invalid("の長さが正しくない"),
+        (true, _) => refused("が NULL なのに、長さが 0 ではない"),
+        (_, len) if len > isize::MAX as usize => refused("の長さが正しくない"),
         // SAFETY: 呼び出し側が保証する。長さは上で確かめた
         _ => Ok(unsafe { slice::from_raw_parts(data.cast(), len) }),
     }
@@ -162,14 +183,13 @@ pub unsafe extern "C" fn sandbox_open(
 ) -> *mut sandbox_result {
     guard_result(|| {
         if out.is_null() {
-            return Outcome::failure(Status::InvalidRequest, "out が NULL");
+            return invalid("out が NULL");
         }
         // SAFETY: 呼び出し側が保証する
         unsafe { out.write(ptr::null_mut()) };
         // SAFETY: 同上
-        let config = unsafe { bytes(config_json, config_len, "config_json") }.and_then(|json| {
-            request::open(json).map_err(|e| Outcome::failure(Status::InvalidRequest, e))
-        });
+        let config = unsafe { bytes(config_json, config_len, "config_json") }
+            .and_then(|json| request::open(json).map_err(invalid));
         match config.and_then(|config| Session::open(&config)) {
             Ok((session, outcome)) => {
                 let session = Box::into_raw(Box::new(sandbox_session(session)));
@@ -217,25 +237,101 @@ pub unsafe extern "C" fn sandbox_exec(
     stdin_data: *const c_char,
     stdin_len: usize,
 ) -> *mut sandbox_result {
-    // SAFETY: 呼び出し側が保証する
-    let Some(sandbox_session(session)) = (unsafe { session.as_mut() }) else {
-        return guard_result(|| Outcome::failure(Status::InvalidRequest, "session が NULL"));
-    };
-    guard_result(|| {
-        // SAFETY: 同上
-        let input = unsafe {
-            bytes(request_json, request_len, "request_json")
-                .and_then(|json| Ok((json, bytes(stdin_data, stdin_len, "stdin_data")?)))
+    let input = || {
+        // SAFETY: 呼び出し側が保証する
+        let (json, stdin) = unsafe {
+            (
+                bytes(request_json, request_len, "request_json")?,
+                bytes(stdin_data, stdin_len, "stdin_data")?,
+            )
         };
-        let request = input.and_then(|(json, stdin)| match request::exec(json) {
-            Ok(request) => Ok((request, stdin)),
-            Err(message) => Err(Outcome::failure(Status::InvalidRequest, message)),
-        });
-        match request {
-            Ok((request, stdin)) => guard_session(session, |session| session.exec(request, stdin)),
-            Err(outcome) => outcome.alive(session.is_alive()),
-        }
-    })
+        Ok((request::exec(json).map_err(invalid)?, stdin))
+    };
+    // SAFETY: 同上
+    unsafe { call(session, input, |s, (request, stdin)| s.exec(request, stdin)) }
+}
+
+/// ファイルを書く。なければ作り、あれば置き換える。
+///
+/// `path` は `path_len` バイトの UTF-8 で、NUL で終わらなくてよい。`data` は、`data_len` が 0 なら NULL でも
+/// よい。成功すると `status` は `ok`。ゲストの `user` (uid 1000) として書く。
+///
+/// - `path` は、ファイルを指す絶対パス。4095 バイトまでで、`/` で区切った名前は 255 バイトまで。相対パス、
+///   空の文字列、NUL を含む物、UTF-8 でない物、`/`、`/.`、`/..` で終わる物は `invalid_request`
+/// - 親ディレクトリがなければ作る (権限は 755)。その後で失敗しても、作ったディレクトリは残る
+/// - 同じディレクトリの一時ファイル (`.php-linux.` で始まる) に全てを書いてから、置き換える。途中の内容が
+///   見えることはなく、失敗したら元のファイルのまま残る
+/// - 新しいファイルの権限は 644。置き換えるときは、元の読み書きと実行の権限 (下位 9 ビット) を引き継ぐ。
+///   持ち主は `user` になり、ハードリンクの他の名前は元の内容のまま残る
+///
+/// 失敗は `file_error` で、`error.code` は次のどれか。VM は使い続けられる。
+///
+/// | `code` | 書き込み | 読み込み |
+/// | --- | --- | --- |
+/// | `not_found` | パスの途中がディレクトリでない | 左に加えて、ファイルがない |
+/// | `permission_denied` | ディレクトリか、既にあるファイルに書けない | 読めない |
+/// | `not_regular_file` | ディレクトリ、シンボリックリンク、デバイスなど | ディレクトリ、FIFO、デバイスなど |
+/// | `no_space` | ゲストの空き容量が足りない | |
+/// | `too_large` | | `max_bytes` より大きい |
+///
+/// ゲストの `/bin/sh` や `cat` が壊されているなど、手順そのものを動かせないときは、VM を破棄して
+/// `engine_error` を返す。時間の期限はまだない。
+///
+/// 戻り値は NULL にならない。`sandbox_result_free` で解放する。`session` が NULL なら `invalid_request`。
+///
+/// # Safety
+///
+/// `session` は NULL か、閉じていないセッションであること。`path` は `path_len` バイト、`data` は
+/// `data_len` バイトを、この関数が戻るまで読めること。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sandbox_write_file(
+    session: *mut sandbox_session,
+    path: *const c_char,
+    path_len: usize,
+    data: *const c_char,
+    data_len: usize,
+) -> *mut sandbox_result {
+    let input = || {
+        // SAFETY: 呼び出し側が保証する
+        let (path, data) = unsafe {
+            (
+                bytes(path, path_len, "path")?,
+                bytes(data, data_len, "data")?,
+            )
+        };
+        Ok((request::path(path).map_err(invalid)?, data))
+    };
+    // SAFETY: 同上
+    unsafe { call(session, input, |s, (path, data)| s.write_file(path, data)) }
+}
+
+/// ファイルを読む。成功すると `status` は `ok` で、内容を `sandbox_result_stdout` で受け取る。
+///
+/// `path` の条件、失敗の種類、実行するユーザーは `sandbox_write_file` と同じ。
+///
+/// - 通常のファイルだけを読む。シンボリックリンクは、指す先を読む。FIFO やデバイスは開かない
+/// - `max_bytes` ちょうどまでは読める。超えたら `too_large` にし、途中までの内容は返さない。0 なら、空の
+///   ファイルだけを読める。使うメモリは `max_bytes` に応じて増えるため、受け取れる量にする。ゲストが
+///   ファイルの大きさを偽っても、これを超えない
+/// - `/proc` のファイルのように大きさが 0 と見える物も、中身を読む
+///
+/// 戻り値は NULL にならない。`sandbox_result_free` で解放する。`session` が NULL なら `invalid_request`。
+///
+/// # Safety
+///
+/// `session` は NULL か、閉じていないセッションであること。`path` は `path_len` バイトを、この関数が戻る
+/// まで読めること。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sandbox_read_file(
+    session: *mut sandbox_session,
+    path: *const c_char,
+    path_len: usize,
+    max_bytes: usize,
+) -> *mut sandbox_result {
+    // SAFETY: 呼び出し側が保証する
+    let input = || request::path(unsafe { bytes(path, path_len, "path")? }).map_err(invalid);
+    // SAFETY: 同上
+    unsafe { call(session, input, |s, path| s.read_file(path, max_bytes)) }
 }
 
 /// VM を破棄する。ワーカーを終了させ、回収してから戻る。NULL なら何もしない。

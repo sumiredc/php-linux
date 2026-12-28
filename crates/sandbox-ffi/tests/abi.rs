@@ -60,7 +60,7 @@ fn only_the_public_functions_are_exported() {
             .filter(|line| !line.starts_with("//"))
             .filter_map(|line| line.split_once('(')?.0.rsplit([' ', '*']).next())
             .collect();
-        assert_eq!(declared.len(), 9, "{declared:?}");
+        assert_eq!(declared.len(), 11, "{declared:?}");
         assert_eq!(declared, exported, "{name}");
     }
 }
@@ -283,6 +283,64 @@ fn a_worker_that_stops_reading_does_not_cause_a_busy_loop() {
     assert_eq!(outcome.meta["session_alive"], false);
     assert!(used < Duration::from_millis(300), "{used:?}");
     assert_eq!(children(), Vec::<i32>::new());
+}
+
+/// `ReadFile` を受け取ってから、`replies` を送るワーカー。
+fn reading(replies: &str) -> Install {
+    let end = r#"{"file":{"code":"too_large","message":"大きい"}}"#;
+    let failed = format!(r"\203\{:03o}\000\000\000{end}", end.len());
+    let replies = replies.replace("FAILED", &failed);
+    opened(&format!(
+        "head -c 60 <&3 >/dev/null; printf '{replies}' >&3; {STAY}"
+    ))
+}
+
+#[test]
+fn file_contents_are_bounded_even_if_the_worker_lies() {
+    let read = |replies: &str, max_bytes| {
+        let session = reading(replies).load().open(&json!({})).ok().unwrap();
+        let outcome = session.read_file(b"/a", max_bytes);
+        assert_eq!(
+            children().len(),
+            usize::from(outcome.meta["session_alive"] == true)
+        );
+        outcome
+    };
+    let two = r"\204\002\000\000\000ab";
+    let done = r"\201\000\000\000\000";
+    let outcome = read(&format!("{two}{two}{done}"), 4);
+    assert_eq!(
+        (outcome.status(), &outcome.stdout[..]),
+        ("ok", &b"abab"[..])
+    );
+
+    for max_bytes in [0, 1, 3] {
+        let outcome = read(&format!("{two}{two}{done}"), max_bytes);
+        outcome.assert_dead("engine_error", "max_bytes");
+        assert_eq!(outcome.stdout, b"");
+    }
+    // 途中までの内容は返さない
+    let outcome = read(&format!("{two}FAILED"), 4);
+    outcome.assert_file_error("too_large");
+    assert_eq!(outcome.stdout, b"");
+    let stderr = r"\205\001\000\000\000x";
+    let exited = r#"\202\012\000\000\000{"code":0}"#;
+    for reply in [stderr, exited] {
+        let outcome = read(&format!("{two}{reply}"), 4);
+        outcome.assert_dead("engine_error", "順序");
+        assert_eq!(outcome.stdout, b"");
+    }
+}
+
+#[test]
+fn invalid_paths_do_not_reach_the_worker() {
+    let session = opened(STAY).load().open(&json!({})).ok().unwrap();
+    for path in [&b""[..], b"a", b"/a\0", b"/\xff", b"/a/"] {
+        for outcome in [session.write_file(path, b"x"), session.read_file(path, 1)] {
+            assert_eq!(outcome.status(), "invalid_request", "{path:?}");
+            assert_eq!(outcome.meta["session_alive"], true);
+        }
+    }
 }
 
 fn thread_cpu_time() -> Duration {

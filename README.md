@@ -16,6 +16,7 @@ require 'vendor/autoload.php';
 
 use PhpLinux\Config;
 use PhpLinux\Exception\CommandStartException;
+use PhpLinux\Exception\FileException;
 use PhpLinux\Sandbox;
 
 $session = Sandbox::open(new Config(memoryLimitMb: 256));
@@ -25,6 +26,16 @@ try {
     echo $result->exitCode, "\n";    // 0 以外でも例外にはならない。シグナルで終わると null
 
     $result = $session->exec(['sh', '-c', 'cat; echo "$NAME"'], stdin: "a\0b\n", env: ['NAME' => 'x']);
+
+    $session->writeFile('/work/in/data.bin', "a\0b");   // 親ディレクトリも作る。あれば置き換える
+    $session->exec(['sh', '-c', 'wc -c <in/data.bin >report.txt']);
+    echo $session->readFile('/work/report.txt', maxBytes: 1024);   // 超えると too_large。省略すると 8 MiB
+
+    try {
+        $session->readFile('/work/missing');
+    } catch (FileException $e) {
+        echo $e->getErrorCode(), "\n";   // not_found。セッションは使い続けられる
+    }
 
     $session->exec(['no-such-command']);
 } catch (CommandStartException $e) {
@@ -37,12 +48,13 @@ try {
 echo Sandbox::run(['id'])->stdout;
 ```
 
+ファイルは、絶対パスの通常のファイルだけを、`user` の権限で読み書きする。書き込みは、全てを書き終えてから置き換えるため、失敗しても元のファイルが残る。`FileException` の `getErrorCode()` は `not_found`、`permission_denied`、`not_regular_file`、`no_space`、`too_large` のどれか。詳しい条件は [PRD.md](PRD.md) の §5.1 を参照。
+
 例外は全て `PhpLinux\Exception\SandboxException` で、途中までの出力 (`getStdout()`、`getStderr()`)、種類 (`getErrorCode()`)、VM がまだ使えるか (`isSessionAlive()`) を持つ。
 
 まだできないこと:
 
 - **信頼できないコードの実行。** 時間の期限がなく、終わらないコマンドは待ち続ける。ワーカーの権限の制限 (seccomp など) もない。
-- `writeFile()` と `readFile()`。
 - `Config` の `jit`、各 `*TimeoutMs` と、`exec()` の `timeoutMs`、`outputLimitBytes`。既定値から変えると `InvalidArgumentException` になる。既定値のままでも、期限は働かない。出力の上限は 8 MiB で働く。
 - PHP-FPM での利用。
 

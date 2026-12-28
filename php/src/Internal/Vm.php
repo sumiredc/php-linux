@@ -68,15 +68,49 @@ final class Vm
      */
     public function exec(#[\SensitiveParameter] \Closure $request, #[\SensitiveParameter] string $stdin): Outcome
     {
-        $session = $this->session;
-        if ($session === null) {
-            throw Outcome::failure(Status::SessionClosed, 'セッションは close() で閉じてある')->exception();
-        }
+        $session = $this->session();
         $json = self::encode($request, $this->alive);
 
-        return self::withoutSignalHandlers(function () use ($session, $json, $stdin): Outcome {
-            $result = $this->ffi->sandbox_exec($session, $json, strlen($json), $stdin, strlen($stdin));
-            $outcome = self::take($this->ffi, $result);
+        return $this->call(
+            fn(): CData => $this->ffi->sandbox_exec($session, $json, strlen($json), $stdin, strlen($stdin)),
+        );
+    }
+
+    public function writeFile(string $path, #[\SensitiveParameter] string $data): Outcome
+    {
+        $session = $this->session();
+
+        return $this->call(
+            fn(): CData => $this->ffi->sandbox_write_file($session, $path, strlen($path), $data, strlen($data)),
+        );
+    }
+
+    public function readFile(string $path, int $maxBytes): Outcome
+    {
+        $session = $this->session();
+        // size_t にすると、大きな正の数になる
+        if ($maxBytes < 0) {
+            throw Outcome::failure(Status::InvalidRequest, 'maxBytes が負の数', $this->alive)->exception();
+        }
+
+        return $this->call(
+            fn(): CData => $this->ffi->sandbox_read_file($session, $path, strlen($path), $maxBytes),
+        );
+    }
+
+    private function session(): CData
+    {
+        return $this->session
+            ?? throw Outcome::failure(Status::SessionClosed, 'セッションは close() で閉じてある')->exception();
+    }
+
+    /**
+     * @param \Closure(): CData $call `sandbox_result *` を返す
+     */
+    private function call(#[\SensitiveParameter] \Closure $call): Outcome
+    {
+        return self::withoutSignalHandlers(function () use ($call): Outcome {
+            $outcome = self::take($this->ffi, $call());
             $this->alive = $outcome->sessionAlive;
 
             return $outcome;

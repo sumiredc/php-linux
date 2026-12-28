@@ -3,7 +3,7 @@
 mod common;
 
 use std::os::unix::fs::MetadataExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use common::{Install, Session, alpine, children, command, only_child, run_c_program};
@@ -260,4 +260,238 @@ fn unusable_images_are_engine_errors() {
             });
         }
     });
+}
+
+const LIMIT: usize = 8 << 20;
+
+/// 書いて読み戻す。
+#[track_caller]
+fn round_trip(session: &Session, path: &str, data: &[u8]) {
+    session.write_file(path.as_bytes(), data).assert_ok();
+    let outcome = session.read_file(path.as_bytes(), data.len());
+    outcome.assert_ok();
+    assert!(outcome.stdout == data, "{path:?}: {}", outcome.stdout.len());
+}
+
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn files_are_shared_with_commands() {
+    let session = open();
+    let data = binary(LIMIT as u32);
+    for size in [0, 1, 65536, 1_500_001] {
+        round_trip(&session, "/work/f", &data[..size]);
+        let outcome = session.sh("cat f", b"");
+        assert!(outcome.stdout == data[..size], "{size}");
+    }
+    let start = Instant::now();
+    session.write_file(b"/work/f", &data).assert_ok();
+    let written = start.elapsed();
+    let outcome = session.read_file(b"/work/f", LIMIT);
+    let read = start.elapsed() - written;
+    assert!(outcome.stdout == data, "{}", outcome.meta);
+    eprintln!("8 MiB の書き込み {written:?}、読み込み {read:?}");
+    let start = Instant::now();
+    round_trip(&session, "/work/small", b"x");
+    eprintln!("1 バイトの書き込みと読み込み {:?}", start.elapsed());
+
+    session.sh("cat >made", &data[..100_000]).assert_success();
+    let outcome = session.read_file(b"/work/made", LIMIT);
+    assert!(outcome.stdout == data[..100_000]);
+}
+
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn paths_are_data() {
+    let session = open();
+    let name = "x".repeat(255);
+    // 一時ファイルの名前を足すと、長さの上限を超える
+    let deep = format!(
+        "/work{}/abcdefghi",
+        format!("/{}", "d".repeat(199)).repeat(20)
+    );
+    let long = format!(
+        "{}/{}",
+        &deep[..deep.len() - 10],
+        "e".repeat(4095 - deep.len() + 9)
+    );
+    assert_eq!(long.len(), 4095);
+    for path in [
+        "/work/a b/ c ",
+        "/work/-rf/--help",
+        "/work/\n/\n\n",
+        "/work/'\"\\",
+        "/work/$(touch bad)`touch bad`;touch bad&*?[a]~",
+        "/work/日本語/\u{1}\u{7f}",
+        "//work/./x/../y",
+        &format!("/work/{name}"),
+        &long,
+    ] {
+        round_trip(&session, path, path.as_bytes());
+    }
+    let outcome = session.sh("ls -A . 'a b' -- -rf; find . -name bad; find / -name '.php-linux*' 2>/dev/null; cat -- \"$(printf '\\n/\\n\\n.')\" | wc -c", b"");
+    let listing = String::from_utf8_lossy(&outcome.stdout);
+    assert!(
+        listing.contains(" c \n") && listing.contains("--help\n"),
+        "{listing}"
+    );
+    assert!(
+        !listing.contains("./bad") && !listing.contains(".php-linux"),
+        "{listing}"
+    );
+}
+
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn file_failures_are_classified_and_keep_the_session() {
+    let session = open();
+    let prepare = "
+        umask 022; cd /work
+        echo secret >/root/f; mkdir -p /root/d; ln -s /root/f to-secret
+        mkdir locked; echo old >locked/f; chmod 700 locked
+        echo old >mine; chown user mine; chmod 400 mine
+        echo old >root-file; echo old >unreadable; chmod 600 unreadable
+        echo old >/tmp/sticky; chmod 666 /tmp/sticky
+        ln -s mine link; ln -s absent dangling; ln -s loop loop; ln -s /tmp dir-link
+        mkfifo fifo; chmod 666 fifo; printf 12345 >five; chown user five";
+    session.root_sh(prepare).assert_success();
+
+    let denied = "permission_denied";
+    let (missing, special) = ("not_found", "not_regular_file");
+    for (path, read, write) in [
+        ("/work/missing", missing, ""),
+        ("/work/no/such/dir", missing, ""),
+        ("/work/five/under/a/file", missing, missing),
+        ("/work/dangling", missing, special),
+        ("/work/dangling/x", missing, missing),
+        ("/work/loop", missing, special),
+        ("/work/loop/x", missing, missing),
+        ("/root/f", denied, denied),
+        ("/root/new/dir/f", denied, denied),
+        ("/work/to-secret", denied, special),
+        ("/work/locked/f", denied, denied),
+        ("/work/unreadable", denied, denied),
+        ("/work/mine", "", denied),
+        ("/work/root-file", "", denied),
+        ("/tmp/sticky", "", denied),
+        ("/etc/new", missing, denied),
+        ("/new", missing, denied),
+        ("/proc/new", missing, denied),
+        ("/work", special, special),
+        ("/tmp/../work", special, special),
+        ("/work/fifo", special, special),
+        ("/dev/zero", special, special),
+        ("/dev/null", special, special),
+        ("/sys/class/net/lo/speed", special, denied),
+        ("/work/link", "", special),
+    ] {
+        for (code, outcome) in [
+            (read, session.read_file(path.as_bytes(), LIMIT)),
+            (write, session.write_file(path.as_bytes(), b"new")),
+        ] {
+            eprintln!("{path}: {}", outcome.meta["error"]);
+            match code {
+                "" => outcome.assert_ok(),
+                code => outcome.assert_file_error(code),
+            }
+        }
+    }
+    // 断った書き込みは、何も変えていない
+    let check =
+        "cd /work; cat mine root-file unreadable locked/f /tmp/sticky /root/f; readlink link";
+    let outcome = session.root_sh(check);
+    assert_eq!(outcome.stdout, b"old\nold\nold\nold\nold\nsecret\nmine\n");
+
+    session
+        .read_file(b"/work/five", 4)
+        .assert_file_error("too_large");
+    session
+        .read_file(b"/work/five", 0)
+        .assert_file_error("too_large");
+    assert_eq!(session.read_file(b"/work/five", 5).stdout, b"12345");
+    assert_eq!(
+        session.read_file(b"/work/five", usize::MAX).stdout,
+        b"12345"
+    );
+    session.sh("truncate -s 100G huge", b"").assert_success();
+    session
+        .read_file(b"/work/huge", LIMIT)
+        .assert_file_error("too_large");
+    // 大きさが 0 と見えるファイルでも、中身と上限を確かめる
+    let outcome = session.read_file(b"/proc/version", LIMIT);
+    assert!(outcome.stdout.starts_with(b"Linux"), "{}", outcome.meta);
+    session
+        .read_file(b"/proc/version", 5)
+        .assert_file_error("too_large");
+
+    // ディレクトリへのリンクは辿る
+    session
+        .write_file(b"/work/dir-link/through", b"x")
+        .assert_ok();
+    session.sh("test -f /tmp/through", b"").assert_success();
+}
+
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn replacing_a_file_is_atomic_and_keeps_its_mode() {
+    let session = open();
+    session.write_file(b"/work/new/f", b"first").assert_ok();
+    let stat = "stat -c '%a %U' new new/f";
+    assert_eq!(session.sh(stat, b"").stdout, b"755 user\n644 user\n");
+
+    session
+        .sh(
+            "chmod 4750 new/f; ln new/f hard; exec 3<new/f; (sleep 1; cat <&3 >late) &",
+            b"",
+        )
+        .assert_success();
+    session.write_file(b"/work/new/f", b"second").assert_ok();
+    // 開いていた物と、ハードリンクの他の名前は、元のまま
+    let outcome = session.sh(&format!("{stat}; cat hard; sleep 1.5; cat late"), b"");
+    assert_eq!(outcome.stdout, b"755 user\n750 user\nfirstfirst");
+
+    // 失敗しても元のまま残り、一時ファイルは残らず、空きが戻る
+    let big = vec![1; 200 << 20];
+    for _ in 0..3 {
+        let outcome = session.write_file(b"/work/new/f", &big);
+        outcome.assert_file_error("no_space");
+    }
+    session
+        .sh("dd if=/dev/zero of=fill bs=64k 2>/dev/null; :", b"")
+        .assert_success();
+    session
+        .write_file(b"/work/new/f", &big[..1 << 20])
+        .assert_file_error("no_space");
+    let outcome = session.sh("cat new/f; ls -A new; rm fill", b"");
+    assert_eq!(outcome.stdout, b"secondf\n");
+    round_trip(&session, "/work/new/f", &big[..1 << 20]);
+}
+
+/// ゲストの root は、手順で使うコマンドを置き換えられる。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn a_lying_guest_cannot_exceed_the_limit() {
+    let session = open();
+    let replace = r#"cp "$(command -v busybox)" /tmp/busybox
+        printf '#!/tmp/busybox sh\n[ -p /dev/stdin ] || exec /tmp/busybox yes\n' >/tmp/cat; chmod 755 /tmp/cat
+        rm /bin/cat; cp /tmp/cat /bin/cat"#;
+    session.root_sh(replace).assert_success();
+    // 何も書かずに成功したと偽る
+    session
+        .write_file(b"/work/f", b"x")
+        .assert_file_error("no_space");
+    session.sh("echo x >f", b"").assert_success();
+    for max_bytes in [2, 100_000] {
+        let outcome = session.read_file(b"/work/f", max_bytes);
+        outcome.assert_file_error("too_large");
+    }
+    session.sh("true", b"").assert_success();
+
+    // 手順を動かせなければ、VM を破棄する
+    session.root_sh("rm /bin/cat").assert_success();
+    let outcome = session.read_file(b"/work/f", 10);
+    outcome.assert_dead("engine_error", "手順を動かせない");
+    assert_eq!(children(), Vec::<i32>::new());
+    session
+        .read_file(b"/work/f", 10)
+        .assert_dead("session_closed", "手順");
 }

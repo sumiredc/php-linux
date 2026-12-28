@@ -5,11 +5,11 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use sandbox_proto::{
-    Decoder, Error, Exec, Exit, Failure, MAX_DATA, Message, Open, Reply, Request, exit_status,
-    preamble,
+    Decoder, Error, Exec, Exit, Failure, FileErrorCode, MAX_DATA, Message, Open, ReadFile, Reply,
+    Request, WriteFile, exit_status, preamble,
 };
 
-use super::{VmEnd, setup};
+use super::{VmEnd, files, setup};
 use crate::handle::Handle;
 use crate::session::{self, Command, Event, ExitStatus, Session};
 use crate::vsock::VsockStream;
@@ -54,6 +54,61 @@ enum Stop {
 }
 
 type Result<T> = std::result::Result<T, Stop>;
+
+/// ゲストで動かすコマンドの、入出力の扱い。
+struct Streams {
+    kind: Kind,
+    /// `StdinEnd` を受け取ったか、受け取ることのない要求である
+    stdin_ended: bool,
+    /// ファイル操作の stderr の先頭
+    diagnostics: Vec<u8>,
+}
+
+enum Kind {
+    Exec,
+    /// 続く `Stdin` の残り
+    Write(u64),
+    /// 読み込める残り。ゲストが大きさを偽っても、これを超えて送らない
+    Read(u64),
+}
+
+/// コマンドの終わり方。
+enum End {
+    Exited(Exit),
+    StartFailed(String),
+    /// `Kind::Read` の上限を超えたため、途中でやめた
+    TooLarge,
+}
+
+impl Streams {
+    fn new(kind: Kind) -> Self {
+        Self {
+            stdin_ended: matches!(kind, Kind::Read(_)),
+            kind,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// 届いた `Stdin` の量を確かめる。
+    fn accept(&mut self, len: usize) -> Result<()> {
+        if let Kind::Write(left) = &mut self.kind {
+            *left = left.checked_sub(len as u64).ok_or_else(wrong_size)?;
+        }
+        Ok(())
+    }
+
+    fn end_stdin(&mut self) -> Result<()> {
+        self.stdin_ended = true;
+        match self.kind {
+            Kind::Write(1..) => Err(wrong_size()),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn wrong_size() -> Stop {
+    Stop::Protocol("プロトコル違反: 内容の長さが WriteFile の size と違う".into())
+}
 
 impl From<Error> for Stop {
     fn from(error: Error) -> Self {
@@ -122,10 +177,8 @@ impl Control {
         loop {
             match self.receive()? {
                 Request::Exec(request) => self.exec(request)?,
-                Request::WriteFile(_) | Request::ReadFile(_) => {
-                    // #15 で実装する
-                    return Err(Stop::Protocol("ファイル操作にはまだ対応していない".into()));
-                }
+                Request::WriteFile(request) => self.write_file(&request)?,
+                Request::ReadFile(request) => self.read_file(&request)?,
                 _ => return Err(unexpected()),
             }
         }
@@ -158,10 +211,6 @@ impl Control {
         let mut session = Session::new(stream, command);
         session.end_stdin();
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let keep = |kept: &mut Vec<u8>, data: &[u8]| {
-            let room = MAX_TEXT - kept.len();
-            kept.extend_from_slice(&data[..data.len().min(room)]);
-        };
         loop {
             let mut timeout = Some(Duration::ZERO);
             match session.poll() {
@@ -189,13 +238,64 @@ impl Control {
     }
 
     fn exec(&mut self, request: Exec) -> Result<()> {
-        let mut stdin_ended = false;
+        let mut streams = Streams::new(Kind::Exec);
         let command = Command::new(&request.command, &request.env, &request.cwd, &request.user);
         let reply = match command {
-            Ok(command) => self.run_command(command, &mut stdin_ended)?,
+            Ok(command) => match self.run_command(command, &mut streams)? {
+                End::Exited(exit) => Reply::Exited(exit),
+                End::StartFailed(message) => start_failed(&message),
+                End::TooLarge => unreachable!("exec の出力は、.so が制限する"),
+            },
             Err(error) => start_failed(&error.to_string()),
         };
-        self.send(&reply)?;
+        self.finish(&reply, &streams)
+    }
+
+    fn write_file(&mut self, request: &WriteFile) -> Result<()> {
+        let command = files::write(request).map_err(|e| bad_path(&e))?;
+        self.file_operation(command, Streams::new(Kind::Write(request.size)))
+    }
+
+    fn read_file(&mut self, request: &ReadFile) -> Result<()> {
+        let command = files::read(request).map_err(|e| bad_path(&e))?;
+        self.file_operation(command, Streams::new(Kind::Read(request.max_bytes)))
+    }
+
+    fn file_operation(&mut self, command: Command, mut streams: Streams) -> Result<()> {
+        let end = self.run_command(command, &mut streams)?;
+        let detail = String::from_utf8_lossy(&streams.diagnostics);
+        let detail = detail.trim_end();
+        let result = match &end {
+            End::Exited(exit) => files::check(*exit).ok_or_else(|| format!("{exit:?}: {detail}")),
+            End::StartFailed(message) => Err(message.clone()),
+            End::TooLarge => Ok(Err(FileErrorCode::TooLarge)),
+        };
+        let reply = match result {
+            Ok(Ok(())) => Reply::Done,
+            Ok(Err(code)) => {
+                let mut message = files::describe(code).to_owned();
+                if !detail.is_empty() {
+                    message = format!("{message}: {detail}");
+                }
+                Reply::Failed(Failure::File {
+                    code,
+                    message: printable(message.as_bytes(), MAX_TEXT + 100),
+                })
+            }
+            // ゲストのシェルや cat が壊されたか、手順の途中で止められた
+            Err(reason) => {
+                return Err(Stop::Engine(format!(
+                    "ゲストでファイル操作の手順を動かせない: {reason}"
+                )));
+            }
+        };
+        self.finish(&reply, &streams)
+    }
+
+    /// 終端の応答を送り、残りの stdin を読み捨てる。
+    fn finish(&mut self, reply: &Reply, streams: &Streams) -> Result<()> {
+        self.send(reply)?;
+        let mut stdin_ended = streams.stdin_ended;
         while !stdin_ended {
             match self.receive()? {
                 Request::Stdin(_) => {}
@@ -206,24 +306,40 @@ impl Control {
         Ok(())
     }
 
-    /// コマンドが終わるまで stdin と出力を流し、終端の応答を返す。
-    fn run_command(&mut self, command: Command, stdin_ended: &mut bool) -> Result<Reply> {
+    /// コマンドが終わるまで stdin と出力を流す。
+    fn run_command(&mut self, command: Command, streams: &mut Streams) -> Result<End> {
         let mut session = Session::new(self.connect()?, command);
+        if streams.stdin_ended {
+            session.end_stdin();
+        }
         let mut stdin = Vec::new();
         let mut written = 0;
         // 出力が続いていても、1 周ごとに stdin と切断も調べる
         loop {
             let mut blocked = false;
             match session.poll() {
-                Ok(Some(Event::Stdout(data))) => self.send(&Reply::Stdout(data.to_vec()))?,
-                Ok(Some(Event::Stderr(data))) => self.send(&Reply::Stderr(data.to_vec()))?,
+                Ok(Some(Event::Stdout(data))) => match &mut streams.kind {
+                    Kind::Exec => self.send(&Reply::Stdout(data.to_vec()))?,
+                    Kind::Write(_) => {}
+                    Kind::Read(left) => match left.checked_sub(data.len() as u64) {
+                        Some(rest) => {
+                            *left = rest;
+                            self.send(&Reply::Stdout(data.to_vec()))?;
+                        }
+                        None => return Ok(End::TooLarge),
+                    },
+                },
+                Ok(Some(Event::Stderr(data))) => match streams.kind {
+                    Kind::Exec => self.send(&Reply::Stderr(data.to_vec()))?,
+                    _ => keep(&mut streams.diagnostics, data),
+                },
                 Ok(Some(Event::Exited(status))) => {
-                    return Ok(Reply::Exited(match status {
+                    return Ok(End::Exited(match status {
                         ExitStatus::Code(code) => Exit::Code(code),
                         ExitStatus::Signal(signal) => Exit::Signal(signal),
                     }));
                 }
-                Ok(Some(Event::StartFailed(message))) => return Ok(start_failed(&message)),
+                Ok(Some(Event::StartFailed(message))) => return Ok(End::StartFailed(message)),
                 Ok(None) => blocked = true,
                 // VM が止まったときも、それまでの出力を全て渡した後でここに来る
                 Err(error) => return Err(self.guest_failed(&error)),
@@ -233,9 +349,12 @@ impl Control {
                 && let Some(request) = self.try_receive()?
             {
                 match request {
-                    Request::Stdin(data) if !*stdin_ended => (stdin, written) = (data, 0),
-                    Request::StdinEnd if !*stdin_ended => {
-                        *stdin_ended = true;
+                    Request::Stdin(data) if !streams.stdin_ended => {
+                        streams.accept(data.len())?;
+                        (stdin, written) = (data, 0);
+                    }
+                    Request::StdinEnd if !streams.stdin_ended => {
+                        streams.end_stdin()?;
                         session.end_stdin();
                     }
                     _ => return Err(unexpected()),
@@ -436,6 +555,17 @@ impl Control {
         self.give_up_at
             .get_or_insert_with(|| Instant::now() + GRACE);
     }
+}
+
+/// パスは `.so` が検査している。
+fn bad_path(error: &session::InvalidCommand) -> Stop {
+    Stop::Protocol(format!("プロトコル違反: パスが正しくない: {error}"))
+}
+
+/// 先頭の `MAX_TEXT` バイトだけを残す。
+fn keep(kept: &mut Vec<u8>, data: &[u8]) {
+    let room = MAX_TEXT - kept.len();
+    kept.extend_from_slice(&data[..data.len().min(room)]);
 }
 
 fn start_failed(message: &str) -> Reply {
