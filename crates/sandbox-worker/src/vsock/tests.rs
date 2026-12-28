@@ -559,6 +559,37 @@ fn violations_reset_only_that_connection() {
 
 /// 返事を引き取らないゲストが何を送っても、ホストは溜めない。
 #[test]
+fn a_packet_must_match_the_whole_address() {
+    type Change = fn(&mut Header);
+    let changes: [(&str, Change); 4] = [
+        ("src_cid", |header| header.src_cid += 1),
+        ("dst_cid", |header| header.dst_cid += 1),
+        ("src_port", |header| header.src_port += 1),
+        ("kind", |header| header.kind += 1),
+    ];
+    let guest = Guest::new();
+    let (stream, request) = guest.connect();
+    for (name, change) in changes {
+        // 一致とみなすと、どちらも接続に影響する
+        for op in [packet::DATA, packet::RESET] {
+            let mut header = Header {
+                len: 1,
+                ..guest.header(&request, op)
+            };
+            change(&mut header);
+            assert_eq!(guest.send_raw(&header, b"x"), 0, "{name}");
+            if op == packet::DATA {
+                guest.expect(packet::RESET);
+            }
+            guest.expect_nothing();
+            assert_eq!(kind(read(&stream, 1)), ErrorKind::WouldBlock, "{name}");
+        }
+    }
+    guest.send(&request, packet::DATA, 0, b"ok");
+    assert_eq!(read(&stream, 2).unwrap(), b"ok");
+}
+
+#[test]
 fn floods_are_pushed_back() {
     let guest = Guest::new();
     let (stream, request) = guest.connect();
@@ -672,6 +703,8 @@ fn the_end_of_the_vm_wakes_every_waiter() {
                 assert!(start.elapsed() < TIMEOUT);
                 connecting.wait(Some(TIMEOUT));
             }
+            // 期限切れではなく、停止の知らせで起きたこと
+            assert!(start.elapsed() < TIMEOUT);
             kind(connecting.finish_connect())
         });
         is_blocked.recv().unwrap();
