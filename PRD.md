@@ -208,6 +208,7 @@ void sandbox_result_free(sandbox_result*);       /* NULL 可 */
 - `sandbox_close` はワーカーを終了させ、回収まで待って戻る。`close` 後のポインタの使用は未定義で、PHP 側で防ぐ。`sandbox_exec` とファイル操作は、`session` が NULL なら `invalid_request` を返す。
 - C ヘッダーは `cbindgen` で生成する。FFI はプリプロセッサに対応しないため、先頭の `FFI_SCOPE` と `FFI_LIB` 以外の指令を含まない FFI 用ヘッダーも別に生成し、両者の一致を CI で確認する。
 - 公開関数は全て `catch_unwind` で包み、panic を `engine_error` に変換する。panic が PHP 側へ伝わらないようにするため、`panic = "abort"` は使わない。
+- FFI 用ヘッダーでは、`sandbox_result_meta` / `stdout` / `stderr` の戻り値から `const` を外す。PHP の FFI は、戻り値の `const char*` を最初の NUL までの文字列に変えてしまい、バイト列を受け取れないため。
 - `.so` が確保したメモリは、必ず `.so` の解放関数で解放する。
 
 **`sandbox_open` の設定**
@@ -352,7 +353,7 @@ Session::close(): void   // 何度呼んでもよい。以後の操作は Sessio
 4. **PHP プロセスの終了**: ワーカーが通信路の切断を検知して終了する。他のワーカーが通信路を引き継いで切断が伝わらなくなるのを防ぐため、`.so` が開く fd には全て close-on-exec を付ける。fork した子プロセスが通信路を持ち続ける場合は、5 で止まる。
 5. **期限**: `idle_timeout_ms` と `session_timeout_ms` はワーカー自身が、カーネルとは別のスレッドで監視して終了する。PHP 側の状態にも、ゲストの状態にも依存しない。
 
-自分で終了したワーカーは、`.so` が次の呼び出し時に回収する。停止には pidfd を使い、再利用された PID を誤って止めないようにする。他のコードに先に回収されていてもエラーにしない。
+自分で終了したワーカーは、`.so` が次の呼び出し時に回収する。停止には pidfd を使い、再利用された PID を誤って止めないようにする。このため、ホストには Linux 5.4 以上が要る。他のコードに先に回収されていてもエラーにしない。
 
 ### 5.4 JIT
 
@@ -381,6 +382,7 @@ Session::close(): void   // 何度呼んでもよい。以後の操作は Sessio
 ```text
 crates/
   sandbox-ffi/      cdylib。C ABI、ワーカー管理 (MIT)
+  sandbox-headers/  sandbox-ffi のヘッダーを生成する開発用の道具 (MIT)
   sandbox-proto/    .so とワーカー間のフレーム定義 (MIT)
   sandbox-worker/   カーネルホスト (GPL-2.0-only)
   sandbox-jit/      変換器と検証器 (MIT、go-linux から移植)

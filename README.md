@@ -11,6 +11,8 @@ kernel/build.sh          # カーネルを取得し、静的ライブラリに�
 images/fetch.sh          # 基本イメージを取得する。ワーカーのテストで使う
 ci/local.sh kernel       # カーネル CI と同じ検査 (ワーカーのテストを含む) を Docker の中で動かす
 
+cargo run -p sandbox-headers   # .so の C ABI を変えたときに、crates/sandbox-ffi/include/ のヘッダーを作り直す
+
 ci/php-docker.sh vendor/bin/pint php   # PHP の整形
 ci/php-docker.sh composer update       # PHP の開発用パッケージの更新
 ```
@@ -18,6 +20,8 @@ ci/php-docker.sh composer update       # PHP の開発用パッケージの更�
 カーネルのビルドの詳細は [kernel/README.md](kernel/README.md)、イメージは [images/README.md](images/README.md) を参照。
 
 Rust の版は `rust-toolchain.toml` で固定している。PHP は対応する最も低い版 (8.3) で検査する。
+
+`.so` とワーカーは Linux 5.4 以上で動く。`cargo build --release` の後に `./install.sh <ディレクトリ>` を実行すると、`.so`、ワーカー、`.so` の絶対パスを埋め込んだ FFI 用ヘッダーを置く。
 
 `composer.json` は、Composer がこのリポジトリをそのままパッケージとして読めるように、ルートに置く (VCS リポジトリはルートの `composer.json` しか読まない)。`composer.lock` は開発と CI で使うツールの版を揃えるためのもので、利用側には影響しない。
 
@@ -27,7 +31,7 @@ CI は変更箇所に応じて必要なジョブだけを動かす。領域ご�
 
 | 対象 | ライセンス |
 | --- | --- |
-| `.so` (`sandbox-ffi`)、`sandbox-proto`、JIT (`sandbox-jit`)、PHP パッケージ | [MIT](LICENSE-MIT) |
+| `.so` (`sandbox-ffi`)、`sandbox-proto`、`sandbox-headers`、JIT (`sandbox-jit`)、PHP パッケージ | [MIT](LICENSE-MIT) |
 | ワーカー (`sandbox-worker`)。組み込むカーネルと、その変換後のコードを含む | [GPL-2.0-only](LICENSE-GPL-2.0) |
 
 上の表には、これから追加するものも含む。crate ごとのライセンスは、それぞれの `Cargo.toml` の `license` に書く。

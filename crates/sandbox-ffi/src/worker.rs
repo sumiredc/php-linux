@@ -1,0 +1,545 @@
+//! ワーカーのプロセスと通信路。決まりは [`sandbox_proto`] にある。
+//!
+//! # プロセスの扱い
+//!
+//! 起動した後は、PID ではなく pidfd だけを使う。呼び出し元のプロセスには `waitpid(-1)` で他人の子を
+//! 回収するコードや、`SIGCHLD` を無視する設定がありうる。回収された PID は別のプロセスに再利用される
+//! ため、PID への操作は無関係のプロセスを止めうる。先に回収されていても (`ECHILD`)、終わったことは
+//! 確かなので、エラーにはしない。
+//!
+//! `pidfd_open` (Linux 5.3) と `waitid(P_PIDFD)` (5.4) が要る。使えなければ、ワーカーを起動せずに
+//! エラーにする。
+
+use std::ffi::{CStr, CString, OsStr, c_void};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::{fs, io, mem, ptr};
+
+use sandbox_proto::{
+    Decoder, Error, Failure, MAX_DATA, Message, PROTOCOL_VERSION, Reply, Request, WORKER_FD,
+    exit_status, preamble,
+};
+
+const FILE_NAME: &str = "php-linux-worker";
+/// 通信路が切れてから、ワーカーの終了を待つ時間。普通は、切れるのとほぼ同時に終わる
+const EXIT_GRACE_MS: libc::c_int = 1000;
+
+/// ワーカーを使えなくなった理由。
+#[derive(Debug)]
+pub(crate) enum Lost {
+    /// ワーカーが伝えてきた。ゲストが作れる文字列を含む
+    Engine(String),
+    /// 何も言わずに終わった
+    Died,
+    /// 決まりに反する物を送ってきた
+    Violation(String),
+}
+
+impl Lost {
+    pub(crate) fn unexpected() -> Self {
+        Self::Violation("フレームの順序が正しくない".into())
+    }
+}
+
+impl From<Error> for Lost {
+    fn from(error: Error) -> Self {
+        Self::Violation(match error {
+            Error::BadMagic => "このプロトコルを話していない".into(),
+            Error::VersionMismatch { peer } => format!(
+                "プロトコルの版が違う (.so は {PROTOCOL_VERSION}、ワーカーは {peer})。\
+                 .so とワーカーは、同じビルドの物を使う"
+            ),
+            error => error.to_string(),
+        })
+    }
+}
+
+/// 送る stdin。終わりの印までを含む。
+pub(crate) struct Input<'a> {
+    rest: &'a [u8],
+    ended: bool,
+}
+
+impl<'a> Input<'a> {
+    pub(crate) fn new(stdin: &'a [u8]) -> Self {
+        Self {
+            rest: stdin,
+            ended: false,
+        }
+    }
+
+    /// stdin のない要求で使う。終わりの印も送らない。
+    pub(crate) fn none() -> Self {
+        Self {
+            rest: &[],
+            ended: true,
+        }
+    }
+
+    fn next(&mut self) -> Option<Request> {
+        if self.ended {
+            return None;
+        }
+        if self.rest.is_empty() {
+            self.ended = true;
+            return Some(Request::StdinEnd);
+        }
+        let (chunk, rest) = self.rest.split_at(self.rest.len().min(MAX_DATA));
+        self.rest = rest;
+        Some(Request::Stdin(chunk.to_vec()))
+    }
+}
+
+/// 起動したワーカー。破棄すると、強制終了して回収する。
+pub(crate) struct Worker {
+    socket: OwnedFd,
+    pidfd: OwnedFd,
+    /// 起動したプロセス。fork した子プロセスで破棄されたら、fd を閉じるだけにする
+    owner: u32,
+    /// 終了を確かめた。通信路に残っている物は、まだ読める
+    exited: bool,
+    decoder: Decoder<Reply>,
+    buffer: Box<[u8]>,
+    outbox: Vec<u8>,
+    sent: usize,
+    /// `StdinEnd` をまだ送っていない
+    input_open: bool,
+}
+
+impl Worker {
+    pub(crate) fn spawn() -> Result<Self, String> {
+        let path = locate()?;
+        let failed = |what: &str, error| format!("{what}: {error}");
+        probe_pidfd().map_err(|e| failed("pidfd を使えない (Linux 5.4 以上が要る)", e))?;
+        let (socket, theirs) = socket_pair().map_err(|e| failed("通信路を作れない", e))?;
+        let pid = launch(&path, &theirs)
+            .map_err(|e| failed(&format!("ワーカー {} を起動できない", path.display()), e))?;
+        drop(theirs);
+        let pidfd = own_pidfd(pid).map_err(|e| failed("ワーカーの pidfd を開けない", e))?;
+        Ok(Self {
+            socket,
+            pidfd,
+            owner: std::process::id(),
+            exited: false,
+            decoder: Decoder::new(),
+            buffer: vec![0; MAX_DATA].into(),
+            outbox: preamble().to_vec(),
+            sent: 0,
+            input_open: false,
+        })
+    }
+
+    /// 起動したプロセスではなく、そこから fork した子プロセスにいる。
+    pub(crate) fn is_forked(&self) -> bool {
+        self.owner != std::process::id()
+    }
+
+    /// 要求を送信待ちに入れる。実際には [`next`](Self::next) が送る。
+    pub(crate) fn send(&mut self, request: &Request) -> Result<(), Lost> {
+        self.input_open = matches!(request, Request::Exec(_) | Request::WriteFile(_));
+        request.encode(&mut self.outbox).map_err(Lost::from)
+    }
+
+    /// 次の応答を待つ。その間に `input` も送る。
+    pub(crate) fn next(&mut self, input: &mut Input) -> Result<Reply, Lost> {
+        loop {
+            // 出力が続いていても、送る方も進める
+            self.flush(input);
+            match self.receive()? {
+                Some(reply) => return Ok(reply),
+                None => self.wait(),
+            }
+        }
+    }
+
+    /// 要求の終端を受け取った後に呼ぶ。残りの stdin は省き、次の要求を送れるようにする。
+    pub(crate) fn finish_input(&mut self) -> Result<(), Lost> {
+        let mut end = if self.input_open {
+            Input::new(&[])
+        } else {
+            Input::none()
+        };
+        loop {
+            self.flush(&mut end);
+            if self.outbox.is_empty() {
+                return Ok(());
+            }
+            match self.receive()? {
+                Some(_) => return Err(Lost::unexpected()),
+                None => self.wait(),
+            }
+        }
+    }
+
+    /// 要求の処理中でないときに、まだ使えるかを確かめる。待たない。
+    pub(crate) fn check_idle(&mut self) -> Result<(), Lost> {
+        self.exited = self.exited || poll(&mut [readable(&self.pidfd)], 0);
+        match self.receive()? {
+            None => Ok(()),
+            Some(_) => Err(Lost::unexpected()),
+        }
+    }
+
+    /// 使えなくなった理由を文にする。ワーカーは、この後すぐに破棄する。
+    pub(crate) fn explain(&self, lost: Lost) -> String {
+        match lost {
+            Lost::Engine(message) => message,
+            Lost::Violation(message) => format!("ワーカーとの通信の誤り: {message}"),
+            Lost::Died => {
+                if !poll(&mut [readable(&self.pidfd)], EXIT_GRACE_MS) {
+                    return "ワーカーが通信路を閉じた".into();
+                }
+                match reap(&self.pidfd) {
+                    Some(End::Signal(signal)) => {
+                        format!("ワーカーがシグナル {signal} で終了した")
+                    }
+                    Some(End::Code(code)) => {
+                        let meaning = match code {
+                            exit_status::PROTOCOL => " (.so の要求を受け付けなかった)",
+                            exit_status::SETUP => " (起動の準備に失敗した)",
+                            exit_status::PANIC => " (内部エラー)",
+                            _ => "",
+                        };
+                        format!("ワーカーが終了コード {code} で終了した{meaning}")
+                    }
+                    None => {
+                        "ワーカーが終了した (終わり方は、他のコードに回収されたため不明)".into()
+                    }
+                }
+            }
+        }
+    }
+
+    /// 送れるだけ送る。失敗しても、終わりの理由が届いていることがあるため、読む側で判断する。
+    fn flush(&mut self, input: &mut Input) {
+        loop {
+            if self.sent == self.outbox.len() {
+                self.outbox.clear();
+                self.sent = 0;
+                let Some(request) = input.next() else { return };
+                self.input_open = request != Request::StdinEnd;
+                request
+                    .encode(&mut self.outbox)
+                    .expect("stdin は MAX_DATA ごとに分けてある");
+            }
+            let rest = &self.outbox[self.sent..];
+            // SAFETY: rest は読み取れる
+            let count = unsafe {
+                libc::send(
+                    self.socket.as_raw_fd(),
+                    rest.as_ptr().cast(),
+                    rest.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            match usize::try_from(count) {
+                Ok(count) => self.sent += count,
+                Err(_) if interrupted() => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// 届いている応答を 1 つ返す。待たない。
+    fn receive(&mut self) -> Result<Option<Reply>, Lost> {
+        loop {
+            match self.decoder.next()? {
+                Some(Reply::Failed(Failure::Engine { message })) => {
+                    return Err(Lost::Engine(message));
+                }
+                Some(reply) => return Ok(Some(reply)),
+                None => {}
+            }
+            // SAFETY: buffer は書き込める
+            let count = unsafe {
+                libc::recv(
+                    self.socket.as_raw_fd(),
+                    self.buffer.as_mut_ptr().cast(),
+                    self.buffer.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            match usize::try_from(count) {
+                Ok(0) => return Err(Lost::Died),
+                Ok(count) => self.decoder.push(&self.buffer[..count]),
+                Err(_) if interrupted() => {}
+                Err(_) if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock => {
+                    return if self.exited {
+                        Err(Lost::Died)
+                    } else {
+                        Ok(None)
+                    };
+                }
+                Err(_) => return Err(Lost::Died),
+            }
+        }
+    }
+
+    /// 送受信できるようになるか、ワーカーが終わるまで待つ。
+    ///
+    /// 終了は通信路の切断だけに頼らない。他のスレッドが起動の途中に fork すると、その子プロセスが
+    /// ワーカー側の fd を持ち続け、切断が伝わらないため。
+    fn wait(&mut self) {
+        let mut fds = [readable(&self.socket), readable(&self.pidfd)];
+        if !self.outbox.is_empty() {
+            fds[0].events |= libc::POLLOUT;
+        }
+        poll(&mut fds, -1);
+        self.exited = fds[1].revents != 0;
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.is_forked() {
+            return;
+        }
+        // SAFETY: fd は開いている。もう終わっていれば ESRCH になるだけ
+        unsafe {
+            // SIGKILL を送れない環境でも、切断すればワーカーは自分で終わる
+            libc::shutdown(self.socket.as_raw_fd(), libc::SHUT_RDWR);
+            kill(&self.pidfd);
+        }
+        reap(&self.pidfd);
+    }
+}
+
+/// `.so` と同じディレクトリのワーカーを探す。環境変数や `PATH` は使わない。
+fn locate() -> Result<PathBuf, String> {
+    // SAFETY: info は、成功したときだけ読む。dli_fname は .so が読み込まれている間有効で、
+    // このコード自身がその .so の中にある
+    let library = unsafe {
+        let mut info: libc::Dl_info = mem::zeroed();
+        let own_address = locate as fn() -> Result<PathBuf, String> as *const c_void;
+        if libc::dladdr(own_address, &mut info) == 0 || info.dli_fname.is_null() {
+            return Err(".so の場所が分からない".into());
+        }
+        Path::new(OsStr::from_bytes(CStr::from_ptr(info.dli_fname).to_bytes()))
+    };
+    // 今の作業ディレクトリは、読み込んだときとは違うことがある
+    if !library.is_absolute() {
+        return Err(".so は絶対パスで読み込む".into());
+    }
+    // シンボリックリンクで読み込まれたら、リンク先の隣を探す
+    let library = fs::canonicalize(library)
+        .map_err(|e| format!(".so ({}) が見つからない: {e}", library.display()))?;
+    Ok(library.with_file_name(FILE_NAME))
+}
+
+fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    // SAFETY: fds は書き込める
+    if unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: 今開いた fd で、他に使う者はいない
+    let [ours, theirs] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    Ok((above_worker_fd(ours)?, above_worker_fd(theirs)?))
+}
+
+/// `WORKER_FD` より大きい番号に移す。呼び出し元が標準入出力を閉じていると、0 から 2 が割り当てられ、
+/// `echo` などが通信路に書き込む。[`launch`] が fd を並べるときにも上書きされる。
+fn above_worker_fd(fd: OwnedFd) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() > WORKER_FD {
+        return Ok(fd);
+    }
+    // SAFETY: fd は開いている
+    match unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, WORKER_FD + 1) } {
+        -1 => Err(io::Error::last_os_error()),
+        // SAFETY: 今開いた fd で、他に使う者はいない
+        moved => Ok(unsafe { OwnedFd::from_raw_fd(moved) }),
+    }
+}
+
+/// ワーカーを起動する。引数と環境変数は渡さない。
+///
+/// `posix_spawn` を使う。スレッドが動いているプロセスでも、fork から exec の間に安全でない処理を
+/// 挟まず、PHP のメモリが大きくても遅くならない。
+fn launch(path: &Path, socket: &OwnedFd) -> io::Result<libc::pid_t> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let name = CString::new(FILE_NAME)?;
+    let argv = [name.as_ptr().cast_mut(), ptr::null_mut()];
+    let envp = [ptr::null_mut()];
+    let check = |result| match result {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    };
+
+    let mut actions = mem::MaybeUninit::uninit();
+    let mut attributes = mem::MaybeUninit::uninit();
+    let mut pid = 0;
+    // SAFETY: actions と attributes は、初期化してから使い、最後に 1 度だけ破棄する。
+    // 渡すポインタは、呼び出しの間有効
+    unsafe {
+        check(libc::posix_spawn_file_actions_init(actions.as_mut_ptr()))?;
+        let mut actions = actions.assume_init();
+        let result = check(libc::posix_spawnattr_init(attributes.as_mut_ptr())).and_then(|()| {
+            let mut attributes = attributes.assume_init();
+            let result = (|| {
+                let null = c"/dev/null".as_ptr();
+                check(libc::posix_spawn_file_actions_addopen(
+                    &mut actions,
+                    0,
+                    null,
+                    libc::O_RDWR,
+                    0,
+                ))?;
+                for fd in [1, 2] {
+                    check(libc::posix_spawn_file_actions_adddup2(&mut actions, 0, fd))?;
+                }
+                let socket = socket.as_raw_fd();
+                check(libc::posix_spawn_file_actions_adddup2(
+                    &mut actions,
+                    socket,
+                    WORKER_FD,
+                ))?;
+
+                // 遮断と無視の設定は exec の後も残る。PHP の設定をワーカーに引き継がせない
+                let mut signals = mem::zeroed();
+                libc::sigemptyset(&mut signals);
+                check(libc::posix_spawnattr_setsigmask(&mut attributes, &signals))?;
+                libc::sigfillset(&mut signals);
+                libc::sigdelset(&mut signals, libc::SIGKILL);
+                libc::sigdelset(&mut signals, libc::SIGSTOP);
+                check(libc::posix_spawnattr_setsigdefault(
+                    &mut attributes,
+                    &signals,
+                ))?;
+                let flags = libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_SETSIGDEF;
+                check(libc::posix_spawnattr_setflags(
+                    &mut attributes,
+                    flags as libc::c_short,
+                ))?;
+
+                check(libc::posix_spawn(
+                    &mut pid,
+                    path.as_ptr(),
+                    &actions,
+                    &attributes,
+                    argv.as_ptr(),
+                    envp.as_ptr(),
+                ))
+            })();
+            libc::posix_spawnattr_destroy(&mut attributes);
+            result
+        });
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+        result?;
+    }
+    Ok(pid)
+}
+
+/// 起動した直後の子プロセスの pidfd を開く。
+///
+/// `posix_spawn` と `pidfd_open` の間に、ワーカーが外から止められて回収され、しかも PID が 1 周して
+/// 再利用されると、別のプロセスを指す。自分の子であることを確かめ、そうでなければ何もしない。
+fn own_pidfd(pid: libc::pid_t) -> io::Result<OwnedFd> {
+    match pidfd_open(pid) {
+        Ok(pidfd) => {
+            wait_child(&pidfd, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)?;
+            Ok(pidfd)
+        }
+        Err(error) => {
+            // fd の上限など。ワーカーは通信路が切れると自分で終わるが、確実に止めて回収する
+            // SAFETY: 起動した直後で、上に書いた偶然を除き、PID は自分の子を指す
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                while libc::waitpid(pid, ptr::null_mut(), 0) < 0 && interrupted() {}
+            }
+            Err(error)
+        }
+    }
+}
+
+/// 必要な機能があるかを、ワーカーを起動する前に、自分のプロセスで確かめる。
+fn probe_pidfd() -> io::Result<()> {
+    let own = pidfd_open(std::process::id() as libc::pid_t)?;
+    match wait_child(&own, libc::WEXITED | libc::WNOHANG) {
+        // 自分は自分の子ではない
+        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// close-on-exec は必ず付く。
+fn pidfd_open(pid: libc::pid_t) -> io::Result<OwnedFd> {
+    // SAFETY: ポインタを渡さない
+    match unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } {
+        -1 => Err(io::Error::last_os_error()),
+        // SAFETY: 今開いた fd で、他に使う者はいない
+        fd => above_worker_fd(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) }),
+    }
+}
+
+/// # Safety
+///
+/// `pidfd` は、このプロセスが起動したワーカーを指すこと。
+unsafe fn kill(pidfd: &OwnedFd) {
+    let info = ptr::null::<libc::siginfo_t>();
+    // SAFETY: info は NULL でよい
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGKILL,
+            info,
+            0,
+        );
+    }
+}
+
+enum End {
+    Code(i32),
+    Signal(i32),
+}
+
+/// 終了を待って回収する。他のコードが先に回収していたら `None`。
+fn reap(pidfd: &OwnedFd) -> Option<End> {
+    let info = wait_child(pidfd, libc::WEXITED).ok()?;
+    // SAFETY: 成功した waitid が埋めている
+    let status = unsafe { info.si_status() };
+    Some(match info.si_code {
+        libc::CLD_EXITED => End::Code(status),
+        _ => End::Signal(status),
+    })
+}
+
+fn wait_child(pidfd: &OwnedFd, options: libc::c_int) -> io::Result<libc::siginfo_t> {
+    // SAFETY: info は書き込め、全て 0 でも正しい値
+    unsafe {
+        let mut info = mem::zeroed();
+        let id = pidfd.as_raw_fd() as libc::id_t;
+        while libc::waitid(libc::P_PIDFD, id, &mut info, options) != 0 {
+            if !interrupted() {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(info)
+    }
+}
+
+fn readable(fd: &OwnedFd) -> libc::pollfd {
+    libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }
+}
+
+/// どれかが使えるようになったら `true`。シグナルで起こされただけなら待ち直す。
+fn poll(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> bool {
+    loop {
+        // SAFETY: fds は呼び出しの間有効
+        let count = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if count >= 0 || !interrupted() {
+            return count > 0;
+        }
+    }
+}
+
+fn interrupted() -> bool {
+    io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+}

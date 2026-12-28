@@ -30,7 +30,7 @@ case ${1-light} in
     kernel/build.sh
     kernel/build.sh check
     images/fetch.sh
-    in_rust_container ci/worker.sh
+    in_rust_container 'ci/worker.sh; ci/ffi.sh'
     ;;
   *)
     sed -n '2,4s/^# //p' "$0" >&2

@@ -1,0 +1,307 @@
+//! 設定とリクエストの JSON の検査。仕様は `PRD.md` §5.1。
+//!
+//! エラーの文言には、値を入れない。環境変数などの秘密が、呼び出し元のログに残るのを防ぐため。
+
+use std::collections::BTreeMap;
+
+use sandbox_proto::{Exec, Open};
+use serde_json::{Map, Value};
+
+type Result<T> = std::result::Result<T, String>;
+
+const MEMORY_MB: std::ops::RangeInclusive<u64> = 64..=2048;
+const DEFAULT_MEMORY_MB: u32 = 128;
+const DEFAULT_CWD: &str = "/work";
+const DEFAULT_USER: &str = "user";
+const MAX_USER: usize = 64;
+/// ゲストのセッションプロトコルの OPEN フレームの上限と、その固定部分、項目ごとの見出し。
+const MAX_TOTAL: usize = u16::MAX as usize;
+const FIXED: usize = 10;
+const ITEM: usize = 3;
+
+/// 仕様にはあるが、まだ実装していないフィールド。黙って無視すると、制限が効いていると誤解させる。
+const OPEN_LATER: &[&str] = &[
+    "boot_timeout_ms",
+    "session_timeout_ms",
+    "idle_timeout_ms",
+    "io_timeout_ms",
+];
+const EXEC_LATER: &[&str] = &["timeout_ms", "output_limit_bytes"];
+
+pub(crate) fn open(json: &[u8]) -> Result<Open> {
+    let mut fields = Fields::parse(json)?;
+    match fields.take("image") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(_)) => return Err("image の指定には、まだ対応していない".into()),
+        Some(_) => return Err("image が文字列ではない".into()),
+    }
+    match fields.take("jit") {
+        None | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => return Err("jit には、まだ対応していない".into()),
+        Some(_) => return Err("jit が真偽値ではない".into()),
+    }
+    let memory_limit_mb = match fields.take("memory_limit_mb") {
+        None => DEFAULT_MEMORY_MB,
+        Some(value) => match value.as_u64() {
+            Some(mb) if MEMORY_MB.contains(&mb) => mb as u32,
+            _ => {
+                return Err(format!(
+                    "memory_limit_mb が {} から {} の整数ではない",
+                    MEMORY_MB.start(),
+                    MEMORY_MB.end()
+                ));
+            }
+        },
+    };
+    fields.finish(OPEN_LATER)?;
+    Ok(Open { memory_limit_mb })
+}
+
+pub(crate) fn exec(json: &[u8]) -> Result<Exec> {
+    let mut fields = Fields::parse(json)?;
+    let command = match fields.take("command") {
+        None => return Err("command がない".into()),
+        Some(Value::Array(args)) => args
+            .into_iter()
+            .map(|arg| string(arg, "command の要素"))
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => return Err("command が配列ではない".into()),
+    };
+    let env = match fields.take("env") {
+        None => BTreeMap::new(),
+        Some(Value::Object(env)) => env
+            .into_iter()
+            .map(|(name, value)| Ok((name, string(value, "env の値")?)))
+            .collect::<Result<_>>()?,
+        Some(_) => return Err("env がオブジェクトではない".into()),
+    };
+    let mut text = |name, default: &str| match fields.take(name) {
+        None => Ok(default.to_owned()),
+        Some(value) => string(value, name),
+    };
+    let request = Exec {
+        command,
+        env,
+        cwd: text("cwd", DEFAULT_CWD)?,
+        user: text("user", DEFAULT_USER)?,
+    };
+    fields.finish(EXEC_LATER)?;
+    check(&request)?;
+    Ok(request)
+}
+
+/// ワーカーの `session::Command` と同じ条件。
+fn check(request: &Exec) -> Result<()> {
+    if request.command.first().is_none_or(String::is_empty) {
+        return Err("command に、実行するプログラムがない".into());
+    }
+    if request.cwd.is_empty() {
+        return Err("cwd が空".into());
+    }
+    if request.user.is_empty() || request.user.len() > MAX_USER {
+        return Err(format!("user が 1 から {MAX_USER} バイトではない"));
+    }
+    if request
+        .env
+        .keys()
+        .any(|name| name.is_empty() || name.contains('='))
+    {
+        return Err("env の名前が空か、= を含む".into());
+    }
+    let mut strings = request
+        .command
+        .iter()
+        .chain(request.env.iter().flat_map(|(name, value)| [name, value]))
+        .chain([&request.cwd, &request.user]);
+    if strings.any(|value| value.contains('\0')) {
+        return Err("command、env、cwd、user のどれかが NUL を含む".into());
+    }
+
+    let args = request.command.iter().map(String::len);
+    let env = request
+        .env
+        .iter()
+        .map(|(name, value)| name.len() + 1 + value.len());
+    // 最後の 0 は、パイプを使うことを表す空の項目
+    let rest = [request.cwd.len(), request.user.len(), 0];
+    let total = FIXED
+        + args
+            .chain(env)
+            .chain(rest)
+            .map(|len| ITEM + len)
+            .sum::<usize>();
+    if total > MAX_TOTAL {
+        return Err(format!(
+            "command、env、cwd、user の合計が長すぎる: {total} バイト (上限 {MAX_TOTAL})"
+        ));
+    }
+    Ok(())
+}
+
+fn string(value: Value, name: &str) -> Result<String> {
+    match value {
+        Value::String(value) => Ok(value),
+        _ => Err(format!("{name} が文字列ではない")),
+    }
+}
+
+struct Fields(Map<String, Value>);
+
+impl Fields {
+    fn parse(json: &[u8]) -> Result<Self> {
+        match serde_json::from_slice(json) {
+            Ok(Value::Object(fields)) => Ok(Self(fields)),
+            Ok(_) => Err("JSON のオブジェクトではない".into()),
+            Err(error) => Err(format!(
+                "JSON の誤り ({} 行 {} 桁)",
+                error.line(),
+                error.column()
+            )),
+        }
+    }
+
+    fn take(&mut self, name: &str) -> Option<Value> {
+        self.0.remove(name)
+    }
+
+    /// 残っているフィールドを断る。
+    fn finish(self, later: &[&str]) -> Result<()> {
+        match self.0.keys().next() {
+            None => Ok(()),
+            Some(name) if later.contains(&name.as_str()) => {
+                Err(format!("{name} には、まだ対応していない"))
+            }
+            Some(name) => Err(format!("未知のフィールド: {name:?}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[track_caller]
+    fn refused<T: std::fmt::Debug>(result: Result<T>, expected: &str) {
+        let message = result.unwrap_err();
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+    }
+
+    #[test]
+    fn open_accepts_only_what_is_implemented() {
+        let open = |value: Value| open(value.to_string().as_bytes());
+        let memory = |value: Value| open(value).unwrap().memory_limit_mb;
+        assert_eq!(memory(json!({})), 128);
+        assert_eq!(memory(json!({"image": null, "jit": false})), 128);
+        assert_eq!(memory(json!({"memory_limit_mb": 64})), 64);
+        assert_eq!(memory(json!({"memory_limit_mb": 2048})), 2048);
+
+        for value in [
+            json!(63),
+            json!(2049),
+            json!(-1),
+            json!(128.0),
+            json!("128"),
+            json!(null),
+        ] {
+            refused(open(json!({"memory_limit_mb": value})), "memory_limit_mb");
+        }
+        refused(open(json!({"image": "python"})), "image の指定には、まだ");
+        refused(open(json!({"image": 1})), "image が文字列");
+        refused(open(json!({"jit": true})), "jit には、まだ");
+        refused(open(json!({"jit": 0})), "jit が真偽値");
+        for name in OPEN_LATER {
+            refused(open(json!({*name: 5000})), &format!("{name} には、まだ"));
+        }
+        refused(
+            open(json!({"memory_mb": 1})),
+            "未知のフィールド: \"memory_mb\"",
+        );
+        refused(open(json!([])), "オブジェクト");
+    }
+
+    #[test]
+    fn malformed_json_is_refused() {
+        let deep = "[".repeat(100_000);
+        for json in [
+            &b""[..],
+            b"{",
+            b"{}x",
+            b"\xff",
+            b"{\"a\":\"\xff\"}",
+            deep.as_bytes(),
+        ] {
+            refused(open(json), "JSON の誤り");
+            refused(exec(json), "JSON の誤り");
+        }
+    }
+
+    #[test]
+    fn exec_fills_the_defaults() {
+        let request = exec(br#"{"command": ["a", ""]}"#).unwrap();
+        assert_eq!(request.command, ["a", ""]);
+        assert!(request.env.is_empty());
+        assert_eq!((&*request.cwd, &*request.user), ("/work", "user"));
+        let request =
+            exec(br#"{"command": ["a"], "env": {"A": "b=c"}, "cwd": "/", "user": "0"}"#).unwrap();
+        assert_eq!(request.env["A"], "b=c");
+        assert_eq!((&*request.cwd, &*request.user), ("/", "0"));
+    }
+
+    #[test]
+    fn exec_refuses_what_the_guest_cannot_take() {
+        let exec = |mut value: Value| {
+            let fields = value.as_object_mut().unwrap();
+            fields.entry("command").or_insert(json!(["a"]));
+            exec(value.to_string().as_bytes())
+        };
+        refused(super::exec(b"{}"), "command がない");
+        for command in [json!([]), json!([""])] {
+            refused(exec(json!({"command": command})), "プログラムがない");
+        }
+        refused(exec(json!({"command": "secret"})), "配列");
+        refused(exec(json!({"command": ["a", 1]})), "command の要素");
+        refused(exec(json!({"env": ["secret"]})), "env がオブジェクト");
+        refused(exec(json!({"env": {"A": 1}})), "env の値");
+        for name in ["", "A=B"] {
+            refused(exec(json!({"env": {name: "secret"}})), "env の名前");
+        }
+        refused(exec(json!({"cwd": ""})), "cwd が空");
+        refused(exec(json!({"cwd": null})), "cwd が文字列");
+        refused(exec(json!({"user": ""})), "user が 1 から");
+        refused(exec(json!({"user": "u".repeat(65)})), "user が 1 から");
+        assert!(exec(json!({"user": "u".repeat(64)})).is_ok());
+        for value in [
+            json!({"command": ["a", "secret\0"]}),
+            json!({"env": {"A\0": ""}}),
+            json!({"env": {"A": "\0"}}),
+            json!({"cwd": "/\0"}),
+            json!({"user": "a\0"}),
+        ] {
+            refused(exec(value), "NUL");
+        }
+        for name in EXEC_LATER {
+            refused(exec(json!({*name: 5000})), &format!("{name} には、まだ"));
+        }
+        refused(
+            exec(json!({"stdin": "secret"})),
+            "未知のフィールド: \"stdin\"",
+        );
+    }
+
+    #[test]
+    fn the_total_length_is_limited() {
+        let exec = |len| {
+            let value = json!({
+                "command": ["cat", "x".repeat(len)], "env": {"A": "b"}, "cwd": "/", "user": "root",
+            });
+            exec(value.to_string().as_bytes())
+        };
+        // 固定部分、cat、引数、A=b、/、root、空の項目
+        let rest = 10 + (3 + 3) + 3 + (3 + 3) + (3 + 1) + (3 + 4) + 3;
+        assert!(exec(65535 - rest).is_ok());
+        refused(exec(65536 - rest), "65536 バイト");
+    }
+}

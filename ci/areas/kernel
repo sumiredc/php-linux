@@ -1,5 +1,6 @@
 ^kernel/
-^crates/sandbox-(worker|proto)/
+^crates/sandbox-(worker|proto|ffi)/
 ^images/
+^install\.sh$
 ^Cargo\.(toml|lock)$
 ^rust-toolchain\.toml$
