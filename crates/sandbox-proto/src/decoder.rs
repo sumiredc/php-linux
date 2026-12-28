@@ -70,6 +70,7 @@ impl<M: Message> Decoder<M> {
     }
 
     /// 切断時に呼び、フレームの途中で切れていないかを確かめる。先に [`next`](Self::next) で全て取り出しておく。
+    /// エラーの後は呼ばない。
     pub fn finish(&self) -> Result<(), Error> {
         if self.greeted && self.rest().is_empty() {
             Ok(())

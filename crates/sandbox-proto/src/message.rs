@@ -216,8 +216,14 @@ fn json<T: DeserializeOwned>(kind: u8, payload: &[u8]) -> Result<T, Error> {
 }
 
 fn json_error(kind: u8, error: &serde_json::Error) -> Error {
+    // serde_json の文面は相手の値を含みうる。長さを抑え、環境変数などをログに残さないため、使わない
     Error::Json {
         kind,
-        message: error.to_string(),
+        message: format!(
+            "{:?} error at line {} column {}",
+            error.classify(),
+            error.line(),
+            error.column()
+        ),
     }
 }

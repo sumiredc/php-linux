@@ -407,3 +407,21 @@ fn random_input_does_not_panic() {
     // 成功と失敗の両方の経路を通っていること
     assert!((1..ROUNDS * 2).contains(&accepted));
 }
+
+#[test]
+fn json_error_does_not_echo_peer_values() {
+    let key = "secret".repeat(1000);
+    let json = format!("{{\"{key}\":1}}");
+    let mut bytes = preamble().to_vec();
+    bytes.push(0x01);
+    bytes.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(json.as_bytes());
+
+    let mut decoder = Decoder::<Request>::new();
+    decoder.push(&bytes);
+    let message = decoder.next().unwrap_err().to_string();
+    assert!(
+        !message.contains("secret") && message.len() < 200,
+        "{message}"
+    );
+}
