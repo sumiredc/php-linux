@@ -20,14 +20,14 @@ abstract class VmTestCase extends TestCase
     }
 
     /**
-     * 基本シェルで動かす。イメージを登録できるようになるまで (#14)、root しかなく、/work もない。
+     * 既定のユーザーと作業ディレクトリで動かす。
      *
      * @param list<string> $command
      * @param array<string, string> $env
      */
     protected static function exec(Session $session, array $command, string $stdin = '', array $env = []): Result
     {
-        return $session->exec($command, stdin: $stdin, env: $env, cwd: '/', user: 'root');
+        return $session->exec($command, stdin: $stdin, env: $env);
     }
 
     protected static function sh(Session $session, string $script, string $stdin = ''): Result

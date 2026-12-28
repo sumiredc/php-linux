@@ -11,6 +11,7 @@ use PhpLinux\Exception\InvalidArgumentException;
 use PhpLinux\Exception\OutputLimitException;
 use PhpLinux\Exception\SessionClosedException;
 use PhpLinux\Sandbox;
+use PhpLinux\Tests\ChildPhp;
 
 final class ExecTest extends VmTestCase
 {
@@ -34,6 +35,15 @@ final class ExecTest extends VmTestCase
         self::assertSame("kept\n", self::exec($session, ['cat', '/tmp/f'])->stdout);
     }
 
+    public function testRegisteredImageRunsAsUserInWork(): void
+    {
+        $session = Sandbox::open(new Config(image: 'alpine'));
+        $script = 'id -u; pwd; echo mine >file; cat /work/file; . /etc/os-release; echo "$ID"';
+        self::assertSame("1000\n/work\nmine\nalpine\n", self::sh($session, $script)->stdout);
+        self::assertSame("mine\n", self::exec($session, ['cat', 'file'])->stdout);
+        self::assertSame("0\n", $session->exec(['id', '-u'], user: 'root')->stdout);
+    }
+
     public function testBinaryDataSurvives(): void
     {
         $session = Sandbox::open();
@@ -49,7 +59,7 @@ final class ExecTest extends VmTestCase
         putenv('FROM_HOST=1');
         $session = Sandbox::open();
         $result = self::exec($session, ['sh', '-c', 'echo "$A|$FROM_HOST|$PWD"'], env: ['A' => "b c\n日本語"]);
-        self::assertSame("b c\n日本語||/\n", $result->stdout);
+        self::assertSame("b c\n日本語||/work\n", $result->stdout);
         // シェルを介さず、引数がそのまま届く
         self::assertSame("\$A  ; '\n", self::exec($session, ['echo', "\$A  ; '"], env: ['A' => 'x'])->stdout);
     }
@@ -94,7 +104,9 @@ final class ExecTest extends VmTestCase
     {
         foreach ([
             new Config(memoryLimitMb: 1),
-            new Config(image: 'python'),
+            new Config(image: 'not-registered'),
+            new Config(image: ''),
+            new Config(image: ChildPhp::root() . '/lib/alpine.erofs'),
             new Config(image: "\xff"),
             new Config(jit: true),
             new Config(bootTimeoutMs: 1000),
@@ -129,7 +141,7 @@ final class ExecTest extends VmTestCase
         $session = Sandbox::open();
         $e = self::assertThrows(
             EngineException::class,
-            fn() => self::sh($session, 'echo before; sleep 0.1; poweroff -f; sleep 1000'),
+            fn() => $session->exec(['sh', '-c', 'echo before; sleep 0.1; poweroff -f; sleep 1000'], user: 'root'),
         );
         self::assertSame('engine_error', $e->getErrorCode());
         self::assertSame("before\n", $e->getStdout());
@@ -159,9 +171,13 @@ final class ExecTest extends VmTestCase
 
     public function testRunClosesTheVm(): void
     {
-        // user も cwd も選べず、既定のままでは基本シェルで動かない。成功する場合は #14 で確かめる
-        $e = self::assertThrows(CommandStartException::class, fn() => Sandbox::run(['uname', '-a']));
-        self::assertSame('no user user', $e->getMessage());
+        $result = Sandbox::run(['uname', '-a']);
+        self::assertSame(0, $result->exitCode);
+        self::assertStringStartsWith('Linux ', $result->stdout);
+        self::assertSame([], self::children());
+        $result = Sandbox::run(['sh', '-c', 'cat; echo "$A"'], "a\0", new Config(image: 'alpine'), ['A' => 'b']);
+        self::assertSame("a\0b\n", $result->stdout);
+        self::assertThrows(CommandStartException::class, fn() => Sandbox::run(['no-such-command']));
         self::assertSame([], self::children());
         // 渡した値が届く
         self::assertThrows(InvalidArgumentException::class, fn() => Sandbox::run(['a'], timeoutMs: 1));

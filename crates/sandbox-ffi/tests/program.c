@@ -29,8 +29,6 @@
         }                                                                      \
     } while (0)
 
-#define ROOT "\"cwd\":\"/\",\"user\":\"root\""
-
 // 結果を解放し、メタデータが text を含むかを返す
 static int has(sandbox_result *result, const char *text) {
     CHECK(result != NULL);
@@ -57,10 +55,10 @@ static sandbox_session *open_session(void) {
 }
 
 static void check_works(sandbox_session *session) {
-    sandbox_result *result = run(session, "{\"command\":[\"id\",\"-u\"]," ROOT "}");
+    sandbox_result *result = run(session, "{\"command\":[\"id\",\"-u\"]}");
     size_t len = 0;
     const char *out = sandbox_result_stdout(result, &len);
-    CHECK(len == 2 && memcmp(out, "0\n", 2) == 0);
+    CHECK(len == 5 && memcmp(out, "1000\n", 5) == 0);
     CHECK(has(result, "\"status\":\"exited\",\"exit_code\":0"));
 }
 
@@ -93,7 +91,8 @@ static void errors(void) {
     CHECK(has(sandbox_exec(NULL, NULL, 0, NULL, 0), invalid));
     CHECK(has(sandbox_open("{}", 2, NULL), invalid));
 
-    const char *configs[] = {"", "{", "[]", "{\"x\":1}", "{\"jit\":true}", "{\"timeout_ms\":1}"};
+    const char *configs[] = {"", "{", "[]", "{\"x\":1}", "{\"jit\":true}", "{\"timeout_ms\":1}",
+                             "{\"image\":\"/a\"}"};
     for (size_t i = 0; i < sizeof configs / sizeof *configs; i++) {
         sandbox_session *session = (sandbox_session *)&fds;
         CHECK(has(sandbox_open(configs[i], strlen(configs[i]), &session), invalid));
@@ -120,7 +119,7 @@ static void errors(void) {
 static void dying_worker(void) {
     static char input[4 << 20];
     sandbox_session *session = open_session();
-    const char *request = "{\"command\":[\"a\"]," ROOT "}";
+    const char *request = "{\"command\":[\"a\"]}";
     CHECK(has(sandbox_exec(session, request, strlen(request), input, sizeof input),
               "\"status\":\"engine_error\""));
     sandbox_close(session);
@@ -132,18 +131,18 @@ static void commands(void) {
     check_works(session);
 
     // 途中の NUL も、そのまま往復する
-    const char *cat = "{\"command\":[\"cat\"]," ROOT "}";
+    const char *cat = "{\"command\":[\"cat\"]}";
     sandbox_result *result = sandbox_exec(session, cat, strlen(cat), "a\0\xff\n", 4);
     size_t len = 0;
     const char *out = sandbox_result_stdout(result, &len);
     CHECK(len == 4 && memcmp(out, "a\0\xff\n", 4) == 0);
     CHECK(has(result, "\"exit_code\":0"));
 
-    CHECK(has(run(session, "{\"command\":[\"sh\",\"-c\",\"exit 3\"]," ROOT "}"), "\"exit_code\":3"));
-    CHECK(has(run(session, "{\"command\":[\"sh\",\"-c\",\"kill -9 $$\"]," ROOT "}"),
+    CHECK(has(run(session, "{\"command\":[\"sh\",\"-c\",\"exit 3\"]}"), "\"exit_code\":3"));
+    CHECK(has(run(session, "{\"command\":[\"sh\",\"-c\",\"kill -9 $$\"]}"),
               "\"status\":\"signaled\",\"exit_code\":null,\"signal\":9"));
     // VM が残る失敗
-    result = run(session, "{\"command\":[\"missing\"]," ROOT "}");
+    result = run(session, "{\"command\":[\"missing\"]}");
     CHECK(has(result, "\"status\":\"start_failed\""));
     result = run(session, "{\"command\":[]}");
     CHECK(has(result, "\"session_alive\":true,\"error\":{\"code\":\"invalid_request\""));
@@ -158,7 +157,7 @@ static void forked_child(void) {
     pid_t child = fork();
     CHECK(child >= 0);
     if (child == 0) {
-        sandbox_result *result = run(session, "{\"command\":[\"true\"]," ROOT "}");
+        sandbox_result *result = run(session, "{\"command\":[\"true\"]}");
         CHECK(has(result, "\"status\":\"invalid_request\""));
         sandbox_close(session);
         _exit(0);
@@ -238,14 +237,15 @@ static void reaped_by_others(void) {
     CHECK(pthread_join(thread, NULL) == 0);
 }
 
-// 標準入出力と fd 3 が空いていても、通信路には割り当てない。移した後も close-on-exec が付いている
+// 標準入出力と、ワーカーに渡す番号の fd (3 と 4) が空いていても、.so は使わない。
+// 移した後も close-on-exec が付いている
 static void closed_standard_streams(void) {
     int saved[3];
     for (int fd = 0; fd < 3; fd++) {
         saved[fd] = fcntl(fd, F_DUPFD_CLOEXEC, 10);
         CHECK(saved[fd] >= 10);
     }
-    for (int fd = 0; fd < 4; fd++) {
+    for (int fd = 0; fd < 5; fd++) {
         close(fd);
     }
     enum { MAX_FD = 256 };
@@ -258,11 +258,11 @@ static void closed_standard_streams(void) {
     for (int fd = 0; fd < MAX_FD; fd++) {
         int flags = fcntl(fd, F_GETFD);
         if (before[fd] == -1 && flags != -1) {
-            CHECK(fd > 3 && (flags & FD_CLOEXEC) != 0);
+            CHECK(fd > 4 && (flags & FD_CLOEXEC) != 0);
             added++;
         }
     }
-    CHECK(added == 2); // 通信路と pidfd
+    CHECK(added == 2); // 通信路と pidfd。イメージは残さない
     check_works(session);
     sandbox_close(session);
     for (int fd = 0; fd < 3; fd++) {

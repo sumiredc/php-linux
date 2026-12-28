@@ -71,10 +71,11 @@ final class SessionTest extends VmTestCase
         $a = Sandbox::open();
         $b = Sandbox::open();
         self::assertCount(2, self::children());
-        self::sh($a, 'echo a >/tmp/a; sleep 1234 &');
+        self::sh($a, 'echo a >/tmp/a; echo a >/work/a; sleep 1234 &');
         self::assertSame("a\n", self::exec($a, ['cat', '/tmp/a'])->stdout);
         self::assertStringContainsString('sleep 1234', self::exec($a, ['ps'])->stdout);
         self::assertSame(1, self::exec($b, ['test', '-e', '/tmp/a'])->exitCode);
+        self::assertSame('', self::exec($b, ['ls', '-A', '/work'])->stdout);
         self::assertStringNotContainsString('sleep 1234', self::exec($b, ['ps'])->stdout);
         $a->close();
         self::assertSame("ok\n", self::exec($b, ['echo', 'ok'])->stdout);
@@ -84,7 +85,7 @@ final class SessionTest extends VmTestCase
     {
         [$status, $stdout] = ChildPhp::run(<<<'PHP'
             $session = PhpLinux\Sandbox::open();
-            $sh = fn(string $script) => $session->exec(['sh', '-c', $script], cwd: '/', user: 'root')->stdout;
+            $sh = fn(string $script) => $session->exec(['sh', '-c', $script])->stdout;
             $sh('echo kept >/tmp/f');
             $children = [
                 function () use ($sh, $session) {

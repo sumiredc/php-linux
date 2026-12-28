@@ -10,7 +10,7 @@ namespace PhpLinux;
 final readonly class Config
 {
     /**
-     * @param ?string $image イメージの登録名。null なら基本イメージ
+     * @param ?string $image イメージの登録名。null なら既定のイメージ
      */
     public function __construct(
         public ?string $image = null,

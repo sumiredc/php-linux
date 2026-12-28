@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ワーカーのテスト。カーネル CI で動かす。先に kernel/build.sh を実行しておく。
+# ワーカーのテスト。カーネル CI で動かす。先に kernel/build.sh と images/fetch.sh を実行しておく。
 set -euxo pipefail
 cd "$(dirname "$0")/.."
 

@@ -8,7 +8,7 @@ use PhpLinux\Tests\ChildPhp;
 
 final class LoadingTest extends VmTestCase
 {
-    private const string EXEC = 'echo PhpLinux\Sandbox::open()->exec(["echo", "ok"], cwd: "/", user: "root")->stdout;';
+    private const string EXEC = 'echo PhpLinux\Sandbox::open()->exec(["echo", "ok"])->stdout;';
 
     public function testPreloadedScopeIsUsed(): void
     {

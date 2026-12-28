@@ -11,16 +11,17 @@ mod linked {
     use std::fs::{self, File};
     use std::io::{self, Read, Write};
     use std::net::Shutdown;
-    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::net::{UnixDatagram, UnixStream};
     use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use sandbox_proto::{
-        Decoder, Exec, Exit, Failure, MAX_DATA, Message, Open, ReadFile, Reply, Request, WORKER_FD,
-        WriteFile, exit_status, preamble,
+        Decoder, Exec, Exit, Failure, IMAGE_FD, MAX_DATA, Message, Open, ReadFile, Reply, Request,
+        WORKER_FD, WriteFile, exit_status, preamble,
     };
 
     /// 止まったときに、CI の期限を待たずに失敗させる
@@ -30,7 +31,28 @@ mod linked {
     /// これだけの間進まなければ、詰まったとみなす
     const SETTLED: Duration = Duration::from_millis(300);
 
-    fn spawn(socket: Option<OwnedFd>) -> Child {
+    fn alpine() -> File {
+        File::open(alpine_path())
+            .expect("images/out/alpine.erofs がない。images/fetch.sh を実行する")
+    }
+
+    fn alpine_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images/out/alpine.erofs")
+    }
+
+    fn spawn(socket: Option<OwnedFd>, image: Option<OwnedFd>) -> Child {
+        // 並べ替えるときに上書きしないように、先に大きい番号に移す
+        let fds = [(socket, WORKER_FD), (image, IMAGE_FD)].map(|(fd, target)| {
+            let moved = fd.map(|fd| {
+                // SAFETY: fd は開いている。できた fd は、他に持つ者がいない
+                unsafe {
+                    let moved = libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10);
+                    assert!(moved >= 10);
+                    OwnedFd::from_raw_fd(moved)
+                }
+            });
+            (moved, target)
+        });
         let mut command = Command::new(env!("CARGO_BIN_EXE_php-linux-worker"));
         command
             .env_clear()
@@ -40,16 +62,15 @@ mod linked {
         // SAFETY: fork の後で、非同期シグナル安全な関数だけを呼ぶ
         unsafe {
             command.pre_exec(move || {
-                let result = match &socket {
-                    Some(fd) if fd.as_raw_fd() == WORKER_FD => {
-                        libc::fcntl(WORKER_FD, libc::F_SETFD, 0)
+                for (fd, target) in &fds {
+                    let result = match fd {
+                        Some(fd) => libc::dup2(fd.as_raw_fd(), *target),
+                        // close だと、exec の失敗を伝えるための std の fd を閉じることがある
+                        None => libc::fcntl(*target, libc::F_SETFD, libc::FD_CLOEXEC).max(0),
+                    };
+                    if result < 0 {
+                        return Err(io::Error::last_os_error());
                     }
-                    Some(fd) => libc::dup2(fd.as_raw_fd(), WORKER_FD),
-                    // close だと、exec の失敗を伝えるための std の fd を閉じることがある
-                    None => libc::fcntl(WORKER_FD, libc::F_SETFD, libc::FD_CLOEXEC).max(0),
-                };
-                if result < 0 {
-                    return Err(io::Error::last_os_error());
                 }
                 // ワーカーが自分で空に戻すことを、全てのテストで前提にする
                 let mut mask = std::mem::zeroed();
@@ -91,13 +112,20 @@ mod linked {
         Exec {
             command: args.iter().map(|arg| (*arg).to_owned()).collect(),
             env: BTreeMap::new(),
-            cwd: "/".into(),
-            user: "root".into(),
+            cwd: "/work".into(),
+            user: "user".into(),
         }
     }
 
     fn sh(script: &str) -> Exec {
         request(&["sh", "-c", script])
+    }
+
+    fn root_sh(script: &str) -> Exec {
+        Exec {
+            user: "root".into(),
+            ..sh(script)
+        }
     }
 
     fn send(mut socket: &UnixStream, request: &Request) -> io::Result<()> {
@@ -122,11 +150,15 @@ mod linked {
     impl Worker {
         /// 起動だけする。まだ何も送らない。
         fn silent() -> Self {
+            Self::with_image(alpine().into())
+        }
+
+        fn with_image(image: OwnedFd) -> Self {
             let (socket, theirs) = UnixStream::pair().unwrap();
             socket.set_read_timeout(Some(TIMEOUT)).unwrap();
             socket.set_write_timeout(Some(TIMEOUT)).unwrap();
             Self {
-                child: spawn(Some(theirs.into())),
+                child: spawn(Some(theirs.into()), Some(image)),
                 socket,
                 replies: Decoder::new(),
             }
@@ -212,6 +244,10 @@ mod linked {
 
         fn run(&mut self, script: &str) -> Output {
             self.exec(sh(script), b"")
+        }
+
+        fn root_run(&mut self, script: &str) -> Output {
+            self.exec(root_sh(script), b"")
         }
 
         /// 最後の応答が `Failure::Engine` であることを確かめ、文言を返す。
@@ -384,8 +420,30 @@ mod linked {
         let mut custom = sh(r#"echo "$A|$PWD|$(id -u)""#);
         custom.env.insert("A".into(), "b c".into());
         custom.cwd = "/tmp".into();
-        assert_eq!(worker.exec(custom, b"").text().0, "b c|/tmp|0\n");
+        assert_eq!(worker.exec(custom, b"").text().0, "b c|/tmp|1000\n");
         worker.close();
+    }
+
+    #[test]
+    fn an_unusable_image_is_reported_without_a_shell() {
+        let mut damaged = fs::read(alpine_path()).unwrap();
+        damaged[4096..].fill(0xff);
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("damaged.erofs");
+        fs::write(&path, damaged).unwrap();
+        for (image, expected) in [
+            (File::open("/dev/null").unwrap(), "通常のファイルではない"),
+            (File::open(&path).unwrap(), "基本シェルで起動した"),
+        ] {
+            let mut worker = Worker::with_image(image.into());
+            (&worker.socket).write_all(&preamble()).unwrap();
+            worker.send(&open(128));
+            // Done は届かない
+            let message = engine_message(worker.reply().unwrap());
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(worker.reply(), None);
+            worker.expect_exit(exit_status::ENGINE);
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -511,9 +569,16 @@ mod linked {
             worker
         };
         type Start<'a> = &'a (dyn Fn() -> Worker + Sync);
-        let states: [(&str, Start); 9] = [
+        let states: [(&str, Start); 10] = [
             ("何も送っていない", &Worker::silent),
             ("Open の前", &Worker::greeted),
+            ("イメージの確認中", &|| {
+                let worker = Worker::greeted();
+                worker.send(&open(128));
+                // ゲストのサービスが動き始めた頃
+                thread::sleep(Duration::from_millis(80));
+                worker
+            }),
             ("起動中", &|| {
                 let worker = Worker::greeted();
                 worker.send(&open(128));
@@ -565,7 +630,7 @@ mod linked {
         let mut worker = Worker::opened();
         let script =
             r"echo before; read _; printf '\033[31mfrom-the-guest\r\n' >/dev/console; poweroff -f";
-        worker.send(&Request::Exec(sh(script)));
+        worker.send(&Request::Exec(root_sh(script)));
         assert_eq!(worker.reply(), Some(Reply::Stdout(b"before\n".to_vec())));
         worker.send(&Request::Stdin(b"\n".to_vec()));
         let message = worker.engine_failure();
@@ -575,7 +640,7 @@ mod linked {
 
         // 待機中。何も要求していなくても届く
         let mut worker = Worker::opened();
-        assert_eq!(worker.run("(sleep 0.3; reboot -f) &").end, SUCCESS);
+        assert_eq!(worker.root_run("(sleep 0.3; reboot -f) &").end, SUCCESS);
         let message = worker.engine_failure();
         assert!(message.contains("再起動"), "{message}");
         worker.expect_exit(exit_status::ENGINE);
@@ -586,13 +651,13 @@ mod linked {
         // VM より先にサービスが止まり、実行中の接続が切れる
         for (command, reason) in [("poweroff", "電源を切った"), ("reboot", "再起動")] {
             let mut worker = Worker::opened();
-            let message = engine_message(worker.run(&format!("{command}; sleep 1000")).end);
+            let message = engine_message(worker.root_run(&format!("{command}; sleep 1000")).end);
             assert!(message.contains(reason), "{message}");
             worker.expect_exit(exit_status::ENGINE);
         }
         // サービスだけが止まったら、いつまでも待たない
         let mut worker = Worker::opened();
-        let message = engine_message(worker.run("kill -9 $PPID; sleep 1000").end);
+        let message = engine_message(worker.root_run("kill -9 $PPID; sleep 1000").end);
         assert!(message.contains("通信に失敗した"), "{message}");
         worker.expect_exit(exit_status::ENGINE);
     }
@@ -600,7 +665,7 @@ mod linked {
     #[test]
     fn kernel_panic_is_reported() {
         let mut worker = Worker::opened();
-        let output = worker.run("echo c >/proc/sysrq-trigger");
+        let output = worker.root_run("echo c >/proc/sysrq-trigger");
         let message = engine_message(output.end);
         assert!(message.starts_with("カーネルパニック: "), "{message}");
         assert!(message.contains("sysrq"), "{message}");
@@ -608,7 +673,7 @@ mod linked {
 
         let mut worker = Worker::opened();
         let script = "(sleep 0.3; echo c >/proc/sysrq-trigger) &";
-        assert_eq!(worker.run(script).end, SUCCESS);
+        assert_eq!(worker.root_run(script).end, SUCCESS);
         let message = worker.engine_failure();
         assert!(message.starts_with("カーネルパニック: "), "{message}");
         worker.expect_exit(exit_status::ENGINE);
@@ -622,7 +687,7 @@ mod linked {
             while :; do head -c 10000 /dev/zero; echo >>/tmp/n; done &
             while sleep 0.5; new=$(wc -c </tmp/n); [ \"$new\" != \"$old\" ]; do old=$new; done
             poweroff -f";
-        worker.send(&Request::Exec(sh(script)));
+        worker.send(&Request::Exec(root_sh(script)));
         let (status, elapsed) = worker.wait(TIMEOUT);
         assert_eq!(status, exit_status::ENGINE);
         assert!(elapsed > Duration::from_secs(5), "{elapsed:?}");
@@ -722,13 +787,26 @@ mod linked {
     fn a_wrong_file_descriptor_is_a_setup_error() {
         let datagram = UnixDatagram::pair().unwrap().0;
         let file = File::open("/dev/null").unwrap();
-        for fd in [None, Some(datagram.into()), Some(file.into())] {
-            let mut child = spawn(fd);
+        let writable = File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let socket = || Some(UnixStream::pair().unwrap().0.into());
+        for (socket, image, expected) in [
+            (None, Some(alpine().into()), "fd 3"),
+            (Some(datagram.into()), Some(alpine().into()), "fd 3"),
+            (Some(file.into()), Some(alpine().into()), "fd 3"),
+            // イメージなしでは、基本シェルでも起動しない
+            (socket(), None, "fd 4"),
+            (socket(), Some(writable.into()), "fd 4"),
+        ] {
+            let mut child = spawn(socket, image);
             let status = child.wait().unwrap();
             assert_eq!(status.code(), Some(exit_status::SETUP));
             let (stdout, stderr) = output(&mut child);
             assert_eq!(stdout, "");
-            assert!(stderr.contains("fd 3"), "{stderr}");
+            assert!(stderr.contains(expected), "{stderr}");
         }
     }
 }
