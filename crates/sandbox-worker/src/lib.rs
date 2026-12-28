@@ -42,6 +42,7 @@ mod devices;
 mod event;
 mod handle;
 mod host;
+mod log;
 mod mapping;
 mod memory;
 pub mod session;

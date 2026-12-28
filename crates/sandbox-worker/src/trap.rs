@@ -7,6 +7,7 @@ use std::{io, mem, process, ptr};
 
 use corosensei::trap::{CoroutineTrapHandler, TrapHandlerRegs};
 
+use crate::log::log;
 use crate::task::{HOST_RESERVE, Stack};
 
 /// VM を続行できなくなった理由。値は `wasm_rt_trap_t` と同じ。
@@ -215,7 +216,7 @@ extern "C" fn wasm_rt_trap(code: u32) -> ! {
     match Trap::from_code(code) {
         Some(trap) => raise(trap),
         None => {
-            eprintln!("trap の値が不正: {code}");
+            log(&format!("trap の値が不正: {code}\n"));
             process::abort()
         }
     }
@@ -233,7 +234,9 @@ pub(crate) fn raise(trap: Trap) -> ! {
         // SAFETY: CURRENT は今動いている Task の物なので、yielder も生きている
         unsafe { (escape.function)(escape.yielder, trap) };
     }
-    eprintln!("Task の外か、ホスト関数の中で trap した: {trap:?}");
+    log(&format!(
+        "Task の外か、ホスト関数の中で trap した: {trap:?}\n"
+    ));
     process::abort()
 }
 
