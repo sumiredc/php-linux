@@ -41,6 +41,15 @@ mod linked {
     }
 
     fn spawn(socket: Option<OwnedFd>, image: Option<OwnedFd>) -> Child {
+        spawn_with(socket, image, |_| ())
+    }
+
+    /// `change` で、起動の仕方を変える。
+    fn spawn_with(
+        socket: Option<OwnedFd>,
+        image: Option<OwnedFd>,
+        change: impl FnOnce(&mut Command),
+    ) -> Child {
         // 並べ替えるときに上書きしないように、先に大きい番号に移す
         let fds = [(socket, WORKER_FD), (image, IMAGE_FD)].map(|(fd, target)| {
             let moved = fd.map(|fd| {
@@ -80,7 +89,99 @@ mod linked {
                 Ok(())
             });
         }
+        change(&mut command);
         command.spawn().unwrap()
+    }
+
+    /// ワーカーに、`errno` を返すシステムコールを 1 つ作る。`arg` 番目の引数の下位 32 ビットが
+    /// `value` と等しいか (`equal`) で絞る。
+    fn deny(
+        command: &mut Command,
+        number: libc::c_long,
+        (arg, value, equal): (u32, u32, bool),
+        errno: i32,
+    ) {
+        let op = |code: u32, jt, jf, k| libc::sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
+        let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+        let jump_if = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+        let give = libc::BPF_RET | libc::BPF_K;
+        let (yes, no) = if equal { (0, 1) } else { (1, 0) };
+        // seccomp_data は、番号 u32、CPU u32、命令の位置 u64、引数 u64 が 6 つ
+        let filter = [
+            op(load, 0, 0, 0),
+            op(jump_if, 0, 3, number as u32),
+            op(load, 0, 0, 16 + 8 * arg),
+            op(jump_if, yes, no, value),
+            op(give, 0, 0, libc::SECCOMP_RET_ERRNO | errno as u32),
+            op(give, 0, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        // SAFETY: fork の後で、prctl だけを呼ぶ。filter はその間有効
+        unsafe {
+            command.pre_exec(move || {
+                let program = libc::sock_fprog {
+                    len: filter.len() as u16,
+                    filter: filter.as_ptr().cast_mut(),
+                };
+                let (on, off) = (1 as libc::c_ulong, 0 as libc::c_ulong);
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, off, off, off) != 0
+                    || libc::prctl(
+                        libc::PR_SET_SECCOMP,
+                        libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                        &raw const program,
+                    ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// 特権で読んだ、ワーカーの環境変数、作業ディレクトリ、fd (`ci/inspect-process.pl`)
+    fn inspect(pid: u32) -> BTreeMap<String, String> {
+        let mut command = match std::env::var_os("SANDBOX_PRIVILEGED_PERL") {
+            Some(perl) => Command::new(perl),
+            None => {
+                let mut sudo = Command::new("sudo");
+                sudo.args(["-n", "perl"]);
+                sudo
+            }
+        };
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/inspect-process.pl");
+        let output = command.arg(script).arg(pid.to_string()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| line.split_once('=').unwrap())
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    /// PHP や拡張が開いたままにした fd の代わり。close-on-exec を付けずに引き継がせる。
+    fn leak_descriptors(command: &mut Command) {
+        let file = File::open("/etc/passwd").unwrap();
+        let socket = UnixStream::pair().unwrap().0;
+        // SAFETY: fork の後で、fcntl だけを呼ぶ
+        unsafe {
+            command.pre_exec(move || {
+                for (fd, least) in [
+                    (file.as_raw_fd(), IMAGE_FD + 1),
+                    (socket.as_raw_fd(), 100),
+                    (file.as_raw_fd(), 900),
+                ] {
+                    if libc::fcntl(fd, libc::F_DUPFD, least) < least {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
     }
 
     struct Worker {
@@ -154,11 +255,15 @@ mod linked {
         }
 
         fn with_image(image: OwnedFd) -> Self {
+            Self::with_changes(image, |_| ())
+        }
+
+        fn with_changes(image: OwnedFd, change: impl FnOnce(&mut Command)) -> Self {
             let (socket, theirs) = UnixStream::pair().unwrap();
             socket.set_read_timeout(Some(TIMEOUT)).unwrap();
             socket.set_write_timeout(Some(TIMEOUT)).unwrap();
             Self {
-                child: spawn(Some(theirs.into()), Some(image)),
+                child: spawn_with(Some(theirs.into()), Some(image), change),
                 socket,
                 replies: Decoder::new(),
             }
@@ -171,10 +276,24 @@ mod linked {
         }
 
         fn opened() -> Self {
-            let mut worker = Self::greeted();
-            worker.send(&open(128));
+            Self::opened_with(128, |_| ())
+        }
+
+        fn opened_with(memory_mb: u32, change: impl FnOnce(&mut Command)) -> Self {
+            let mut worker = Self::with_changes(alpine().into(), change);
+            (&worker.socket).write_all(&preamble()).unwrap();
+            worker.send(&open(memory_mb));
             assert_eq!(worker.reply(), Some(Reply::Done));
             worker
+        }
+
+        /// `/proc/<pid>/limits` のソフトリミットとハードリミット
+        fn limits(&self, name: &str) -> (u64, u64) {
+            let limits = fs::read_to_string(format!("/proc/{}/limits", self.child.id())).unwrap();
+            let line = limits.lines().find_map(|line| line.strip_prefix(name));
+            let mut values = line.unwrap().split_whitespace();
+            let mut next = || values.next().unwrap().parse().unwrap_or(u64::MAX);
+            (next(), next())
         }
 
         fn send(&self, request: &Request) {
@@ -773,14 +892,119 @@ mod linked {
     #[test]
     fn the_smallest_and_the_largest_memory_are_accepted() {
         for memory_mb in [64, 2048] {
-            let mut worker = Worker::greeted();
-            worker.send(&open(memory_mb));
-            assert_eq!(worker.reply(), Some(Reply::Done));
+            let mut worker = Worker::opened_with(memory_mb, |_| ());
+            let mib = |mib: u64| (mib << 20, mib << 20);
+            let guest = u64::from(memory_mb);
+            assert_eq!(worker.limits("Max data size"), mib(guest * 6 + 256));
+            let (soft, hard) = worker.limits("Max address space");
+            assert_eq!(soft, hard);
+            assert_eq!((soft - 65536) >> 20, 8192 + guest * 5 + 256);
             let output = worker.run("awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo");
             let total: u32 = output.text().0.trim().parse().unwrap();
             assert!(total <= memory_mb && total > memory_mb / 2, "{total}");
             worker.close();
         }
+    }
+
+    /// 起動した側が閉じ忘れた fd を、ワーカーが自分で閉じる。
+    #[test]
+    fn the_worker_keeps_only_what_it_needs() {
+        let no_close_range = |command: &mut Command| {
+            leak_descriptors(command);
+            let first = (0, IMAGE_FD as u32 + 1, true);
+            deny(command, libc::SYS_close_range, first, libc::ENOSYS);
+        };
+        for change in [leak_descriptors as fn(&mut Command), no_close_range] {
+            let mut worker = Worker::opened_with(128, change);
+            let pid = worker.child.id();
+            let mut found = inspect(pid);
+            assert_eq!(found.remove("environ").unwrap(), "");
+            assert_eq!(found.remove("cwd").unwrap(), "/");
+            for fd in 0..3 {
+                assert_eq!(found.remove(&format!("fd/{fd}")).unwrap(), "/dev/null");
+            }
+            let socket = found.remove(&format!("fd/{WORKER_FD}")).unwrap();
+            assert!(socket.starts_with("socket:["), "{socket}");
+            let image = found.remove(&format!("fd/{IMAGE_FD}")).unwrap();
+            assert_eq!(Path::new(&image), alpine_path().canonicalize().unwrap());
+            // 残りは、ワーカーが作った物だけ
+            assert!(!found.is_empty());
+            for (name, target) in &found {
+                assert_eq!(target, "anon_inode:[eventfd]", "{name}: {found:?}");
+            }
+
+            // 特権がなければ読めない
+            let error = fs::read(format!("/proc/{pid}/environ")).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            for status in worker.threads("status") {
+                assert!(status.contains("\nNoNewPrivs:\t1\n"), "{status}");
+            }
+            for (name, limit) in [
+                ("Max core file size", 0),
+                ("Max file size", 0),
+                ("Max processes", 0),
+                ("Max open files", 64),
+            ] {
+                assert_eq!(worker.limits(name), (limit, limit), "{name}");
+            }
+            // 名前の後は、状態、親、プロセスグループ、セッション、端末の順
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            let fields: Vec<_> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
+            let pid = pid.to_string();
+            assert_eq!(fields[2..5], [&pid[..], &pid, "0"], "{stat}");
+
+            assert_eq!(worker.run("echo ok").text(), ("ok\n", "", &SUCCESS));
+            worker.close();
+        }
+    }
+
+    #[test]
+    fn a_worker_that_cannot_drop_its_privileges_does_not_start() {
+        let eperm = libc::EPERM;
+        let prctl = |option| (0, option as u32, true);
+        type Change<'a> = &'a dyn Fn(&mut Command);
+        let setup: [(&str, Change); 4] = [
+            ("環境変数", &|command| {
+                command.env("DB_PASSWORD", "secret");
+            }),
+            ("PR_SET_NO_NEW_PRIVS", &|command| {
+                let option = prctl(libc::PR_SET_NO_NEW_PRIVS);
+                deny(command, libc::SYS_prctl, option, eperm);
+            }),
+            ("PR_SET_DUMPABLE", &|command| {
+                deny(
+                    command,
+                    libc::SYS_prctl,
+                    prctl(libc::PR_SET_DUMPABLE),
+                    eperm,
+                );
+            }),
+            // グループのリーダーは、setsid を呼べない
+            ("セッション", &|command| {
+                command.process_group(0);
+            }),
+        ];
+        for (expected, change) in setup {
+            let socket = UnixStream::pair().unwrap().0;
+            let mut child = spawn_with(Some(socket.into()), Some(alpine().into()), change);
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(exit_status::SETUP), "{expected}");
+            let (_, stderr) = output(&mut child);
+            assert!(stderr.contains(expected), "{stderr}");
+            assert!(!stderr.contains("secret"), "{stderr}");
+        }
+
+        // 上限を変える呼び出しだけを断る
+        let mut worker = Worker::with_changes(alpine().into(), |command| {
+            deny(command, libc::SYS_prlimit64, (2, 0, false), eperm);
+        });
+        (&worker.socket).write_all(&preamble()).unwrap();
+        worker.send(&open(128));
+        let message = worker.engine_failure();
+        assert!(message.contains("RLIMIT_CORE をかけられない"), "{message}");
+        // カーネルは動いていない
+        assert!(!message.contains("コンソール"), "{message}");
+        worker.expect_exit(exit_status::ENGINE);
     }
 
     #[test]

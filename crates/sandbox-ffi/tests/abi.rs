@@ -3,13 +3,15 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, thread};
 
 use common::{
-    IMAGES, Install, LIBRARY, Library, WORKER, build_dir, children, command, run_c_program,
+    IMAGES, Install, LIBRARY, Library, WORKER, build_dir, children, command, leak_descriptors,
+    run_c_program,
 };
 use serde_json::json;
 
@@ -329,10 +331,13 @@ fn the_worker_inherits_nothing_from_the_caller() {
         done </proc/$$/status >signals
         for fd in 0 1 2 3 4; do fds="$fds$(readlink /proc/$$/fd/$fd) "; done
         echo "$fds" >fds
+        for fd in /proc/$$/fd/*; do readlink "$fd"; done >all-fds
+        cat /proc/$$/stat >stat
         grep flags /proc/$$/fdinfo/4 >image-flags
         >ready; {STAY}"#
     );
     install.write_worker(&script, "755");
+    let leaked = leak_descriptors(&install.path("leaked"));
     // SAFETY: このスレッドの設定だけを変え、最後に戻す
     let session = unsafe {
         let (mut all, mut old) = (mem::zeroed(), mem::zeroed());
@@ -367,6 +372,19 @@ fn the_worker_inherits_nothing_from_the_caller() {
     let flags = read("image-flags");
     let flags = i32::from_str_radix(flags.split_whitespace().nth(1).unwrap(), 8).unwrap();
     assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY, "{flags:o}");
+    // close-on-exec のない fd も渡らない。本物のワーカーは自分でも閉じるため、.so だけの動作をここで見る
+    let all = read("all-fds");
+    for fd in &leaked {
+        let target = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
+        assert!(
+            !all.lines().any(|line| Path::new(line) == target),
+            "{target:?}: {all}"
+        );
+    }
+    // 端末と、呼び出し元のプロセスグループから離れている
+    let stat = read("stat");
+    let fields: Vec<_> = stat.split(' ').collect();
+    assert_eq!([fields[4], fields[5]], [fields[0]; 2], "{stat}");
     // スクリプトなので、インタープリターとファイルのパスが並ぶ。それ以外の引数はない
     assert_eq!(read("cmdline").lines().count(), 2);
     drop(session);

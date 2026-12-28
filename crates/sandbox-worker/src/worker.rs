@@ -9,14 +9,19 @@
 //!   いても動き続け、切断されたらプロセスごと終了する
 //!
 //! どちらもカーネルを動かす前に作り、後からは増やさない。期限の監視 (#23) もここに足す。
-//! rlimit と seccomp (#19、#20) は、`Vm::new` と `Vm::run` の間で適用する。
+//! rlimit をかけた後は増やせない。
 //!
 //! どのスレッドも、[`terminate`] でプロセス全体を直ちに終わらせられる。他のスレッドの終了は
 //! 待たない。
 //!
+//! # 権限
+//!
+//! 起動した側を信頼せず、引き継いだ fd などは [`prepare`] で手放す。メモリの確保、rlimit、seccomp の
+//! 順番は [`run_vm`] で決める。どれかに失敗したら、VM を動かさない。
+//!
 //! # ファイル
 //!
-//! ワーカーはファイルを開かない。イメージは、`.so` が読み取り専用で開いた fd を受け取り、検査だけを
+//! ワーカーが開くファイルは `/dev/null` だけ。イメージは、`.so` が読み取り専用で開いた fd を受け取り、検査だけを
 //! ここで行う。使えないイメージは [`Failure::Engine`](sandbox_proto::Failure::Engine) で伝える。
 //!
 //! # 出力
@@ -25,6 +30,7 @@
 //! 文言は、[`Failure::Engine`](sandbox_proto::Failure::Engine) にだけ入れる。
 
 mod control;
+mod isolation;
 mod setup;
 
 use std::fs::File;
@@ -38,8 +44,10 @@ use crate::block::Image;
 use crate::event::Event;
 use crate::handle::Handle;
 use crate::log::log;
+use crate::memory::RESERVE_BYTES;
 use crate::vm::{Config, Exit, Halt, Vm};
 use control::Control;
+use isolation::MemoryBudget;
 
 /// VM が止まったことを、`control` に伝える。
 struct VmEnd {
@@ -76,7 +84,7 @@ pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
                 initrd: initrd.to_vec(),
                 image: Some(image),
             };
-            match Vm::new(config, handle).and_then(Vm::run) {
+            match run_vm(config, handle) {
                 Ok(exit) => describe(exit),
                 Err(error) => format!("VM を動かせない: {error}"),
             }
@@ -91,6 +99,21 @@ pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
     }
 }
 
+/// VM を作り、このプロセスの権限を絞ってから動かす。順番を変えない。
+fn run_vm(config: Config, handle: Handle) -> io::Result<Exit> {
+    let budget = MemoryBudget {
+        guest: u64::from(config.memory_mb) << 20,
+        reserved: RESERVE_BYTES as u64,
+    };
+    // 1. メモリを確保する。JIT のコード領域 (PRD §5.4) もここで確保し、budget に足す。rlimit の後では
+    //    memfd の大きさを決められず、seccomp の後では実行可能にできない
+    let vm = Vm::new(config, handle)?;
+    // 2. rlimit。seccomp の後では、prlimit を呼べない
+    isolation::limit_resources(&budget)?;
+    // 3. seccomp を全スレッドに適用する (#20)
+    vm.run()
+}
+
 /// 起動した側から引き継いだシグナルマスクを空にする。SIGSEGV が止められていると、ゲストの trap を
 /// 処理できずに異常終了する。スレッドはマスクを引き継ぐため、作る前に呼ぶ。
 fn unblock_signals() {
@@ -103,15 +126,20 @@ fn unblock_signals() {
 }
 
 fn prepare() -> io::Result<(OwnedFd, File, Handle, Arc<VmEnd>)> {
+    isolation::detach(IMAGE_FD)?;
     // 渡されていない番号を自分で使ってしまわないように、他の fd を開く前に引き取る
     let socket = inherited_socket(WORKER_FD)?;
     let image = inherited_image(IMAGE_FD)?;
+    // ここまでの失敗は、呼び出し側が stderr に書ける
+    isolation::discard_standard_streams()?;
     let end = VmEnd {
         reason: OnceLock::new(),
         event: Event::new()?,
     };
     Ok((socket, image, Handle::new()?, Arc::new(end)))
 }
+
+const _: () = assert!(WORKER_FD < IMAGE_FD);
 
 /// 起動時に渡された fd を引き取る。
 fn inherited_socket(fd: i32) -> io::Result<OwnedFd> {
