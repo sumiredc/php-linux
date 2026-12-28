@@ -8,7 +8,7 @@ PHP から FFI で使う、Linux サンドボックスのエンジン。開発�
 ci/local.sh              # 軽量 CI と同じ検査を Docker の中で動かす
 ci/php-docker.sh         # PHP の検査だけを動かす
 kernel/build.sh          # カーネルを取得し、静的ライブラリにする (初回は数分かかる)
-kernel/build.sh check    # カーネル CI と同じ検査を Docker の中で動かす
+ci/local.sh kernel       # カーネル CI と同じ検査 (ワーカーのテストを含む) を Docker の中で動かす
 
 ci/php-docker.sh vendor/bin/pint php   # PHP の整形
 ci/php-docker.sh composer update       # PHP の開発用パッケージの更新

@@ -67,6 +67,7 @@ jobs:
           key: ${{ steps.key.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ${{ steps.key.outputs.prefix }}
       - run: kernel/build.sh # キャッシュがあれば何もしない
+      - run: rustup toolchain install # 版は rust-toolchain.toml に従う
       - run: ci/kernel.sh
       # PR からは参照だけにする
       - if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-matched-key == ''
