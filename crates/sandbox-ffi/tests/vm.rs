@@ -240,6 +240,12 @@ fn unusable_images_are_engine_errors() {
             replaced("user:x:1000:1000", "user:x:1001:1000"),
             "no \"user\"",
         ),
+        // 使われるのは最初の行
+        (
+            "two-users",
+            replaced("mail:x:8:12:", "user:x:8:12:"),
+            "no \"user\"",
+        ),
     ];
     let names: Value = images
         .iter()

@@ -11,8 +11,12 @@ use crate::session::ExitStatus;
 /// ゲストで root として動かす。`/run/kw-base` をそのまま stdout に出す。
 pub(super) const SCRIPT: &str = r#"set -e
 cat /run/kw-base
-if ! grep -q '^user:[^:]*:1000:' /etc/passwd; then
+if [ "$(id -u user)" != 1000 ]; then
     echo 'no "user" with uid 1000' >&2
+    exit 1
+fi
+if [ -L /work ]; then
+    echo '/work is a symbolic link' >&2
     exit 1
 fi
 exec install -d -o user -m 755 /work"#;
@@ -25,6 +29,12 @@ pub(super) fn check(stdout: &[u8], stderr: &[u8], status: ExitStatus) -> Result<
     let base = String::from_utf8_lossy(stdout);
     let has = |expected: &&str| base.lines().any(|line| line == *expected);
     if !EXPECTED.iter().all(has) {
+        if !has(&"upper=none") {
+            return Err(format!(
+                "指定したイメージで起動したことを確かめられない ({status:?}): {}",
+                String::from_utf8_lossy(stderr).trim_end()
+            ));
+        }
         let why = base.lines().find_map(|line| line.strip_prefix("why="));
         return Err(format!(
             "ゲストが、指定したイメージではなく基本シェルで起動した。イメージが壊れているか、要件を満たさない: {}",
@@ -59,7 +69,8 @@ mod tests {
                 assert!(check(text.replace(line, other).as_bytes(), b"", ok).is_err());
             }
         }
-        assert!(check(b"", b"", ok).is_err());
+        let message = check(b"", b"no cat\n", ExitStatus::Code(127)).unwrap_err();
+        assert!(message.ends_with(": no cat"), "{message}");
 
         for status in [ExitStatus::Code(1), ExitStatus::Signal(9)] {
             let message = check(GOOD, b"no space\n", status).unwrap_err();
