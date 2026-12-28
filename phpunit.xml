@@ -3,10 +3,16 @@
          xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
          bootstrap="vendor/autoload.php"
          cacheDirectory="vendor/.phpunit.cache"
+         defaultTestSuite="unit"
          failOnAllIssues="true">
     <testsuites>
         <testsuite name="unit">
             <directory>php/tests</directory>
+            <exclude>php/tests/Vm</exclude>
+        </testsuite>
+        <!-- 本物の VM を動かす。ci/php-vm.sh で動かす -->
+        <testsuite name="vm">
+            <directory>php/tests/Vm</directory>
         </testsuite>
     </testsuites>
 </phpunit>

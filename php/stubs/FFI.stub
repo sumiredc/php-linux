@@ -1,0 +1,24 @@
+<?php
+
+// 静的解析用。FFI 用ヘッダー (crates/sandbox-ffi/include/php_linux_sandbox.ffi.h) の関数の型
+
+/**
+ * @method int sandbox_abi_version()
+ * @method FFI\CData sandbox_open(string $config_json, int $config_len, FFI\CData $out)
+ * @method FFI\CData sandbox_exec(FFI\CData $session, string $request_json, int $request_len, string $stdin_data, int $stdin_len)
+ * @method void sandbox_close(FFI\CData $session)
+ * @method FFI\CData sandbox_result_meta(FFI\CData $result, FFI\CData $len)
+ * @method FFI\CData sandbox_result_stdout(FFI\CData $result, FFI\CData $len)
+ * @method FFI\CData sandbox_result_stderr(FFI\CData $result, FFI\CData $len)
+ * @method void sandbox_result_free(FFI\CData $result)
+ */
+final class FFI
+{
+    /**
+     * 失敗すると例外を投げるため、null は返らない
+     *
+     * @param FFI\CType|string $type
+     * @return FFI\CData
+     */
+    public function new($type, bool $owned = true, bool $persistent = false) {}
+}

@@ -4,3 +4,6 @@
 ^install\.sh$
 ^Cargo\.(toml|lock)$
 ^rust-toolchain\.toml$
+^php/
+^composer\.(json|lock)$
+^phpunit\.xml$

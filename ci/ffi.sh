@@ -13,3 +13,6 @@ trap 'rm -rf "$dir"' EXIT
 ./install.sh "$dir/a b"
 [[ $(sed -n 2p "$dir/a b/php_linux_sandbox.ffi.h") == "#define FFI_LIB \"$(cd "$dir" && pwd -P)/a b/libphp_linux_sandbox.so\"" ]]
 [[ -x $dir/a\ b/php-linux-worker && -f $dir/a\ b/libphp_linux_sandbox.so ]]
+
+# この後の PHP のテスト (ci/php-vm.sh) で使う
+./install.sh lib

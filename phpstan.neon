@@ -2,3 +2,8 @@ parameters:
     level: max
     paths:
         - php
+    stubFiles:
+        - php/stubs/FFI.stub
+    # C の構造体と値。項目は C の型で決まる
+    universalObjectCratesClasses:
+        - FFI\CData
