@@ -1,6 +1,6 @@
 use std::io;
 use std::ops::Range;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 
 use crate::host_functions;
 use crate::mapping::{self, Mapping};
@@ -19,6 +19,10 @@ pub struct RawMemory {
     pub pages: u64,
     pub max_pages: u64,
 }
+
+/// ゲストが渡した範囲が、線形メモリに収まらない
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutOfRange;
 
 /// ゲストの線形メモリ。
 ///
@@ -65,9 +69,74 @@ impl Memory {
         unsafe { (*self.raw.as_ptr()).size }
     }
 
+    /// ゲストのメモリから `buffer` へ読む。
+    ///
+    /// ホスト関数がゲストのメモリに触る方法は、ここにある関数だけにする。アドレスと長さは
+    /// ゲストから来た値をそのまま渡してよく、範囲と桁あふれはここで検査する。
+    pub fn read(&self, address: impl Into<u64>, buffer: &mut [u8]) -> Result<(), OutOfRange> {
+        let source = self.locate(address.into(), buffer.len())?;
+        // SAFETY: locate が範囲を確かめた。buffer は Rust の値なので、線形メモリとは重ならない
+        unsafe { ptr::copy_nonoverlapping(source, buffer.as_mut_ptr(), buffer.len()) };
+        Ok(())
+    }
+
+    /// `bytes` をゲストのメモリへ書く。範囲を外れるなら、何も書かない。
+    pub fn write(&self, address: impl Into<u64>, bytes: &[u8]) -> Result<(), OutOfRange> {
+        let target = self.locate(address.into(), bytes.len())?;
+        // SAFETY: read と同じ
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len()) };
+        Ok(())
+    }
+
+    /// `base` から始まる、`N` バイトの要素の配列の `index` 番目を読む。
+    pub fn read_array<const N: usize>(
+        &self,
+        base: impl Into<u64>,
+        index: u64,
+    ) -> Result<[u8; N], OutOfRange> {
+        let mut element = [0; N];
+        self.read(element_address(base.into(), index, N)?, &mut element)?;
+        Ok(element)
+    }
+
+    /// `base` から始まる、`N` バイトの要素の配列の `index` 番目に書く。
+    pub fn write_array<const N: usize>(
+        &self,
+        base: impl Into<u64>,
+        index: u64,
+        element: &[u8; N],
+    ) -> Result<(), OutOfRange> {
+        self.write(element_address(base.into(), index, N)?, element)
+    }
+
+    pub fn read_u32(&self, address: impl Into<u64>) -> Result<u32, OutOfRange> {
+        self.read_array(address, 0).map(u32::from_le_bytes)
+    }
+
+    pub fn write_u32(&self, address: impl Into<u64>, value: u32) -> Result<(), OutOfRange> {
+        self.write(address, &value.to_le_bytes())
+    }
+
+    /// `len` が 0 でも、アドレスがメモリの外ならエラーにする。
+    fn locate(&self, address: u64, len: usize) -> Result<*mut u8, OutOfRange> {
+        let end = address.checked_add(len as u64).ok_or(OutOfRange)?;
+        if end > self.size() {
+            return Err(OutOfRange);
+        }
+        // SAFETY: address は size 以下で、予約の中にある
+        Ok(unsafe { self.mapping.base().as_ptr().add(address as usize) })
+    }
+
     pub(crate) fn reservation(&self) -> Range<usize> {
         self.mapping.range()
     }
+}
+
+fn element_address(base: u64, index: u64, size: usize) -> Result<u64, OutOfRange> {
+    index
+        .checked_mul(size as u64)
+        .and_then(|offset| base.checked_add(offset))
+        .ok_or(OutOfRange)
 }
 
 impl Drop for Memory {
@@ -104,5 +173,55 @@ host_functions! {
         memory.pages = pages;
         memory.size = pages * WASM_PAGE_SIZE;
         Ok(old_pages)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_access_is_checked() {
+        let memory = Memory::new(1, 2).unwrap();
+        let size = memory.size();
+        assert_eq!(size, WASM_PAGE_SIZE);
+
+        memory.write(size - 4, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(memory.read_u32(size - 4), Ok(0x0403_0201));
+        assert_eq!(memory.read_array::<2>(size - 4, 1), Ok([3, 4]));
+        assert_eq!(memory.write(size, &[]), Ok(()));
+
+        let mut buffer = [0; 4];
+        for address in [size - 3, size, size + 1, 1 << 32, u64::MAX - 3, u64::MAX] {
+            assert_eq!(memory.read(address, &mut buffer), Err(OutOfRange));
+            assert_eq!(memory.write(address, &buffer), Err(OutOfRange));
+        }
+        assert_eq!(memory.write(size + 1, &[]), Err(OutOfRange));
+        // 範囲を外れた書き込みは、収まる部分にも書かない
+        assert_eq!(memory.read_u32(size - 4), Ok(0x0403_0201));
+    }
+
+    #[test]
+    fn array_index_does_not_overflow() {
+        let memory = Memory::new(1, 1).unwrap();
+        // 掛け算と足し算のどちらも、桁があふれると 0 番地に戻る値
+        assert_eq!(memory.read_array::<8>(0_u64, 1 << 61), Err(OutOfRange));
+        assert_eq!(memory.read_array::<8>(u64::MAX - 7, 1), Err(OutOfRange));
+        assert_eq!(memory.write_array(0_u64, 1 << 61, &[0; 8]), Err(OutOfRange));
+        let last = WASM_PAGE_SIZE / 8 - 1;
+        assert_eq!(memory.write_array(0_u64, last, &[7; 8]), Ok(()));
+        assert_eq!(
+            memory.write_array(0_u64, last + 1, &[7; 8]),
+            Err(OutOfRange)
+        );
+    }
+
+    #[test]
+    fn the_range_follows_the_size() {
+        let memory = Memory::new(1, 2).unwrap();
+        assert_eq!(memory.write_u32(WASM_PAGE_SIZE, 1), Err(OutOfRange));
+        // SAFETY: memory は生きている
+        assert_eq!(unsafe { wasm_rt_grow_memory(memory.as_ptr(), 1) }, 1);
+        assert_eq!(memory.write_u32(WASM_PAGE_SIZE, 1), Ok(()));
     }
 }

@@ -1,0 +1,426 @@
+//! カーネルの起動と、タスクの切り替え。
+//!
+//! go-linux の `internal/kernel/tasks.go` を手本にした (`LICENSE-go-linux`)。
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::io;
+use std::mem;
+use std::ptr::NonNull;
+
+use crate::handle::Handle;
+use crate::host_functions;
+use crate::memory::{Memory, RawMemory, WASM_PAGE_SIZE};
+use crate::table::RawFuncRefTable;
+use crate::task::{Stack, Step, Suspender, Task};
+use crate::trap::{Runtime, Trap};
+use crate::wasi::{EXIT_PANIC, Wasi};
+
+/// カーネルのタスク 1 つが使う、ホスト側のスタックの大きさ。実際に触れた分だけメモリを使う
+const TASK_STACK: usize = 512 * 1024;
+
+const PAGE_SIZE: usize = 4096;
+
+pub struct Config {
+    /// ゲストの RAM。カーネル自身もこの中に入る
+    pub memory_mb: u32,
+    /// カーネルの起動引数
+    pub cmdline: Vec<u8>,
+    /// initramfs
+    pub initrd: Vec<u8>,
+}
+
+/// カーネルが止まった理由
+#[derive(Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// ゲストが自分で止めた
+    Halt(Halt),
+    /// カーネルパニック。中身はその文言で、ゲストが作れる信頼できない値
+    Panic(String),
+    /// 変換後のコードが trap した
+    Trap(Trap),
+    /// カーネルがホストとの決まりを破った
+    Violation(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Halt {
+    PowerOff,
+    Halt,
+    Restart,
+}
+
+/// 起動前の VM。作ったスレッドで動かす。
+///
+/// 期限の監視などは別のスレッドで行い、[`Handle`] を通して触る。外から止める機能はなく、
+/// プロセスごと終了する。
+pub struct Vm {
+    kernel: Kernel,
+    // Kernel と Task が指すため、場所を変えない
+    host: Box<Host>,
+    runtime: Runtime,
+}
+
+/// ホスト関数が使う状態。変換後の C が、ホスト関数の第 1 引数として渡す。
+pub(crate) struct Host {
+    pub(crate) memory: Memory,
+    pub(crate) handle: Handle,
+    pub(crate) wasi: Wasi,
+    /// カーネルの割り込みのワード (`wasm_host_irqs`) のアドレス。起動するまでは None
+    irq_word: Cell<Option<u64>>,
+    /// 動いているタスクの物
+    suspender: Cell<Option<NonNull<Suspender<'static, Event>>>>,
+    /// 最後に CPU を手放したタスク
+    previous: Cell<u64>,
+}
+
+/// タスクが、スケジューラーに制御を戻す理由。タスクは task_struct のアドレスで表す
+pub(crate) enum Event {
+    Switch(Switch),
+    /// `proc_exit` の値
+    Exit(u32),
+}
+
+pub(crate) struct Switch {
+    previous: u64,
+    next: u64,
+    /// `next` を新しいスタックで始める
+    is_new: bool,
+    /// `previous` は二度と動かない
+    previous_is_dead: bool,
+}
+
+impl Vm {
+    /// メモリを確保する。カーネルはまだ動かさない。
+    ///
+    /// `handle` は、この VM のためだけに作った物を渡す。
+    pub fn new(config: Config, handle: Handle) -> io::Result<Self> {
+        // SAFETY: 引数に条件はない
+        check_page_size(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
+        let pages = u64::from(config.memory_mb) * (1024 * 1024 / WASM_PAGE_SIZE);
+        // SAFETY: 書き換えられない定数
+        let (min, max) = unsafe { (wasm2c_kernel_min_env_memory, wasm2c_kernel_max_env_memory) };
+        if pages < min || pages > max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("ゲストのメモリ量が不正: {} MiB", config.memory_mb),
+            ));
+        }
+        let host = Host::new(
+            Memory::new(pages, pages)?,
+            handle,
+            Wasi::new(config.cmdline, config.initrd),
+        );
+        Ok(Self {
+            kernel: Kernel::new(),
+            host: Box::new(host),
+            runtime: Runtime::new()?,
+        })
+    }
+
+    /// カーネルを起動し、止まるまで動かす。
+    ///
+    /// エラーになるのは、タスクのスタックを確保できないとき。
+    pub fn run(self) -> io::Result<Exit> {
+        self.run_from(w2c_kernel_0x5Fstart)
+    }
+
+    fn run_from(self, entry: unsafe extern "C" fn(*mut RawKernel)) -> io::Result<Exit> {
+        let kernel = self.kernel.0.as_ptr();
+        let host = &raw const *self.host;
+        let first = self.task(move || {
+            // SAFETY: self は、タスクを全て捨てるまで生きている
+            unsafe {
+                let instance = host.cast();
+                wasm2c_kernel_instantiate(kernel, instance, instance, instance);
+                (*host).set_irq_word(*w2c_kernel_wasm_host_irqs(kernel));
+                entry(kernel);
+            }
+        })?;
+        let exit = self.schedule(first);
+        self.host.handle.set_tasks(0);
+        exit
+    }
+
+    /// タスクを 1 つずつ、カーネルが指定した順に動かす。
+    fn schedule(&self, first: Task<Event>) -> io::Result<Exit> {
+        let mut parked = HashMap::new();
+        let mut current = first;
+        loop {
+            self.host.handle.set_tasks(parked.len() + 1);
+            let switch = match self.runtime.resume(&mut current, &self.host.memory) {
+                Step::Yield(Event::Switch(switch)) => switch,
+                Step::Yield(Event::Exit(code)) => return Ok(self.exit(code)),
+                Step::Done => return Ok(Exit::Violation("タスクの入口の関数が戻った")),
+                Step::Trap(trap) => return Ok(Exit::Trap(trap)),
+            };
+            // 終わったタスクのスタックは、次のスタックを確保する前に返す
+            if switch.previous_is_dead {
+                drop(current);
+            } else {
+                parked.insert(switch.previous, current);
+            }
+            // is_new のときに残っている物は、もう使われない古いスタック
+            let next = parked.remove(&switch.next);
+            current = if switch.is_new {
+                drop(next);
+                let kernel = self.kernel.0.as_ptr();
+                // SAFETY: self は、タスクを全て捨てるまで生きている。2 つの値はカーネルが
+                // メモリのアドレスとして使うだけで、範囲外なら trap になる
+                self.task(move || unsafe {
+                    w2c_kernel_ret_from_fork(kernel, switch.previous, switch.next);
+                })?
+            } else if let Some(next) = next {
+                next
+            } else {
+                return Ok(Exit::Violation("存在しないタスクへの切り替え"));
+            };
+            self.host.previous.set(switch.previous);
+        }
+    }
+
+    fn task(&self, entry: impl FnOnce() + 'static) -> io::Result<Task<Event>> {
+        let host = &raw const *self.host;
+        let stack = Stack::new(TASK_STACK)?;
+        // SAFETY: entry が呼ぶ C から戻ってくる関数は、全て host_functions! で定義していて、
+        // 中断するとき (Host::suspend) にロックも借用も持たない。host は self が持つ
+        Ok(unsafe {
+            Task::new(stack, move |suspender| {
+                let suspender = NonNull::from(suspender).cast();
+                (*host).suspender.set(Some(suspender));
+                entry();
+            })
+        })
+    }
+
+    fn exit(&self, code: u32) -> Exit {
+        match code {
+            0 => Exit::Halt(Halt::PowerOff),
+            1 => Exit::Halt(Halt::Halt),
+            2 => Exit::Halt(Halt::Restart),
+            EXIT_PANIC => Exit::Panic(self.host.wasi.panic_text()),
+            _ => Exit::Violation("proc_exit の値が不正"),
+        }
+    }
+}
+
+impl Host {
+    pub(crate) fn new(memory: Memory, handle: Handle, wasi: Wasi) -> Self {
+        Self {
+            memory,
+            handle,
+            wasi,
+            irq_word: Cell::new(None),
+            suspender: Cell::new(None),
+            previous: Cell::new(0),
+        }
+    }
+
+    /// スケジューラーに制御を戻す。もう一度このタスクが選ばれたら戻る。
+    ///
+    /// 呼ぶ側は、ロックと `RefCell` の借用を持たないこと。
+    pub(crate) fn suspend(&self, event: Event) {
+        let suspender = self.suspender.get().expect("タスクの中で呼ばれる");
+        // SAFETY: 動いているタスクの物なので、そのスタックの上で生きている
+        unsafe { suspender.as_ref() }.suspend(event);
+        self.suspender.set(Some(suspender));
+    }
+
+    pub(crate) fn set_irq_word(&self, address: u64) {
+        self.irq_word.set(Some(address));
+    }
+
+    /// 別のスレッドから届いた割り込みを、カーネルのワードに移す。カーネルが処理していない
+    /// 割り込みがあれば true を返す。
+    pub(crate) fn deliver_irqs(&self) -> bool {
+        let Some(address) = self.irq_word.get() else {
+            return false;
+        };
+        let irqs = self.handle.take_irqs();
+        // アドレスは変換後の C の定数で、必ずメモリの中にある
+        let pending = self.memory.read_u32(address).unwrap() | irqs;
+        if irqs != 0 {
+            self.memory.write_u32(address, pending).unwrap();
+        }
+        pending != 0
+    }
+}
+
+fn check_page_size(size: libc::c_long) -> io::Result<()> {
+    if usize::try_from(size) == Ok(PAGE_SIZE) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "ホストのページサイズが {size} バイトのため動かない (対応するのは {PAGE_SIZE} だけ)"
+        ),
+    ))
+}
+
+/// 変換後の C の `w2c_kernel`
+#[repr(C)]
+struct RawKernel {
+    unkernel: *mut c_void,
+    wasi: *mut c_void,
+    memory: *mut RawMemory,
+    /// `__stack_pointer` などの変数
+    globals: [u64; 6],
+    table: RawFuncRefTable,
+}
+
+/// 変換後の C の状態。C が書き換えるため、参照は作らず生ポインタで触る。
+struct Kernel(NonNull<RawKernel>);
+
+impl Kernel {
+    fn new() -> Self {
+        // SAFETY: 整数とポインタだけで、全て 0 でも正しい
+        let raw: Box<RawKernel> = Box::new(unsafe { mem::zeroed() });
+        Self(NonNull::from(Box::leak(raw)))
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        // SAFETY: new で Box から作ったポインタで、タスクはもうない。instantiate の前なら
+        // 全て 0 で、そのまま渡してよい
+        unsafe {
+            wasm2c_kernel_free(self.0.as_ptr());
+            drop(Box::from_raw(self.0.as_ptr()));
+        }
+    }
+}
+
+unsafe extern "C" {
+    static wasm2c_kernel_min_env_memory: u64;
+    static wasm2c_kernel_max_env_memory: u64;
+    /// 後ろの 3 つには `Host` を渡す。それぞれのモジュールのホスト関数に、第 1 引数として渡る
+    fn wasm2c_kernel_instantiate(
+        kernel: *mut RawKernel,
+        env: *const c_void,
+        unkernel: *const c_void,
+        wasi: *const c_void,
+    );
+    fn wasm2c_kernel_free(kernel: *mut RawKernel);
+    fn w2c_kernel_wasm_host_irqs(kernel: *mut RawKernel) -> *mut u64;
+    fn w2c_kernel_0x5Fstart(kernel: *mut RawKernel);
+    fn w2c_kernel_ret_from_fork(kernel: *mut RawKernel, previous: u64, next: u64);
+}
+
+host_functions! {
+    fn w2c_env_memory(host: &Host) -> *mut RawMemory {
+        Ok(host.memory.as_ptr())
+    }
+
+    /// `previous` を止めて `next` を動かす。`previous` がもう一度選ばれたら、その直前まで
+    /// 動いていたタスクを返す。
+    fn w2c_unkernel_wasm_switch_to(
+        host: &Host,
+        previous: u64,
+        next: u64,
+        is_new: u32,
+        previous_is_dead: u32,
+    ) -> u64 {
+        host.suspend(Event::Switch(Switch {
+            previous,
+            next,
+            is_new: is_new != 0,
+            previous_is_dead: previous_is_dead != 0,
+        }));
+        Ok(host.previous.get())
+    }
+}
+
+#[cfg(all(test, kernel_linked))]
+mod tests {
+    use std::mem::offset_of;
+    use std::ptr;
+
+    use super::*;
+
+    fn vm() -> Vm {
+        let config = Config {
+            memory_mb: 64,
+            cmdline: Vec::new(),
+            initrd: Vec::new(),
+        };
+        Vm::new(config, Handle::new().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn only_4_kib_pages_are_supported() {
+        assert!(check_page_size(4096).is_ok());
+        for size in [-1, 0, 16384, 65536] {
+            let error = check_page_size(size).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+    }
+
+    #[test]
+    fn layout_matches_the_generated_code() {
+        unsafe extern "C" {
+            fn w2c_kernel_0x5F_indirect_function_table(
+                kernel: *mut RawKernel,
+            ) -> *mut RawFuncRefTable;
+            fn w2c_kernel_0x5Fend(kernel: *mut RawKernel) -> *mut u64;
+        }
+        let kernel = Kernel::new();
+        let start = kernel.0.as_ptr();
+        // SAFETY: どちらも、渡した構造体の中のアドレスを計算するだけ
+        let (table, end) = unsafe {
+            (
+                w2c_kernel_0x5F_indirect_function_table(start),
+                w2c_kernel_0x5Fend(start),
+            )
+        };
+        assert_eq!(
+            table as usize - start as usize,
+            offset_of!(RawKernel, table)
+        );
+        // 表の直前の変数
+        assert_eq!(end as usize + 8, table as usize);
+    }
+
+    #[test]
+    fn trap_ends_the_vm() {
+        // 変換された本物の load / store に、アクセスできないアドレスを使わせる
+        unsafe extern "C" fn entry(kernel: *mut RawKernel) {
+            // SAFETY: 範囲外アクセスは trap になる
+            unsafe { w2c_kernel_ret_from_fork(kernel, 0xfff0_0000, 0xfff0_0000) };
+        }
+        let exit = vm().run_from(entry).unwrap();
+        assert_eq!(exit, Exit::Trap(Trap::OutOfBounds));
+    }
+
+    /// `RawKernel` の先頭は `Host` を指す
+    unsafe fn host<'a>(kernel: *mut RawKernel) -> &'a Host {
+        // SAFETY: instantiate の後に呼ばれる
+        unsafe { &*(*kernel).unkernel.cast::<Host>() }
+    }
+
+    #[test]
+    fn broken_kernel_is_reported() {
+        unsafe extern "C" fn returns(_: *mut RawKernel) {}
+        unsafe extern "C" fn unknown_task(kernel: *mut RawKernel) {
+            // SAFETY: タスクの中で呼ばれる
+            unsafe { w2c_unkernel_wasm_switch_to(host(kernel), 1, 2, 0, 0) };
+        }
+        unsafe extern "C" fn unknown_code(kernel: *mut RawKernel) {
+            // SAFETY: タスクの中で呼ばれる
+            unsafe { host(kernel) }.suspend(Event::Exit(99));
+        }
+        for entry in [returns, unknown_task, unknown_code] {
+            let exit = vm().run_from(entry).unwrap();
+            assert!(matches!(exit, Exit::Violation(_)), "{exit:?}");
+        }
+    }
+
+    #[test]
+    fn unused_kernel_can_be_dropped() {
+        let vm = vm();
+        assert!(ptr::eq(vm.host.memory.as_ptr(), unsafe {
+            w2c_env_memory(&vm.host)
+        }));
+    }
+}
