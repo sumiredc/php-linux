@@ -17,6 +17,8 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 //!
+//! ゲストのプログラムとは [`Handle::connect`] の vsock で通信する。
+//!
 //! 下の層は、`kernel/include/wasm-rt.h` が求めるランタイム (線形メモリ、関数テーブル、trap) と、
 //! 変換後の C を動かすガードページ付きのスタック ([`Task`])。カーネルのタスク 1 つを
 //! [`Task`] 1 つで動かし、タスクの切り替えでは必ず [`Vm::run`] のループに戻る。
@@ -33,6 +35,7 @@
 compile_error!("sandbox-worker は x86_64 と aarch64 の Linux だけに対応する");
 
 mod devices;
+mod event;
 mod handle;
 mod host;
 mod mapping;
@@ -41,6 +44,7 @@ mod table;
 mod task;
 mod trap;
 mod vm;
+mod vsock;
 mod wasi;
 
 pub use handle::{Handle, Irq};
@@ -51,3 +55,4 @@ pub use table::{RawFuncRef, RawFuncRefTable};
 pub use task::{Stack, Step, Suspender, Task};
 pub use trap::{Runtime, Trap};
 pub use vm::{Config, Exit, Halt, Vm};
+pub use vsock::VsockStream;

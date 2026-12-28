@@ -8,7 +8,7 @@ use std::{fs, io, thread};
 use sandbox_worker::{Config, Exit, Handle, Vm};
 
 /// 止まったときに、CI の期限を待たずに失敗させる
-const TIMEOUT: Duration = Duration::from_secs(60);
+pub const TIMEOUT: Duration = Duration::from_secs(60);
 
 pub const PROMPT: &str = "~ # ";
 
