@@ -4,6 +4,11 @@
 //! [`Error`] にする。エラーの後は同期を取り直せないため、通信をやめる
 //! (`.so` はワーカーを SIGKILL し、ワーカーは終了する)。
 //!
+//! # 起動と終了
+//!
+//! `.so` は、socketpair の片方を fd [`WORKER_FD`] にしてワーカーを起動する。引数と環境変数は使わない。
+//! 終了コードは [`exit_status`] にある。
+//!
 //! # 形式
 //!
 //! 双方とも、最初に [`preamble`] の 8 バイト (`"phpl"` + 版 u32) を送り、以後はフレームを送る。
@@ -89,6 +94,25 @@ pub const MAX_DATA: usize = 64 * 1024;
 /// JSON のフレームの本体の上限。`exec` の引数など (64 KiB 未満) が、全て `\u0001` の形で
 /// 6 倍になっても収まる。
 pub const MAX_JSON: usize = 512 * 1024;
+
+/// ワーカーが通信路として使う fd。接続済みの Unix ストリームソケットであること。
+pub const WORKER_FD: i32 = 3;
+
+/// ワーカーの終了コード。これ以外の終わり方 (SIGSEGV、SIGABRT など) は、ワーカーの不具合か、
+/// 外からの強制終了を表す。
+pub mod exit_status {
+    /// 相手が通信路を閉じた。
+    pub const CLOSED: i32 = 0;
+    /// VM が続けられなくなった。[`Failure::Engine`](crate::Failure::Engine) を送ってある
+    /// が、相手が 5 秒以内に全てを読まなければ届かない。
+    pub const ENGINE: i32 = 1;
+    /// 相手がプロトコルに反した。版の違いと、範囲外の設定を含む。
+    pub const PROTOCOL: i32 = 2;
+    /// 通信路が渡されていないなど、起動の仕方が正しくない。
+    pub const SETUP: i32 = 3;
+    /// Rust のコードが panic した。
+    pub const PANIC: i32 = 101;
+}
 
 const MAGIC: [u8; 4] = *b"phpl";
 const PREAMBLE_LEN: usize = 8;
