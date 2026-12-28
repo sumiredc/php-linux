@@ -11,17 +11,21 @@
 //! エラーにする。
 
 use std::ffi::{CStr, CString, OsStr, c_void};
+use std::fs::{self, File};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::{fs, io, mem, ptr};
+use std::{io, mem, ptr};
 
 use sandbox_proto::{
-    Decoder, Error, Failure, MAX_DATA, Message, PROTOCOL_VERSION, Reply, Request, WORKER_FD,
-    exit_status, preamble,
+    Decoder, Error, Failure, IMAGE_FD, MAX_DATA, Message, PROTOCOL_VERSION, Reply, Request,
+    WORKER_FD, exit_status, preamble,
 };
 
 const FILE_NAME: &str = "php-linux-worker";
+/// ワーカーに渡す fd のうち、最も大きい番号
+const LAST_FD: libc::c_int = IMAGE_FD;
+const _: () = assert!(WORKER_FD < IMAGE_FD);
 /// 通信路が切れてから、ワーカーの終了を待つ時間。普通は、切れるのとほぼ同時に終わる
 const EXIT_GRACE_MS: libc::c_int = 1000;
 
@@ -110,14 +114,17 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    pub(crate) fn spawn() -> Result<Self, String> {
-        let path = locate()?;
+    /// `dir` のワーカーを起動する。`image` は、起動したら閉じる。
+    pub(crate) fn spawn(dir: &Path, image: File) -> Result<Self, String> {
+        let path = dir.join(FILE_NAME);
         let failed = |what: &str, error| format!("{what}: {error}");
         probe_pidfd().map_err(|e| failed("pidfd を使えない (Linux 5.4 以上が要る)", e))?;
         let (socket, theirs) = socket_pair().map_err(|e| failed("通信路を作れない", e))?;
-        let pid = launch(&path, &theirs)
+        let image =
+            above_worker_fds(image.into()).map_err(|e| failed("イメージの fd を作れない", e))?;
+        let pid = launch(&path, &theirs, &image)
             .map_err(|e| failed(&format!("ワーカー {} を起動できない", path.display()), e))?;
-        drop(theirs);
+        drop((theirs, image));
         let pidfd = own_pidfd(pid).map_err(|e| match e.raw_os_error() {
             Some(libc::ESRCH | libc::ECHILD) => {
                 "ワーカーが、起動した直後に終了した (終わり方は不明)".into()
@@ -316,13 +323,13 @@ impl Drop for Worker {
     }
 }
 
-/// `.so` と同じディレクトリのワーカーを探す。環境変数や `PATH` は使わない。
-fn locate() -> Result<PathBuf, String> {
+/// `.so` のあるディレクトリ。ワーカーとイメージの設定は、ここだけから探す。環境変数や `PATH` は使わない。
+pub(crate) fn directory() -> Result<PathBuf, String> {
     // SAFETY: info は、成功したときだけ読む。dli_fname は .so が読み込まれている間有効で、
     // このコード自身がその .so の中にある
     let library = unsafe {
         let mut info: libc::Dl_info = mem::zeroed();
-        let own_address = locate as fn() -> Result<PathBuf, String> as *const c_void;
+        let own_address = directory as fn() -> Result<PathBuf, String> as *const c_void;
         if libc::dladdr(own_address, &mut info) == 0 || info.dli_fname.is_null() {
             return Err(".so の場所が分からない".into());
         }
@@ -333,9 +340,10 @@ fn locate() -> Result<PathBuf, String> {
         return Err(".so は絶対パスで読み込む".into());
     }
     // シンボリックリンクで読み込まれたら、リンク先の隣を探す
-    let library = fs::canonicalize(library)
+    let mut path = fs::canonicalize(library)
         .map_err(|e| format!(".so ({}) が見つからない: {e}", library.display()))?;
-    Ok(library.with_file_name(FILE_NAME))
+    path.pop();
+    Ok(path)
 }
 
 fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -347,17 +355,18 @@ fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     }
     // SAFETY: 今開いた fd で、他に使う者はいない
     let [ours, theirs] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
-    Ok((above_worker_fd(ours)?, above_worker_fd(theirs)?))
+    Ok((above_worker_fds(ours)?, above_worker_fds(theirs)?))
 }
 
-/// `WORKER_FD` より大きい番号に移す。呼び出し元が標準入出力を閉じていると、0 から 2 が割り当てられ、
-/// `echo` などが通信路に書き込む。[`launch`] が fd を並べるときにも上書きされる。
-fn above_worker_fd(fd: OwnedFd) -> io::Result<OwnedFd> {
-    if fd.as_raw_fd() > WORKER_FD {
+/// ワーカーに渡す番号 (`WORKER_FD` と `IMAGE_FD`) より大きい番号に移す。呼び出し元が標準入出力を
+/// 閉じていると、0 から 2 が割り当てられ、`echo` などが通信路に書き込む。[`launch`] が fd を並べる
+/// ときにも上書きされる。
+fn above_worker_fds(fd: OwnedFd) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() > LAST_FD {
         return Ok(fd);
     }
     // SAFETY: fd は開いている
-    match unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, WORKER_FD + 1) } {
+    match unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, LAST_FD + 1) } {
         -1 => Err(io::Error::last_os_error()),
         // SAFETY: 今開いた fd で、他に使う者はいない
         moved => Ok(unsafe { OwnedFd::from_raw_fd(moved) }),
@@ -368,7 +377,7 @@ fn above_worker_fd(fd: OwnedFd) -> io::Result<OwnedFd> {
 ///
 /// `posix_spawn` を使う。スレッドが動いているプロセスでも、fork から exec の間に安全でない処理を
 /// 挟まず、PHP のメモリが大きくても遅くならない。
-fn launch(path: &Path, socket: &OwnedFd) -> io::Result<libc::pid_t> {
+fn launch(path: &Path, socket: &OwnedFd, image: &OwnedFd) -> io::Result<libc::pid_t> {
     let path = CString::new(path.as_os_str().as_bytes())?;
     let name = CString::new(FILE_NAME)?;
     let argv = [name.as_ptr().cast_mut(), ptr::null_mut()];
@@ -400,12 +409,14 @@ fn launch(path: &Path, socket: &OwnedFd) -> io::Result<libc::pid_t> {
                 for fd in [1, 2] {
                     check(libc::posix_spawn_file_actions_adddup2(&mut actions, 0, fd))?;
                 }
-                let socket = socket.as_raw_fd();
-                check(libc::posix_spawn_file_actions_adddup2(
-                    &mut actions,
-                    socket,
-                    WORKER_FD,
-                ))?;
+                for (fd, target) in [(socket, WORKER_FD), (image, IMAGE_FD)] {
+                    let fd = fd.as_raw_fd();
+                    check(libc::posix_spawn_file_actions_adddup2(
+                        &mut actions,
+                        fd,
+                        target,
+                    ))?;
+                }
 
                 // 遮断と無視の設定は exec の後も残る。PHP の設定をワーカーに引き継がせない
                 let mut signals = mem::zeroed();
@@ -484,7 +495,7 @@ fn pidfd_open(pid: libc::pid_t) -> io::Result<OwnedFd> {
     match unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } {
         -1 => Err(io::Error::last_os_error()),
         // SAFETY: 今開いた fd で、他に使う者はいない
-        fd => above_worker_fd(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) }),
+        fd => above_worker_fds(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) }),
     }
 }
 

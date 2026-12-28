@@ -6,8 +6,9 @@
 //!
 //! # 起動と終了
 //!
-//! `.so` は、socketpair の片方を fd [`WORKER_FD`] にしてワーカーを起動する。引数と環境変数は使わない。
-//! 終了コードは [`exit_status`] にある。
+//! `.so` は、socketpair の片方を fd [`WORKER_FD`]、起動するイメージを fd [`IMAGE_FD`] にして、ワーカーを
+//! 起動する。引数と環境変数は使わない。ワーカーは、ファイルを自分では開かない。終了コードは
+//! [`exit_status`] にある。
 //!
 //! # 形式
 //!
@@ -85,8 +86,10 @@ pub use message::{
     Exec, Exit, Failure, FileErrorCode, Message, Open, ReadFile, Reply, Request, WriteFile,
 };
 
-/// プロトコルの版。互換性のない変更をしたら上げる。
-pub const PROTOCOL_VERSION: u32 = 1;
+/// プロトコルの版。互換性のない変更をしたら上げる。起動時に渡す fd の決まりも含む。
+///
+/// - 2: [`IMAGE_FD`] を足した。版が 1 のワーカーは、これを無視して root の基本シェルで動く
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// バイト列のフレームの本体の上限。
 pub const MAX_DATA: usize = 64 * 1024;
@@ -98,6 +101,10 @@ pub const MAX_JSON: usize = 512 * 1024;
 /// ワーカーが通信路として使う fd。接続済みの Unix ストリームソケットであること。
 pub const WORKER_FD: i32 = 3;
 
+/// ワーカーがゲストのルートにするイメージの fd。読み取り専用で開いた通常のファイルであること。中身は
+/// ワーカーが検査し、使えなければ [`Failure::Engine`] を返す。
+pub const IMAGE_FD: i32 = 4;
+
 /// ワーカーの終了コード。これ以外の終わり方 (SIGSEGV、SIGABRT など) は、ワーカーの不具合か、
 /// 外からの強制終了を表す。
 pub mod exit_status {
@@ -108,7 +115,7 @@ pub mod exit_status {
     pub const ENGINE: i32 = 1;
     /// 相手がプロトコルに反した。版の違いと、範囲外の設定を含む。
     pub const PROTOCOL: i32 = 2;
-    /// 通信路が渡されていないなど、起動の仕方が正しくない。
+    /// 通信路かイメージが渡されていないなど、起動の仕方が正しくない。
     pub const SETUP: i32 = 3;
     /// Rust のコードが panic した。
     pub const PANIC: i32 = 101;

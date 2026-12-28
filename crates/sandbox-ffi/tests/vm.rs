@@ -2,15 +2,22 @@
 
 mod common;
 
-use std::thread;
+use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
+use std::{fs, thread};
 
-use common::{LIBRARY, Library, Session, build_dir, children, only_child, root, run_c_program};
-use serde_json::json;
+use common::{Install, Session, alpine, children, command, only_child, run_c_program};
+use serde_json::{Value, json};
+
+fn open_with(config: &Value) -> Session {
+    // 置いたディレクトリは、開くときだけ要る
+    let install = Install::real();
+    let session = install.load().open(config);
+    session.unwrap_or_else(|e| panic!("{e:?}"))
+}
 
 fn open() -> Session {
-    let library = Library::load(&build_dir().join(LIBRARY));
-    library.open(&json!({})).unwrap_or_else(|e| panic!("{e:?}"))
+    open_with(&json!({}))
 }
 
 fn kill(pid: i32) {
@@ -27,7 +34,7 @@ fn binary(len: u32) -> Vec<u8> {
 #[test]
 #[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
 fn c_program_runs_commands_and_leaves_nothing() {
-    eprintln!("{}", run_c_program(&build_dir(), "vm"));
+    eprintln!("{}", run_c_program(&Install::real().0, "vm"));
 }
 
 #[test]
@@ -35,7 +42,7 @@ fn c_program_runs_commands_and_leaves_nothing() {
 fn large_binary_data_survives() {
     let session = open();
     let data = binary(3_000_000);
-    let outcome = session.exec(&root(&["cat"]), &data);
+    let outcome = session.exec(&command(&["cat"]), &data);
     outcome.assert_success();
     assert!(outcome.stdout == data, "{} バイト", outcome.stdout.len());
 
@@ -47,10 +54,10 @@ fn large_binary_data_survives() {
     assert!(outcome.stderr == b"e\n".repeat(500_000));
 
     // 読まれなかった stdin は、次のコマンドに混ざらない
-    let outcome = session.exec(&root(&["head", "-c", "5"]), &data);
+    let outcome = session.exec(&command(&["head", "-c", "5"]), &data);
     outcome.assert_success();
     assert_eq!(outcome.stdout, &data[..5]);
-    let outcome = session.exec(&root(&["cat"]), b"next");
+    let outcome = session.exec(&command(&["cat"]), b"next");
     outcome.assert_success();
     assert_eq!(outcome.stdout, b"next");
 }
@@ -58,8 +65,7 @@ fn large_binary_data_survives() {
 #[test]
 #[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
 fn options_reach_the_guest() {
-    let library = Library::load(&build_dir().join(LIBRARY));
-    let session = library.open(&json!({"memory_limit_mb": 64})).ok().unwrap();
+    let session = open_with(&json!({"memory_limit_mb": 64}));
     let script = r#"echo "$A|$PWD"; awk '/MemTotal/ { print ($2 < 65536) }' /proc/meminfo"#;
     let outcome = session.exec(
         &json!({"command": ["sh", "-c", script], "env": {"A": "b c"}, "cwd": "/tmp", "user": "0"}),
@@ -69,8 +75,8 @@ fn options_reach_the_guest() {
     assert_eq!(outcome.stdout, b"b c|/tmp\n1\n");
 
     // 長さの上限の計算が、ワーカーと一致する
-    let rest = 10 + (3 + 4) + 3 + (3 + 1) + (3 + 4) + 3;
-    let echo = |len| session.exec(&root(&["echo", &"x".repeat(len)]), b"");
+    let rest = 10 + (3 + "echo".len()) + 3 + (3 + "/work".len()) + (3 + "user".len()) + 3;
+    let echo = |len| session.exec(&command(&["echo", &"x".repeat(len)]), b"");
     let outcome = echo(65535 - rest);
     outcome.assert_success();
     assert_eq!(outcome.stdout.len(), 65535 - rest + 1);
@@ -112,7 +118,7 @@ fn a_vm_that_ended_while_idle_is_closed() {
 
     let session = open();
     let script = "(sleep 0.3; echo c >/proc/sysrq-trigger) &";
-    session.sh(script, b"").assert_success();
+    session.root_sh(script).assert_success();
     thread::sleep(Duration::from_secs(1));
     session
         .sh("true", b"")
@@ -124,7 +130,7 @@ fn a_vm_that_ended_while_idle_is_closed() {
 #[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
 fn the_end_of_the_vm_during_a_command_is_an_engine_error() {
     let session = open();
-    let outcome = session.sh("echo before; sleep 0.1; poweroff -f; sleep 1000", b"");
+    let outcome = session.root_sh("echo before; sleep 0.1; poweroff -f; sleep 1000");
     outcome.assert_dead("engine_error", "ゲストが電源を切った");
     assert_eq!(outcome.stdout, b"before\n");
     assert_eq!(children(), Vec::<i32>::new());
@@ -150,18 +156,107 @@ fn output_is_limited() {
 #[test]
 #[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
 fn sessions_in_threads_are_separate() {
+    let install = Install::real();
+    let library = install.load();
     thread::scope(|scope| {
         for i in 0..4 {
             scope.spawn(move || {
                 for _ in 0..3 {
-                    let session = open();
-                    let script = format!("test ! -e /tmp/f && echo {i} >/tmp/f && sleep 0.1");
+                    let session = library.open(&json!({"image": "alpine"})).ok().unwrap();
+                    let script = format!("test ! -e f && echo {i} >f && sleep 0.1");
                     session.sh(&script, b"").assert_success();
-                    let outcome = session.sh("cat /tmp/f", b"");
+                    let outcome = session.sh("cat /work/f", b"");
                     assert_eq!(outcome.stdout, format!("{i}\n").as_bytes());
                     drop(session);
                     assert_eq!(children(), Vec::<i32>::new());
                 }
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn the_registered_image_runs_as_an_ordinary_user_in_work() {
+    let before = fs::read(alpine()).unwrap();
+    let modified = fs::metadata(alpine()).unwrap().mtime();
+    let session = open_with(&json!({"image": "alpine"}));
+    let script = "id -u; id -g; pwd; stat -c '%U %a' .; echo mine >f; cat /work/f; . /etc/os-release; echo $ID";
+    let outcome = session.sh(script, b"");
+    outcome.assert_success();
+    assert_eq!(
+        str::from_utf8(&outcome.stdout).unwrap(),
+        "1000\n1000\n/work\nuser 755\nmine\nalpine\n"
+    );
+    session
+        .root_sh("echo changed >/etc/os-release; sync")
+        .assert_success();
+
+    // 同時に開いた、同じイメージの別のセッションには、どちらの変更も見えない
+    let other = open_with(&json!({"image": "alpine"}));
+    let outcome = other.sh("ls -A /work; grep -c changed /etc/os-release", b"");
+    assert_eq!(outcome.stdout, b"0\n");
+    session.sh("test -e f", b"").assert_success();
+    drop((session, other));
+    assert_eq!(children(), Vec::<i32>::new());
+    assert!(
+        fs::read(alpine()).unwrap() == before,
+        "イメージが書き換わった"
+    );
+    assert_eq!(fs::metadata(alpine()).unwrap().mtime(), modified);
+}
+
+/// どれも root の基本シェルでは動かず、ワーカーも残らない。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn unusable_images_are_engine_errors() {
+    let good = fs::read(alpine()).unwrap();
+    // passwd と superblock は圧縮されていない
+    let replaced = |from: &str, to: &str| {
+        let mut image = good.clone();
+        let mut places =
+            (0..good.len() - from.len()).filter(|&i| good[i..].starts_with(from.as_bytes()));
+        let at = places.next().unwrap();
+        assert_eq!(places.next(), None, "{from} が複数ある");
+        image[at..at + to.len()].copy_from_slice(to.as_bytes());
+        image
+    };
+    let mut damaged = good.clone();
+    damaged[4096..].fill(0xff);
+    let install = Install::real();
+    let images = [
+        ("label", replaced("kwroot", "kwroo!"), "kwroo!"),
+        ("not-erofs", vec![0; good.len()], "erofs ではない"),
+        ("short", good[..good.len() - 1].to_vec(), "途中で切れている"),
+        ("empty", vec![], "erofs ではない"),
+        ("damaged", damaged, "基本シェルで起動した"),
+        (
+            "no-user",
+            replaced("user:x:1000:1000", "usex:x:1000:1000"),
+            "no \"user\"",
+        ),
+        (
+            "other-uid",
+            replaced("user:x:1000:1000", "user:x:1001:1000"),
+            "no \"user\"",
+        ),
+    ];
+    let names: Value = images
+        .iter()
+        .map(|(name, content, _)| {
+            fs::write(install.path(name), content).unwrap();
+            ((*name).to_owned(), Value::from(*name))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    install.write_images(&json!({"default": "label", "images": names}));
+    let library = install.load();
+    thread::scope(|scope| {
+        for (name, _, expected) in &images {
+            scope.spawn(move || {
+                let (status, message) = library.open_error_with(&json!({"image": name}));
+                assert_eq!(status, "engine_error", "{name}: {message}");
+                assert!(message.contains(expected), "{name}: {message}");
             });
         }
     });

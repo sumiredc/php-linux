@@ -7,8 +7,8 @@ PHP から FFI で使う、Linux サンドボックスのエンジン。開発�
 Linux 5.4 以上 (x86_64 / aarch64、glibc 2.34 以上)、PHP 8.3 以上と ffi 拡張が要る。
 
 ```sh
-kernel/build.sh && cargo build --release
-./install.sh lib   # .so、ワーカー、FFI 用ヘッダーを、このパッケージの lib/ に置く
+kernel/build.sh && images/fetch.sh && cargo build --release
+./install.sh lib   # .so、ワーカー、基本イメージ、FFI 用ヘッダーを、このパッケージの lib/ に置く
 ```
 
 ```php
@@ -20,18 +20,21 @@ use PhpLinux\Sandbox;
 
 $session = Sandbox::open(new Config(memoryLimitMb: 256));
 try {
-    $result = $session->exec(['uname', '-a'], cwd: '/', user: 'root');
+    $result = $session->exec(['uname', '-a']);         // 既定では、一般ユーザーの user が /work で動かす
     echo $result->stdout;            // バイト列
     echo $result->exitCode, "\n";    // 0 以外でも例外にはならない。シグナルで終わると null
 
-    $result = $session->exec(['sh', '-c', 'cat; echo "$NAME"'], stdin: "a\0b\n", env: ['NAME' => 'x'], cwd: '/', user: 'root');
+    $result = $session->exec(['sh', '-c', 'cat; echo "$NAME"'], stdin: "a\0b\n", env: ['NAME' => 'x']);
 
-    $session->exec(['no-such-command'], cwd: '/', user: 'root');
+    $session->exec(['no-such-command']);
 } catch (CommandStartException $e) {
     echo $e->getMessage(), "\n";
 } finally {
     $session->close();
 }
+
+// 1 回だけ使う場合の近道。実行後に VM を破棄する
+echo Sandbox::run(['id'])->stdout;
 ```
 
 例外は全て `PhpLinux\Exception\SandboxException` で、途中までの出力 (`getStdout()`、`getStderr()`)、種類 (`getErrorCode()`)、VM がまだ使えるか (`isSessionAlive()`) を持つ。
@@ -39,10 +42,30 @@ try {
 まだできないこと:
 
 - **信頼できないコードの実行。** 時間の期限がなく、終わらないコマンドは待ち続ける。ワーカーの権限の制限 (seccomp など) もない。
-- `user` と `cwd` の省略と、`Sandbox::run()`。既定の `user` と `/work` が基本シェルにないため、`CommandStartException` になる。
 - `writeFile()` と `readFile()`。
-- `Config` の `image`、`jit`、各 `*TimeoutMs` と、`exec()` の `timeoutMs`、`outputLimitBytes`。既定値から変えると `InvalidArgumentException` になる。既定値のままでも、期限は働かない。出力の上限は 8 MiB で働く。
+- `Config` の `jit`、各 `*TimeoutMs` と、`exec()` の `timeoutMs`、`outputLimitBytes`。既定値から変えると `InvalidArgumentException` になる。既定値のままでも、期限は働かない。出力の上限は 8 MiB で働く。
 - PHP-FPM での利用。
+
+### イメージ
+
+ゲストのルートは、`.so` と同じディレクトリの `php-linux-images.json` に登録した erofs イメージから選ぶ。
+
+```json
+{
+  "default": "alpine",
+  "images": {
+    "alpine": "alpine.erofs",
+    "python": "/srv/images/python.erofs"
+  }
+}
+```
+
+- `new Config(image: 'python')` のように登録名で選ぶ。省略すると `default` の名前を使う。パスと、登録していない名前は `InvalidArgumentException` になる。
+- 相対パスは、設定ファイルのあるディレクトリから数える。登録名は、英小文字、数字、`.`、`_`、`-` だけの 64 文字までで、先頭は英小文字か数字にする。
+- イメージと設定ファイルは、PHP の実行ユーザーが読めればよい。書き込めないようにしておく。使っているイメージは中身を書き換えず、別のファイルを作って `mv` で入れ替える。
+- `install.sh` は、設定ファイルがなければ基本イメージだけを登録した物を作り、あれば変えない。基本イメージ (`alpine.erofs`) は毎回置き直す。
+
+イメージの要件は [images/README.md](images/README.md) を参照。
 
 ### ライブラリの場所
 
@@ -73,7 +96,7 @@ ci/php-docker.sh composer update       # PHP の開発用パッケージの更�
 
 Rust の版は `rust-toolchain.toml` で固定している。PHP は対応する最も低い版 (8.3) で検査する。
 
-`.so` とワーカーは Linux 5.4 以上で動く。`cargo build --release` の後に `./install.sh <ディレクトリ>` を実行すると、`.so`、ワーカー、`.so` の絶対パスを埋め込んだ FFI 用ヘッダーを置く。PHP の FFI の制約により、置く場所のパスには、空白と `"` を除く、表示できる ASCII だけを使える。
+`.so` とワーカーは Linux 5.4 以上で動く。`images/fetch.sh` と `cargo build --release` の後に `./install.sh <ディレクトリ>` を実行すると、`.so`、ワーカー、基本イメージ、イメージの設定、`.so` の絶対パスを埋め込んだ FFI 用ヘッダーを置く。PHP の FFI の制約により、置く場所のパスには、空白と `"` を除く、表示できる ASCII だけを使える。
 
 `composer.json` は、Composer がこのリポジトリをそのままパッケージとして読めるように、ルートに置く (VCS リポジトリはルートの `composer.json` しか読まない)。`composer.lock` は開発と CI で使うツールの版を揃えるためのもので、利用側には影響しない。
 

@@ -9,7 +9,7 @@ use sandbox_proto::{
     preamble,
 };
 
-use super::VmEnd;
+use super::{VmEnd, setup};
 use crate::handle::Handle;
 use crate::session::{self, Command, Event, ExitStatus, Session};
 use crate::vsock::VsockStream;
@@ -116,7 +116,8 @@ impl Control {
         self.start
             .send(memory_limit_mb)
             .expect("メインスレッドは待っている");
-        self.boot()?;
+        let stream = self.boot()?;
+        self.set_up(stream)?;
         self.send(&Reply::Done)?;
         loop {
             match self.receive()? {
@@ -130,13 +131,13 @@ impl Control {
         }
     }
 
-    /// ゲストのセッションサービスが待ち受けを始めるまで待つ。
-    fn boot(&mut self) -> Result<()> {
+    /// ゲストのセッションサービスが待ち受けを始めるまで待ち、最初の接続を返す。
+    fn boot(&mut self) -> Result<VsockStream> {
         loop {
             let stream = self.connect()?;
             loop {
                 match stream.finish_connect() {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return Ok(stream),
                     Err(error) => match error.kind() {
                         ErrorKind::WouldBlock => self.wait_quietly(Some(stream.as_fd()), None)?,
                         ErrorKind::ConnectionRefused => break,
@@ -146,6 +147,38 @@ impl Control {
             }
             drop(stream);
             self.wait_quietly(None, Some(RETRY))?;
+        }
+    }
+
+    /// 指定したイメージで起動したことを確かめ、`/work` を用意する。
+    fn set_up(&mut self, stream: VsockStream) -> Result<()> {
+        let env: [(&str, &str); 0] = [];
+        let command = Command::new(&["sh", "-c", setup::SCRIPT], env, "/", "root")
+            .expect("固定のコマンドで、条件を満たす");
+        let mut session = Session::new(stream, command);
+        session.end_stdin();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let keep = |kept: &mut Vec<u8>, data: &[u8]| {
+            let room = MAX_TEXT - kept.len();
+            kept.extend_from_slice(&data[..data.len().min(room)]);
+        };
+        loop {
+            let mut timeout = Some(Duration::ZERO);
+            match session.poll() {
+                Ok(Some(Event::Stdout(data))) => keep(&mut stdout, data),
+                Ok(Some(Event::Stderr(data))) => keep(&mut stderr, data),
+                Ok(Some(Event::Exited(status))) => {
+                    return setup::check(&stdout, &stderr, status).map_err(Stop::Engine);
+                }
+                Ok(Some(Event::StartFailed(message))) => {
+                    return Err(Stop::Engine(format!(
+                        "イメージのシェルを動かせない: {message}"
+                    )));
+                }
+                Ok(None) => timeout = None,
+                Err(error) => return Err(self.guest_failed(&error)),
+            }
+            self.wait_quietly(Some(session.as_fd()), timeout)?;
         }
     }
 

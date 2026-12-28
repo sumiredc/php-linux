@@ -16,6 +16,12 @@ use serde_json::{Value, json};
 
 pub const LIBRARY: &str = "libphp_linux_sandbox.so";
 pub const WORKER: &str = "php-linux-worker";
+pub const IMAGES: &str = "php-linux-images.json";
+
+/// 取得した基本イメージ。
+pub fn alpine() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images/out/alpine.erofs")
+}
 
 /// ビルドした `.so` と、ワーカーがあるディレクトリ。
 pub fn build_dir() -> PathBuf {
@@ -107,7 +113,12 @@ impl Library {
 
     /// 失敗するはずの `open` の、`status` と文言を返す。
     pub fn open_error(self) -> (String, String) {
-        let outcome = self.open(&json!({})).err().expect("open が成功した");
+        self.open_error_with(&json!({}))
+    }
+
+    /// ワーカーが残っていないことも確かめる。
+    pub fn open_error_with(self, config: &Value) -> (String, String) {
+        let outcome = self.open(config).err().expect("open が成功した");
         assert_eq!(children(), Vec::<i32>::new());
         outcome.error()
     }
@@ -147,9 +158,16 @@ impl Session {
         }
     }
 
-    /// root でシェルのスクリプトを実行する。
+    /// 既定のユーザーと作業ディレクトリで、シェルのスクリプトを実行する。
     pub fn sh(&self, script: &str, stdin: &[u8]) -> Outcome {
-        self.exec(&root(&["sh", "-c", script]), stdin)
+        self.exec(&command(&["sh", "-c", script]), stdin)
+    }
+
+    pub fn root_sh(&self, script: &str) -> Outcome {
+        self.exec(
+            &json!({"command": ["sh", "-c", script], "user": "root"}),
+            b"",
+        )
     }
 }
 
@@ -188,8 +206,8 @@ impl Outcome {
     }
 }
 
-pub fn root(command: &[&str]) -> Value {
-    json!({"command": command, "cwd": "/", "user": "root"})
+pub fn command(command: &[&str]) -> Value {
+    json!({"command": command})
 }
 
 /// このスレッドが起動し、まだ回収されていないプロセス。テストごとにスレッドが違うため、
@@ -210,7 +228,7 @@ pub fn only_child() -> i32 {
     }
 }
 
-/// `.so` の写しと、偽のワーカーを置いたディレクトリ。
+/// `.so` の写しを置いたディレクトリ。ワーカーとイメージは、テストが置く。
 pub struct Install(pub PathBuf);
 
 impl Install {
@@ -219,8 +237,25 @@ impl Install {
         let name = format!("{}-{}", process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         fs::create_dir(&dir).unwrap();
+        // 写さずにリンクすると、同じファイルとみなされ、先に読み込んだ場所が使われる
         fs::copy(build_dir().join(LIBRARY), dir.join(LIBRARY)).unwrap();
-        Self(dir)
+        fs::write(dir.join("image"), "偽のイメージ").unwrap();
+        let install = Self(dir);
+        install.write_images(&json!({"default": "alpine", "images": {"alpine": "image"}}));
+        install
+    }
+
+    /// 本物のワーカーと、`alpine` という名前の基本イメージを置く。
+    pub fn real() -> Self {
+        let install = Self::new();
+        // このプロセスで書くと、write_worker と同じ理由で、実行に失敗することがある
+        fs::hard_link(build_dir().join(WORKER), install.path(WORKER)).unwrap();
+        install.write_images(&json!({"default": "alpine", "images": {"alpine": alpine()}}));
+        install
+    }
+
+    pub fn write_images(&self, registry: &Value) {
+        fs::write(self.path(IMAGES), registry.to_string()).unwrap();
     }
 
     /// シェルスクリプトをワーカーにする。

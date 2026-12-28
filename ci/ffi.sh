@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# .so から本物のワーカーを動かすテスト。カーネル CI で動かす。先に kernel/build.sh を実行しておく。
+# .so から本物のワーカーを動かすテスト。カーネル CI で動かす。先に kernel/build.sh と images/fetch.sh を実行して
+# おく。
 set -euxo pipefail
 cd "$(dirname "$0")/.."
 
@@ -14,6 +15,13 @@ dir=$(cd "$dir" && pwd -P)
 ./install.sh "$dir/app"
 [[ $(sed -n 2p "$dir/app/php_linux_sandbox.ffi.h") == "#define FFI_LIB \"$dir/app/libphp_linux_sandbox.so\"" ]]
 [[ -x $dir/app/php-linux-worker && -f $dir/app/libphp_linux_sandbox.so ]]
+cmp images/out/alpine.erofs "$dir/app/alpine.erofs"
+[[ ! -L $dir/app/alpine.erofs && -s $dir/app/php-linux-images.json ]]
+# 登録したイメージは、置き直しても残る
+echo '{"default": "a", "images": {"a": "/a"}}' >"$dir/app/php-linux-images.json"
+./install.sh "$dir/app"
+grep -q '"/a"' "$dir/app/php-linux-images.json"
+[[ -z $(find "$dir/app" -name '.install.*') ]]
 
 # PHP が読めないパスは断る。リンク先と、末尾の改行も調べる
 for name in 'a b' 日本語 'a"b' $'a\n'; do

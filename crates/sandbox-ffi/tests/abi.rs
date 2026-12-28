@@ -8,11 +8,13 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, thread};
 
-use common::{Install, LIBRARY, Library, WORKER, build_dir, children, root, run_c_program};
+use common::{
+    IMAGES, Install, LIBRARY, Library, WORKER, build_dir, children, command, run_c_program,
+};
 use serde_json::json;
 
 /// 版の挨拶と、`Open` への応答
-const GREET: &str = r"printf 'phpl\001\000\000\000' >&3";
+const GREET: &str = r"printf 'phpl\002\000\000\000' >&3";
 const DONE: &str = r"printf '\201\000\000\000\000' >&3";
 /// 切断されるまで動き続ける
 const STAY: &str = "exec cat <&3 >/dev/null";
@@ -106,11 +108,99 @@ fn the_worker_is_found_next_to_the_real_library() {
 }
 
 #[test]
+fn images_are_chosen_by_registered_names() {
+    // 開いたイメージの中身を、理由として返すワーカー
+    let install = Install::with_script(&format!(
+        r#"{GREET}
+        message="{{\"engine\":{{\"message\":\"got $(cat <&4)\"}}}}"
+        printf "\\203\\$(printf %03o ${{#message}})\\000\\000\\000%s" "$message" >&3"#
+    ));
+    fs::create_dir(install.path("sub")).unwrap();
+    fs::write(install.path("sub/relative"), "relative").unwrap();
+    fs::write(install.path("absolute"), "absolute").unwrap();
+    install.write_images(&json!({
+        "default": "a",
+        "images": {
+            "a": "sub/relative",
+            "b-1.0": install.path("absolute"),
+            "missing": "sub/missing",
+            "directory": "sub",
+        },
+    }));
+    let library = install.load();
+    let open = |image| library.open_error_with(&json!({"image": image}));
+    let engine_error = |image, expected: &str| {
+        let (status, message) = open(image);
+        assert_eq!(status, "engine_error", "{message}");
+        assert!(message.contains(expected), "{message}");
+    };
+    engine_error(json!(null), "got relative");
+    engine_error(json!("a"), "got relative");
+    engine_error(json!("b-1.0"), "got absolute");
+    engine_error(json!("missing"), "sub/missing を開けない: No such file");
+    engine_error(json!("directory"), "通常のファイルではない");
+    let fifo = install.path("sub/missing");
+    assert!(Command::new("mkfifo").arg(fifo).status().unwrap().success());
+    engine_error(json!("missing"), "通常のファイルではない");
+
+    // 登録名の代わりに、実在するファイルのパスは使えない
+    let path = install.path("absolute");
+    for image in [
+        "",
+        "sub/relative",
+        "absolute",
+        "c",
+        "../a",
+        "A",
+        path.to_str().unwrap(),
+    ] {
+        let (status, message) = open(json!(image));
+        assert_eq!(status, "invalid_request", "{image:?}: {message}");
+    }
+}
+
+#[test]
+fn a_broken_image_registry_is_an_engine_error() {
+    let install = Install::with_script(STAY);
+    let library = install.load();
+    let refused = |expected: &str| {
+        let (status, message) = library.open_error_with(&json!({"image": "a"}));
+        assert_eq!(status, "engine_error", "{message}");
+        let path = install.path(IMAGES);
+        assert!(message.contains(path.to_str().unwrap()), "{message}");
+        assert!(message.contains(expected), "{message}");
+    };
+    for (registry, expected) in [
+        ("", "EOF"),
+        ("[]", "invalid"),
+        (r#"{"images": {"a": "image"}}"#, "missing field `default`"),
+        (r#"{"default": "a"}"#, "missing field `images`"),
+        (r#"{"default": "a", "images": {"a": 1}}"#, "invalid type"),
+        (
+            r#"{"default": "a", "images": {"a": "image"}, "x": 1}"#,
+            "unknown field",
+        ),
+        (r#"{"default": "b", "images": {"a": "image"}}"#, "default"),
+        (
+            r#"{"default": "a", "images": {"a": "image", "/b": "image"}}"#,
+            "/b",
+        ),
+    ] {
+        fs::write(install.path(IMAGES), registry).unwrap();
+        refused(expected);
+    }
+    fs::write(install.path(IMAGES), " ".repeat((1 << 20) + 1)).unwrap();
+    refused("超える");
+    fs::remove_file(install.path(IMAGES)).unwrap();
+    refused("No such file");
+}
+
+#[test]
 fn an_incompatible_worker_is_an_engine_error() {
-    let version_2 = format!(r"printf 'phpl\002\000\000\000' >&3; {STAY}");
-    engine_error(&version_2, "版が違う (.so は 1、ワーカーは 2)");
+    let version_3 = format!(r"printf 'phpl\003\000\000\000' >&3; {STAY}");
+    engine_error(&version_3, "版が違う (.so は 2、ワーカーは 3)");
     // 版の違いに気付いて、先に終わる
-    engine_error(r"printf 'phpl\002\000\000\000' >&3; exit 2", "ワーカーは 2");
+    engine_error(r"printf 'phpl\003\000\000\000' >&3; exit 2", "ワーカーは 3");
     let other = format!("echo 'HTTP/1.1 200 OK' >&3; {STAY}");
     engine_error(&other, "このプロトコルを話していない");
 }
@@ -152,11 +242,11 @@ fn a_worker_that_breaks_the_protocol_is_killed() {
     let install = opened(&format!("sleep 0.2; {DONE}; {STAY}"));
     let session = install.load().open(&json!({})).ok().unwrap();
     session
-        .exec(&root(&["a"]), b"")
+        .exec(&command(&["a"]), b"")
         .assert_dead("engine_error", "順序");
     assert_eq!(children(), Vec::<i32>::new());
     session
-        .exec(&root(&["a"]), b"")
+        .exec(&command(&["a"]), b"")
         .assert_dead("session_closed", "順序");
 }
 
@@ -178,7 +268,7 @@ fn a_worker_that_stops_reading_does_not_cause_a_busy_loop() {
         open(my $socket, '+<&=', 3) or die;
         sysread($socket, my $request, 36);
         shutdown($socket, 0) or die;
-        syswrite($socket, "phpl\1\0\0\0\x81\0\0\0\0");
+        syswrite($socket, "phpl\2\0\0\0\x81\0\0\0\0");
         sleep 1;
         syswrite($socket, "\x82\x0a\0\0\0{\"code\":0}");
         sleep 30;
@@ -186,7 +276,7 @@ fn a_worker_that_stops_reading_does_not_cause_a_busy_loop() {
     install.write_worker(script, "755");
     let session = install.load().open(&json!({})).ok().unwrap();
     let before = thread_cpu_time();
-    let outcome = session.exec(&root(&["a"]), &[0; 1000]);
+    let outcome = session.exec(&command(&["a"]), &[0; 1000]);
     let used = thread_cpu_time() - before;
     // 結果は受け取れるが、次の要求は送れない
     assert_eq!(outcome.meta["exit_code"], 0, "{outcome:?}");
@@ -212,11 +302,11 @@ fn a_worker_that_dies_during_exec_is_reported_once() {
     let install = opened(DIE);
     let session = install.load().open(&json!({})).ok().unwrap();
     // stdin が残っていても止まらない
-    let outcome = session.exec(&root(&["a"]), &vec![0; 4 << 20]);
+    let outcome = session.exec(&command(&["a"]), &vec![0; 4 << 20]);
     outcome.assert_dead("engine_error", "終了コード 7");
     assert_eq!(outcome.stdout, b"ab");
     assert_eq!(children(), Vec::<i32>::new());
-    let outcome = session.exec(&root(&["a"]), b"");
+    let outcome = session.exec(&command(&["a"]), b"");
     outcome.assert_dead("session_closed", "終了コード 7");
     assert_eq!(outcome.meta["error"]["code"], "worker_died");
 
@@ -237,8 +327,9 @@ fn the_worker_inherits_nothing_from_the_caller() {
         while read -r line; do
             case $line in Sig[BI]*) echo "$line" ;; esac
         done </proc/$$/status >signals
-        for fd in 0 1 2 3; do fds="$fds$(readlink /proc/$$/fd/$fd) "; done
+        for fd in 0 1 2 3 4; do fds="$fds$(readlink /proc/$$/fd/$fd) "; done
         echo "$fds" >fds
+        grep flags /proc/$$/fdinfo/4 >image-flags
         >ready; {STAY}"#
     );
     install.write_worker(&script, "755");
@@ -271,6 +362,11 @@ fn the_worker_inherits_nothing_from_the_caller() {
     let fds: Vec<_> = fds.split_whitespace().collect();
     assert_eq!(fds[..3], ["/dev/null"; 3]);
     assert!(fds[3].starts_with("socket:"), "{fds:?}");
+    let image = fs::canonicalize(install.path("image")).unwrap();
+    assert_eq!(Path::new(fds[4]), image);
+    let flags = read("image-flags");
+    let flags = i32::from_str_radix(flags.split_whitespace().nth(1).unwrap(), 8).unwrap();
+    assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY, "{flags:o}");
     // スクリプトなので、インタープリターとファイルのパスが並ぶ。それ以外の引数はない
     assert_eq!(read("cmdline").lines().count(), 2);
     drop(session);
@@ -283,11 +379,11 @@ fn endless_output_is_cut_off() {
         r"head -c 60 <&3 >/dev/null; while printf '\205\000\000\001\000' >&3 && head -c 65536 /dev/zero >&3; do :; done",
     );
     let session = install.load().open(&json!({})).ok().unwrap();
-    let outcome = session.exec(&root(&["a"]), b"");
+    let outcome = session.exec(&command(&["a"]), b"");
     outcome.assert_dead("output_limit", "8388608 バイト");
     assert_eq!((outcome.stdout.len(), outcome.stderr.len()), (0, 8 << 20));
     assert_eq!(children(), Vec::<i32>::new());
     session
-        .exec(&root(&["a"]), b"")
+        .exec(&command(&["a"]), b"")
         .assert_dead("session_closed", "8388608 バイト");
 }

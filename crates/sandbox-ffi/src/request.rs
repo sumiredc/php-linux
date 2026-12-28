@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use sandbox_proto::{Exec, Open};
 use serde_json::{Map, Value};
 
+use crate::images;
+
 type Result<T> = std::result::Result<T, String>;
 
 const MEMORY_MB: std::ops::RangeInclusive<u64> = 64..=2048;
@@ -28,13 +30,24 @@ const OPEN_LATER: &[&str] = &[
 ];
 const EXEC_LATER: &[&str] = &["timeout_ms", "output_limit_bytes"];
 
-pub(crate) fn open(json: &[u8]) -> Result<Open> {
+/// `sandbox_open` の設定。
+#[derive(Debug)]
+pub(crate) struct Config {
+    /// イメージの登録名。形だけを確かめてある。なければ既定のイメージ
+    pub(crate) image: Option<String>,
+    pub(crate) vm: Open,
+}
+
+pub(crate) fn open(json: &[u8]) -> Result<Config> {
     let mut fields = Fields::parse(json)?;
-    match fields.take("image") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(_)) => return Err("image の指定には、まだ対応していない".into()),
+    let image = match fields.take("image") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if images::is_name(&name) => Some(name),
+        Some(Value::String(_)) => {
+            return Err(format!("image が登録名ではない ({})", images::NAME_RULE));
+        }
         Some(_) => return Err("image が文字列ではない".into()),
-    }
+    };
     match fields.take("jit") {
         None | Some(Value::Bool(false)) => {}
         Some(Value::Bool(true)) => return Err("jit には、まだ対応していない".into()),
@@ -54,7 +67,10 @@ pub(crate) fn open(json: &[u8]) -> Result<Open> {
         },
     };
     fields.finish(OPEN_LATER)?;
-    Ok(Open { memory_limit_mb })
+    Ok(Config {
+        image,
+        vm: Open { memory_limit_mb },
+    })
 }
 
 pub(crate) fn exec(json: &[u8]) -> Result<Exec> {
@@ -192,7 +208,7 @@ mod tests {
     #[test]
     fn open_accepts_only_what_is_implemented() {
         let open = |value: Value| open(value.to_string().as_bytes());
-        let memory = |value: Value| open(value).unwrap().memory_limit_mb;
+        let memory = |value: Value| open(value).unwrap().vm.memory_limit_mb;
         assert_eq!(memory(json!({})), 128);
         assert_eq!(memory(json!({"image": null, "jit": false})), 128);
         assert_eq!(memory(json!({"memory_limit_mb": 64})), 64);
@@ -208,7 +224,12 @@ mod tests {
         ] {
             refused(open(json!({"memory_limit_mb": value})), "memory_limit_mb");
         }
-        refused(open(json!({"image": "python"})), "image の指定には、まだ");
+        let image = |value: Value| open(json!({"image": value})).unwrap().image;
+        assert_eq!(image(json!(null)), None);
+        assert_eq!(image(json!("python3.13")).as_deref(), Some("python3.13"));
+        for name in ["", "/secret", "../secret", "secret/a", "secret\0"] {
+            refused(open(json!({"image": name})), "image が登録名");
+        }
         refused(open(json!({"image": 1})), "image が文字列");
         refused(open(json!({"jit": true})), "jit には、まだ");
         refused(open(json!({"jit": 0})), "jit が真偽値");

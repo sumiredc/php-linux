@@ -1,9 +1,11 @@
 use std::time::Instant;
 
-use sandbox_proto::{Exec, Exit, Failure, Open, Reply, Request};
+use sandbox_proto::{Exec, Exit, Failure, Reply, Request};
 
+use crate::images;
+use crate::request::Config;
 use crate::result::{Outcome, Status};
-use crate::worker::{Input, Lost, Worker};
+use crate::worker::{self, Input, Lost, Worker};
 
 /// stdout と stderr の合計の上限。`output_limit_bytes` (#17) の既定値と同じ。止まらない出力で、
 /// PHP のメモリを使い切らせないため、指定できるようになるまでも固定で設ける。
@@ -19,16 +21,14 @@ enum State {
 }
 
 impl Session {
-    pub(crate) fn open(config: &Open) -> Result<(Self, Outcome), Outcome> {
+    pub(crate) fn open(config: &Config) -> Result<(Self, Outcome), Outcome> {
         let start = Instant::now();
         match boot(config) {
             Ok(worker) => Ok((
                 Self(State::Open(worker)),
                 Outcome::ok().took(start.elapsed()),
             )),
-            Err(message) => {
-                Err(Outcome::failure(Status::EngineError, message).took(start.elapsed()))
-            }
+            Err(outcome) => Err(outcome.took(start.elapsed())),
         }
     }
 
@@ -102,17 +102,21 @@ impl Session {
     }
 }
 
-fn boot(config: &Open) -> Result<Worker, String> {
-    let mut worker = Worker::spawn()?;
-    let ready = worker.send(&Request::Open(config.clone())).and_then(|()| {
-        match worker.next(&mut Input::none())? {
+fn boot(config: &Config) -> Result<Worker, Outcome> {
+    let engine_error = |message| Outcome::failure(Status::EngineError, message);
+    let dir = worker::directory().map_err(engine_error)?;
+    let image = images::open(&dir, config.image.as_deref())?;
+    let mut worker = Worker::spawn(&dir, image).map_err(engine_error)?;
+    let request = Request::Open(config.vm.clone());
+    let ready = worker
+        .send(&request)
+        .and_then(|()| match worker.next(&mut Input::none())? {
             Reply::Done => Ok(()),
             _ => Err(Lost::unexpected()),
-        }
-    });
+        });
     match ready {
         Ok(()) => Ok(worker),
-        Err(lost) => Err(worker.explain(lost)),
+        Err(lost) => Err(engine_error(worker.explain(lost))),
     }
 }
 

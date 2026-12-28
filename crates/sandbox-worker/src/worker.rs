@@ -4,7 +4,7 @@
 //!
 //! # スレッド
 //!
-//! - メインスレッド: VM。`Open` を待ち、メモリを確保してからカーネルを動かす
+//! - メインスレッド: VM。`Open` を待ち、イメージを検査し、メモリを確保してからカーネルを動かす
 //! - `control`: 通信路。切断、VM の停止、ゲストの出力を 1 つの `poll` で待つ。ゲストが何をして
 //!   いても動き続け、切断されたらプロセスごと終了する
 //!
@@ -14,19 +14,27 @@
 //! どのスレッドも、[`terminate`] でプロセス全体を直ちに終わらせられる。他のスレッドの終了は
 //! 待たない。
 //!
+//! # ファイル
+//!
+//! ワーカーはファイルを開かない。イメージは、`.so` が読み取り専用で開いた fd を受け取り、検査だけを
+//! ここで行う。使えないイメージは [`Failure::Engine`](sandbox_proto::Failure::Engine) で伝える。
+//!
 //! # 出力
 //!
 //! ワーカーの stdout と stderr には、ゲストが決められる物を書かない。コンソールとパニックの
 //! 文言は、[`Failure::Engine`](sandbox_proto::Failure::Engine) にだけ入れる。
 
 mod control;
+mod setup;
 
+use std::fs::File;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::{io, mem, panic, ptr, thread};
 
-use sandbox_proto::{WORKER_FD, exit_status};
+use sandbox_proto::{IMAGE_FD, WORKER_FD, exit_status};
 
+use crate::block::Image;
 use crate::event::Event;
 use crate::handle::Handle;
 use crate::log::log;
@@ -44,7 +52,7 @@ struct VmEnd {
 pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
     exit_on_panic();
     unblock_signals();
-    let (socket, handle, end) = match prepare() {
+    let (socket, image, handle, end) = match prepare() {
         Ok(prepared) => prepared,
         Err(error) => {
             log(&format!("php-linux-worker を起動できない: {error}\n"));
@@ -59,16 +67,21 @@ pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
         .spawn(move || terminate(control.run()))
         .expect("スレッドを作れない");
 
-    let config = Config {
-        memory_mb: memory_mb.recv().expect("control はプロセスの終了まで残る"),
-        cmdline: cmdline.to_vec(),
-        initrd: initrd.to_vec(),
-        // イメージは #14 で受け取る。それまでは root の基本シェルで動く
-        image: None,
-    };
-    let reason = match Vm::new(config, handle).and_then(Vm::run) {
-        Ok(exit) => describe(exit),
-        Err(error) => format!("VM を動かせない: {error}"),
+    let memory_mb = memory_mb.recv().expect("control はプロセスの終了まで残る");
+    let reason = match Image::new(image) {
+        Ok(image) => {
+            let config = Config {
+                memory_mb,
+                cmdline: cmdline.to_vec(),
+                initrd: initrd.to_vec(),
+                image: Some(image),
+            };
+            match Vm::new(config, handle).and_then(Vm::run) {
+                Ok(exit) => describe(exit),
+                Err(error) => format!("VM を動かせない: {error}"),
+            }
+        }
+        Err(error) => error.to_string(),
     };
     let _ = end.reason.set(reason); // 書くのはここだけ
     end.event.set();
@@ -89,13 +102,15 @@ fn unblock_signals() {
     }
 }
 
-fn prepare() -> io::Result<(OwnedFd, Handle, Arc<VmEnd>)> {
+fn prepare() -> io::Result<(OwnedFd, File, Handle, Arc<VmEnd>)> {
+    // 渡されていない番号を自分で使ってしまわないように、他の fd を開く前に引き取る
     let socket = inherited_socket(WORKER_FD)?;
+    let image = inherited_image(IMAGE_FD)?;
     let end = VmEnd {
         reason: OnceLock::new(),
         event: Event::new()?,
     };
-    Ok((socket, Handle::new()?, Arc::new(end)))
+    Ok((socket, image, Handle::new()?, Arc::new(end)))
 }
 
 /// 起動時に渡された fd を引き取る。
@@ -128,6 +143,24 @@ fn inherited_socket(fd: i32) -> io::Result<OwnedFd> {
         ))),
         Err(error) => Err(io::Error::other(format!(
             "fd {fd} をソケットとして使えない: {error}"
+        ))),
+    }
+}
+
+/// 起動時に渡されたイメージを引き取る。中身は [`Image::new`] で検査する。
+fn inherited_image(fd: i32) -> io::Result<File> {
+    // SAFETY: fd が開いていなければエラーになるだけ
+    match unsafe { libc::fcntl(fd, libc::F_GETFL) } {
+        -1 => Err(io::Error::other(format!(
+            "fd {fd} をイメージとして使えない: {}",
+            io::Error::last_os_error()
+        ))),
+        // SAFETY: 開いていることを確かめた。このプロセスで他に使う者はいない
+        flags if flags & libc::O_ACCMODE == libc::O_RDONLY => {
+            Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+        }
+        _ => Err(io::Error::other(format!(
+            "fd {fd} のイメージが、読み取り専用で開かれていない"
         ))),
     }
 }
