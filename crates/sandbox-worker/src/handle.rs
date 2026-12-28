@@ -1,11 +1,11 @@
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::ptr;
+use std::io;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+use crate::event::Event;
+use crate::vsock::Vsock;
 
 const CONSOLE_TAIL: usize = 64 * 1024;
 
@@ -14,6 +14,7 @@ const CONSOLE_TAIL: usize = 64 * 1024;
 #[repr(u32)]
 pub enum Irq {
     Console = 1,
+    Vsock = 6,
 }
 
 /// 動いている VM に、別のスレッドから触るための物。複製は同じ VM を指す。
@@ -27,9 +28,10 @@ struct Shared {
     /// まだカーネルに渡していない割り込み。カーネルは割り込みのワードをアトミックに
     /// 扱わないため、別のスレッドからは直接書かず、VM のスレッドが移す
     irqs: AtomicU32,
-    /// 待機中の VM を起こす eventfd
-    wake: File,
+    /// 待機中の VM を起こす
+    wake: Event,
     console: Mutex<Console>,
+    vsock: Mutex<Vsock>,
     tasks: AtomicUsize,
     peak_tasks: AtomicUsize,
 }
@@ -41,19 +43,14 @@ struct Console {
 
 impl Handle {
     pub fn new() -> io::Result<Self> {
-        // SAFETY: 引数に条件はない
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
         Ok(Self(Arc::new(Shared {
             irqs: AtomicU32::new(0),
-            // SAFETY: 今作った fd で、他に持つ者はいない
-            wake: unsafe { File::from_raw_fd(fd) },
+            wake: Event::new()?,
             console: Mutex::new(Console {
                 input: VecDeque::new(),
                 output: Tail::new(CONSOLE_TAIL),
             }),
+            vsock: Mutex::new(Vsock::new()),
             tasks: AtomicUsize::new(0),
             peak_tasks: AtomicUsize::new(0),
         })))
@@ -64,8 +61,7 @@ impl Handle {
     /// 計算中のゲストには、次にカーネルが時計を読むとき (数ミリ秒ごと) に届く。
     pub fn raise_irq(&self, irq: Irq) {
         self.0.irqs.fetch_or(1 << irq as u32, Ordering::Release);
-        // 失敗するのは、書いた回数が上限に達していて、既に起きる状態のときだけ
-        let _ = (&self.0.wake).write(&1_u64.to_ne_bytes());
+        self.0.wake.set();
     }
 
     /// カーネルのコンソールに入力する。
@@ -106,24 +102,9 @@ impl Handle {
     /// 割り込みが届くか、`timeout` が経つまで待つ。`None` なら期限はない。
     /// 何もなくても戻ることがある。戻ったら [`take_irqs`](Self::take_irqs) を呼び直す。
     pub(crate) fn wait(&self, timeout: Option<Duration>) {
-        let timeout = timeout.map(|timeout| libc::timespec {
-            tv_sec: timeout.as_secs().try_into().unwrap_or(libc::time_t::MAX),
-            tv_nsec: timeout.subsec_nanos().into(),
-        });
-        let mut fd = libc::pollfd {
-            fd: self.0.wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let timeout = timeout.as_ref().map_or(ptr::null(), ptr::from_ref);
-        // SAFETY: どのポインタも、呼び出しの間は有効。シグナルマスクは変えない
-        if unsafe { libc::ppoll(&mut fd, 1, timeout, ptr::null()) } < 0 {
-            let error = io::Error::last_os_error();
-            assert_eq!(error.kind(), io::ErrorKind::Interrupted, "ppoll: {error}");
-        }
-        // 割り込みを取り出す前に空にする。逆だと、その間に届いた知らせを消してしまう
-        if fd.revents != 0 {
-            let _ = (&self.0.wake).read(&mut [0; 8]);
+        // 割り込みを取り出す前に下ろす。逆だと、その間に届いた知らせを消してしまう
+        if self.0.wake.wait(timeout) {
+            self.0.wake.clear();
         }
     }
 
@@ -143,6 +124,10 @@ impl Handle {
 
     fn console(&self) -> MutexGuard<'_, Console> {
         self.0.console.lock().unwrap()
+    }
+
+    pub(crate) fn vsock(&self) -> MutexGuard<'_, Vsock> {
+        self.0.vsock.lock().unwrap()
     }
 }
 

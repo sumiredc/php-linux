@@ -1,5 +1,5 @@
-src/vm.rs と src/wasi.rs は、go-linux (https://github.com/goccy/go-linux) の internal/kernel を
-手本にした。次はそのライセンス。
+src/vm.rs と src/wasi.rs は go-linux (https://github.com/goccy/go-linux) の internal/kernel を、
+src/vsock.rs と src/vsock/ は internal/vsock を手本にした。次はそのライセンス。
 
 MIT License
 

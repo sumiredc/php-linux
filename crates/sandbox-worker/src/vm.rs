@@ -96,6 +96,11 @@ impl Vm {
     ///
     /// `handle` は、この VM のためだけに作った物を渡す。
     pub fn new(config: Config, handle: Handle) -> io::Result<Self> {
+        let shared = handle.clone();
+        Self::create(config, handle).inspect_err(|_| shared.vsock().close())
+    }
+
+    fn create(config: Config, handle: Handle) -> io::Result<Self> {
         // SAFETY: 引数に条件はない
         check_page_size(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
         let pages = u64::from(config.memory_mb) * (1024 * 1024 / WASM_PAGE_SIZE);
@@ -244,6 +249,13 @@ impl Host {
             self.memory.write_u32(address, pending).unwrap();
         }
         pending != 0
+    }
+}
+
+/// VM がどのように終わっても、vsock で待っているスレッドを起こす。
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.handle.vsock().close();
     }
 }
 

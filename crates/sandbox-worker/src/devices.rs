@@ -53,7 +53,6 @@ probes_without_a_device! {
     w2c_unkernel_wasm_driver_sound_init -> u64;
     w2c_unkernel_wasm_driver_usb_init -> u32;
     w2c_unkernel_wasm_driver_virtio_init -> u32;
-    w2c_unkernel_wasm_driver_vsock_init -> u32;
 }
 
 macro_rules! absent_functions {
@@ -119,9 +118,5 @@ absent_functions! {
     w2c_unkernel_wasm_driver_virtio_queue_set
     w2c_unkernel_wasm_driver_virtio_set_features
     w2c_unkernel_wasm_driver_virtio_status
-    w2c_unkernel_wasm_driver_vsock_keep
-    w2c_unkernel_wasm_driver_vsock_recv
-    w2c_unkernel_wasm_driver_vsock_rx_len
-    w2c_unkernel_wasm_driver_vsock_send
     w2c_unkernel_wasm_snapshot_point
 }
