@@ -1,19 +1,38 @@
 #!/usr/bin/env bash
-# 軽量 CI と同じ検査を Docker (Linux) の中で動かす。
+# CI と同じ検査を Docker (Linux) の中で動かす。
+#   ci/local.sh         軽量 CI
+#   ci/local.sh kernel  カーネル CI。kernel/out がないか古ければビルドする
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-version=$(sed -nE 's/^channel = "(.*)"$/\1/p' rust-toolchain.toml)
-image=php-linux-ci:rust-$version
+in_rust_container() { # シェルのコマンド
+  local version image
+  version=$(sed -nE 's/^channel = "(.*)"$/\1/p' rust-toolchain.toml)
+  image=php-linux-ci:rust-$version
+  docker build --quiet --tag "$image" --build-arg "RUST_VERSION=$version" - <ci/Dockerfile
 
-docker build --quiet --tag "$image" --build-arg "RUST_VERSION=$version" - <ci/Dockerfile
+  # CI と同じく毎回まっさらな状態からビルドする。ホストの target/ とも混ざらない
+  docker run --rm --init \
+    --user "$(id -u):$(id -g)" \
+    --volume "$PWD:/work" --workdir /work \
+    --env CARGO_TARGET_DIR=/tmp/target \
+    --env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
+    "$image" sh -ec "$1"
+}
 
-# CI と同じく毎回まっさらな状態からビルドする。ホストの target/ とも混ざらない
-docker run --rm --init \
-  --user "$(id -u):$(id -g)" \
-  --volume "$PWD:/work" --workdir /work \
-  --env CARGO_TARGET_DIR=/tmp/target \
-  --env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
-  "$image" sh -ec 'ci/selftest.sh; ci/rust.sh'
-
-ci/php-docker.sh
+case ${1-light} in
+  light)
+    in_rust_container 'ci/selftest.sh; ci/rust.sh'
+    ci/php-docker.sh
+    ;;
+  # ci/kernel.sh と同じ順番。道具が違うため、2 つのコンテナに分ける
+  kernel)
+    kernel/build.sh
+    kernel/build.sh check
+    in_rust_container ci/worker.sh
+    ;;
+  *)
+    sed -n '2,4s/^# //p' "$0" >&2
+    exit 2
+    ;;
+esac
