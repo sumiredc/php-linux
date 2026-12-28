@@ -63,7 +63,7 @@ PHP アプリケーションから、隔離された使い捨ての Linux VM を
 
 `unkernel.wasm` は Linux と BusyBox を含む GPL-2.0-only で、変換後のコードも同じ扱いになる。
 
-- **ワーカー**: GPL-2.0-only。配布時は対応ソースの提供が必要。Apache-2.0 のみの crate は GPL-2.0 と両立しないため使わない（MIT とのデュアルは可）。wasm2c 付属のランタイム (`wasm-rt-*`) も Apache-2.0 のため組み込まず、メモリ、テーブル、trap の処理は Rust で自作する。
+- **ワーカー**: GPL-2.0-only。配布時は対応ソースの提供が必要。Apache-2.0 のみの crate は GPL-2.0 と両立しないため使わない（MIT とのデュアルは可）。wasm2c 付属のランタイム (`wasm-rt*`、ヘッダーを含む) も Apache-2.0 のため組み込まず、メモリ、テーブル、trap の処理は Rust で自作する。
 - **`.so` と PHP パッケージ**: MIT を想定。プロセスを分けることで GPL 部分との境界が明確になる。
 - **公開方針（決定）**: 最初は public リポジトリでソースだけを公開し、ビルド済みバイナリは配らない。カーネルはビルド時に取得し、リポジトリに含めない。バイナリを配る場合は、事前に専門家の確認を取る（生成された C に残る wasm2c のテンプレート部分の扱いを含む）。
 
@@ -197,7 +197,7 @@ void sandbox_result_free(sandbox_result*);       /* NULL 可 */
 
 - バイト列も `char*` + 長さで受け渡す。PHP の FFI は、文字列を `uint8_t*` に直接渡せないため。長さ 0 のときも、返るポインタは NULL にしない。
 - `sandbox_close` はワーカーを終了させ、回収まで待って戻る。`close` 後のポインタの使用は未定義で、PHP 側で防ぐ。`sandbox_exec` とファイル操作は、`session` が NULL なら `invalid_request` を返す。
-- C ヘッダーは `cbindgen` で生成する。FFI はプリプロセッサに対応しないため、指令を含まない FFI 用ヘッダーも別に生成し、両者の一致を CI で確認する。
+- C ヘッダーは `cbindgen` で生成する。FFI はプリプロセッサに対応しないため、先頭の `FFI_SCOPE` と `FFI_LIB` 以外の指令を含まない FFI 用ヘッダーも別に生成し、両者の一致を CI で確認する。
 - 公開関数は全て `catch_unwind` で包み、panic を `engine_error` に変換する。panic が PHP 側へ伝わらないようにするため、`panic = "abort"` は使わない。
 - `.so` が確保したメモリは、必ず `.so` の解放関数で解放する。
 
@@ -417,7 +417,7 @@ images/             erofs イメージの作成手順
 | 巨大な出力 | `output_limit` |
 | ワーカーの強制終了 | `engine_error`、次の呼び出しは `session_closed` |
 
-- **完了条件（権限）**: ワーカーの `/proc/<pid>/environ` と `/proc/<pid>/fd` に余分なものがない。許可していないシステムコールで停止する。
+- **完了条件（権限）**: ワーカーの `/proc/<pid>/environ` と `/proc/<pid>/fd` に余分なものがない（`PR_SET_DUMPABLE=0` のため、テストでは特権で読む）。許可していないシステムコールで停止する。
 - **完了条件（API）**: 未知のフィールド、未登録のイメージ、clone / serialize、fork 後の使用、`close()` 後の使用が、全て仕様どおりのエラーになる。
 - **完了条件（破棄漏れ）**: `close()` の呼び忘れ、例外、致命的エラー、`exit()`、PHP の SIGKILL の全てで、ワーカーが残らない。対策 1〜4 を無効にしても、期限で終了する。
 
