@@ -17,6 +17,8 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 //!
+//! 実行ファイル `php-linux-worker` の中身は [`worker`] にある。
+//!
 //! ゲストのプログラムとは [`Handle::connect`] の vsock で通信し、コマンドは [`session`] で実行する。
 //!
 //! 下の層は、`kernel/include/wasm-rt.h` が求めるランタイム (線形メモリ、関数テーブル、trap) と、
@@ -47,6 +49,7 @@ mod trap;
 mod vm;
 mod vsock;
 mod wasi;
+pub mod worker;
 
 pub use handle::{Handle, Irq};
 #[doc(hidden)]

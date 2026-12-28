@@ -199,10 +199,12 @@ impl Host {
                 let size = chunk.len().min((len - done) as usize);
                 let address = u64::from(address) + u64::from(done);
                 self.memory.read(address, &mut chunk[..size])?;
+                // stderr に出るのはパニックの文言だけで、同じ物がコンソールにも出る
                 if fd == STDERR {
                     self.wasi.panic_text.borrow_mut().push(&chunk[..size]);
+                } else {
+                    self.handle.push_output(&chunk[..size]);
                 }
-                self.handle.push_output(&chunk[..size]);
                 done += size as u32;
             }
         }
@@ -575,7 +577,7 @@ mod tests {
         host.fd_write(STDOUT, 0, 2, 16).unwrap();
         assert_eq!(host.memory.read_u32(16_u32), Ok(5));
         host.fd_write(STDERR, 0, 1, 16).unwrap();
-        assert_eq!(host.handle.console_tail(), b"hellohe");
+        assert_eq!(host.handle.console_tail(), b"hello");
         assert_eq!(host.wasi.panic_text(), "he");
         assert_eq!(host.fd_write(STDIN, 0, 1, 16), Err(Errno::Badf));
 
@@ -659,12 +661,12 @@ mod tests {
         host.clock_time_get(1, 0).unwrap();
         host.set_irq_word(WORD.into());
         put(&host, WORD, &[1 << 6]);
-        assert_eq!(poll(&host, u64::MAX), []);
+        assert!(poll(&host, u64::MAX).is_empty());
         assert_eq!(host.memory.read_u32(WORD), Ok(1 << 6 | 1 << 1));
 
         // カーネルが処理していない割り込みがあれば待たない
         put(&host, WORD, &[1 << 6]);
-        assert_eq!(poll(&host, u64::MAX), []);
+        assert!(poll(&host, u64::MAX).is_empty());
 
         // 計算中のゲストには、時計を読むときに届く
         put(&host, WORD, &[0]);
