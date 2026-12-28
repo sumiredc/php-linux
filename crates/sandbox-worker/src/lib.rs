@@ -17,7 +17,7 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 //!
-//! ゲストのプログラムとは [`Handle::connect`] の vsock で通信する。
+//! ゲストのプログラムとは [`Handle::connect`] の vsock で通信し、コマンドは [`session`] で実行する。
 //!
 //! 下の層は、`kernel/include/wasm-rt.h` が求めるランタイム (線形メモリ、関数テーブル、trap) と、
 //! 変換後の C を動かすガードページ付きのスタック ([`Task`])。カーネルのタスク 1 つを
@@ -40,6 +40,7 @@ mod handle;
 mod host;
 mod mapping;
 mod memory;
+pub mod session;
 mod table;
 mod task;
 mod trap;
