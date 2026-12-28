@@ -36,7 +36,7 @@ printf '%s\n' "${template%%@FFI_LIB@*}$dest/$library${template#*@FFI_LIB@}" >"$n
 chmod 644 "$new/$header"
 # リンクではなく写す。images/out/ を消しても、置いた先だけを別の場所やコンテナに移しても使えるようにするため
 install -m 644 "$image" "$new/"
-if [[ ! -e $dest/$images ]]; then
+if [[ ! -e $dest/$images && ! -L $dest/$images ]]; then
   printf '%s\n' '{' '  "default": "alpine",' '  "images": {' '    "alpine": "alpine.erofs"' '  }' '}' >"$new/$images"
   chmod 644 "$new/$images"
 fi

@@ -257,6 +257,9 @@ pub struct Install(pub PathBuf);
 
 impl Install {
     pub fn new() -> Self {
+        // open などが戻らなくなっても、CI の期限まで待たせずに失敗させる
+        // SAFETY: 引数に条件はない
+        unsafe { libc::alarm(120) };
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let name = format!("{}-{}", process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
