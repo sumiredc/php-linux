@@ -21,7 +21,7 @@ ci/php-docker.sh composer update       # PHP の開発用パッケージの更�
 
 Rust の版は `rust-toolchain.toml` で固定している。PHP は対応する最も低い版 (8.3) で検査する。
 
-`.so` とワーカーは Linux 5.4 以上で動く。`cargo build --release` の後に `./install.sh <ディレクトリ>` を実行すると、`.so`、ワーカー、`.so` の絶対パスを埋め込んだ FFI 用ヘッダーを置く。
+`.so` とワーカーは Linux 5.4 以上で動く。`cargo build --release` の後に `./install.sh <ディレクトリ>` を実行すると、`.so`、ワーカー、`.so` の絶対パスを埋め込んだ FFI 用ヘッダーを置く。PHP の FFI の制約により、置く場所のパスには、空白と `"` を除く、表示できる ASCII だけを使える。
 
 `composer.json` は、Composer がこのリポジトリをそのままパッケージとして読めるように、ルートに置く (VCS リポジトリはルートの `composer.json` しか読まない)。`composer.lock` は開発と CI で使うツールの版を揃えるためのもので、利用側には影響しない。
 

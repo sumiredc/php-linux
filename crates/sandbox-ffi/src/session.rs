@@ -32,6 +32,11 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn closed(reason: &str) -> Self {
+        Self(State::Closed(reason.into()))
+    }
+
     /// この呼び出し元が、まだ使えるか。
     pub(crate) fn is_alive(&self) -> bool {
         matches!(&self.0, State::Open(worker) if !worker.is_forked())
