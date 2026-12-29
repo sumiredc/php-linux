@@ -19,6 +19,14 @@ const REGISTERS: [Gpr; 16] = [
 const WIDTHS: [Width; 2] = [W32, W64];
 const XMMS: [Xmm; 3] = [Xmm0, Xmm1, Xmm2];
 const PRECISIONS: [Precision; 2] = [Single, Double];
+const SHUFFLES: [ShuffleOp; 6] = [
+    ShuffleOp::InterleaveBytes,
+    ShuffleOp::InterleaveWords,
+    ShuffleOp::InterleaveDoublewords,
+    ShuffleOp::JoinLow,
+    ShuffleOp::JoinHigh,
+    ShuffleOp::Bytes,
+];
 const ALU: [AluOp; 8] = [Add, Or, Adc, Sbb, And, Sub, Xor, Cmp];
 const SHIFTS: [ShiftOp; 5] = [
     ShiftOp::RotateLeft,
@@ -222,6 +230,9 @@ fn float_forms(visit: &mut impl FnMut(Inst)) {
     for (dst, src) in XMMS.into_iter().flat_map(|dst| XMMS.map(|src| (dst, src))) {
         visit(HalfToSingle { dst, src });
         visit(SingleToHalf { dst, src });
+        for op in SHUFFLES {
+            visit(Shuffle { op, dst, src });
+        }
         for precision in PRECISIONS {
             for op in [
                 FloatOp::Add,
@@ -891,6 +902,7 @@ fn float_encodings_match_another_assembler() {
         a,
         b,
     };
+    let shuffle = |op, dst, src| Shuffle { op, dst, src };
     let round = |precision, to, inexact, dst, src| RoundFloat {
         precision,
         to,
@@ -1039,6 +1051,36 @@ fn float_encodings_match_another_assembler() {
             },
             "c4e3791dc804",
             "vcvtps2ph xmm0, xmm1, 4",
+        ),
+        (
+            shuffle(ShuffleOp::InterleaveBytes, Xmm0, Xmm1),
+            "660f60c1",
+            "punpcklbw xmm0, xmm1",
+        ),
+        (
+            shuffle(ShuffleOp::InterleaveWords, Xmm2, Xmm0),
+            "660f61d0",
+            "punpcklwd xmm2, xmm0",
+        ),
+        (
+            shuffle(ShuffleOp::InterleaveDoublewords, Xmm1, Xmm2),
+            "660f62ca",
+            "punpckldq xmm1, xmm2",
+        ),
+        (
+            shuffle(ShuffleOp::JoinLow, Xmm0, Xmm2),
+            "660f6cc2",
+            "punpcklqdq xmm0, xmm2",
+        ),
+        (
+            shuffle(ShuffleOp::JoinHigh, Xmm1, Xmm1),
+            "660f6dc9",
+            "punpckhqdq xmm1, xmm1",
+        ),
+        (
+            shuffle(ShuffleOp::Bytes, Xmm2, Xmm1),
+            "660f3800d1",
+            "pshufb xmm2, xmm1",
         ),
     ] {
         assert_eq!(bytes(inst), from_hex(hex), "{text}");
@@ -1251,6 +1293,22 @@ fn other_encodings_are_refused() {
         ("0faed8", "stmxcsr のレジスタ"),
         ("660fd60439", "movq [rcx + rdi], xmm0"),
         ("0fae0439", "fxsave [rcx + rdi]"),
+        // 並べ替え
+        ("660f600439", "punpcklbw xmm0, [rcx + rdi]"),
+        ("660f6c00", "punpcklqdq xmm0, [rax]"),
+        ("660f380000", "pshufb xmm0, [rax]"),
+        ("0f60c1", "punpcklbw mm0, mm1"),
+        ("0f3800c1", "pshufb mm0, mm1"),
+        ("660f68c1", "punpckhbw xmm0, xmm1"),
+        ("660f67c1", "packuswb xmm0, xmm1"),
+        ("660f70c100", "pshufd xmm0, xmm1, 0"),
+        ("660f3801c1", "phaddw xmm0, xmm1"),
+        ("660f6cc3", "punpcklqdq xmm0, xmm3"),
+        ("66440f3800c0", "pshufb xmm8, xmm0"),
+        ("66480f60c1", "punpcklbw の REX.W"),
+        ("66480f3800c1", "pshufb の REX.W"),
+        ("f30f60c1", "punpcklbw の F3"),
+        ("c4e27900c1", "vpshufb xmm0, xmm0, xmm1"),
         // STLR には使わない
         ("87040f", "xchg [rdi + rcx], eax"),
         ("4887040f", "xchg [rdi + rcx], rax"),
@@ -1582,6 +1640,7 @@ fn effects_match_the_processor() {
         (IntegerToFloat { precision: Double, dst: Xmm0, src: Rcx }, "rcx", "", None, "", "------"),
         (HalfToSingle { dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
         (SingleToHalf { dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
+        (Shuffle { op: ShuffleOp::Bytes, dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
         (StoreControl { mem: at }, "", "", Some((Write, B4)), "", "------"),
         (Jump { relative: 0 }, "", "", None, "", "------"),
         (Breakpoint, "", "", None, "", "------"),
@@ -1664,6 +1723,7 @@ fn xmm_effects_include_the_kept_parts() {
             HalfToSingle { dst, src } | SingleToHalf { dst, src } => (vec![src], Some(dst)),
             IntegerToFloat { dst, .. } => (vec![dst], Some(dst)),
             Float { dst, src, .. }
+            | Shuffle { dst, src, .. }
             | ConvertFloat { dst, src, .. }
             | RoundFloat { dst, src, .. } => (vec![dst, src], Some(dst)),
             MultiplyAdd { dst, a, b, .. } => (vec![dst, a, b], Some(dst)),

@@ -4,9 +4,10 @@ use super::flags::test_of;
 use super::float::{fp_flags, mxcsr};
 use super::*;
 use crate::insn::{
-    Access, AccessOp, AddressMode, AtomicOp, BinaryOp, BitfieldOp, Data, DataRegisters,
-    ExclusiveOp, Extend as GuestExtend, Float, Format, IntegerRegister, LogicOp, Operand, Place,
-    Rounding, Shift, SignOp, UnaryOp as Bits,
+    Access, AccessOp, AddressMode, Advance, AtomicOp, BinaryOp, BitfieldOp, Data, DataRegisters,
+    Element, ElementSource, ExclusiveOp, Extend as GuestExtend, Float, Format, IntegerRegister,
+    LogicOp, Operand, PermuteOp, Place, Rounding, Shape, Shift, SignOp, Structure, UnaryOp as Bits,
+    Vector, VectorLogic,
 };
 use crate::x86::decode::decode;
 
@@ -91,7 +92,7 @@ pub fn with_side_exit(
 }
 
 /// 変換できる命令の形の数。[`any`] の番号
-const FORMS: usize = 58;
+const FORMS: usize = 70;
 
 const ATOMICS: [AtomicOp; 9] = [
     AtomicOp::Add,
@@ -389,6 +390,36 @@ fn any(form: usize, below: &mut dyn FnMut(usize) -> usize) -> Insn {
             let register = [SystemRegister::Fpcr, SystemRegister::Fpsr][below(2)];
             return Insn::WriteSystem { rt: rn, register };
         }
+        57..67 => return Insn::Vector(any_vector(form - 57, sf, sub, (rd, rn), below)),
+        67..69 => {
+            let size = below(4) as u8;
+            let count = 1 + below(4) as u8;
+            let (shape, size) = match (form, link) {
+                (67, false) => (Shape::Whole { q: sf }, size),
+                (67, true) if count > 1 => (Shape::Interleaved { q: sf || size == 3 }, size),
+                (68, false) => (
+                    Shape::One {
+                        index: below(16 >> size) as u8,
+                    },
+                    size,
+                ),
+                _ => (Shape::Replicate { q: sf }, size),
+            };
+            return Insn::Structure(Structure {
+                load: sub || matches!(shape, Shape::Replicate { .. }),
+                shape,
+                size,
+                first: below(32) as u8,
+                count,
+                base: from,
+                advance: match below(3) {
+                    0 => None,
+                    1 => Some(Advance::Bytes),
+                    _ if rm == Reg::Zr => Some(Advance::Bytes),
+                    _ => Some(Advance::Register(rm)),
+                },
+            });
+        }
         38 => Data::Crc32 {
             castagnoli: sub,
             size: below(4) as u8,
@@ -453,6 +484,108 @@ fn any(form: usize, below: &mut dyn FnMut(usize) -> usize) -> Insn {
             };
         }
     })
+}
+
+fn any_vector(
+    form: usize,
+    q: bool,
+    flag: bool,
+    (gd, gn): (Reg, Reg),
+    below: &mut dyn FnMut(usize) -> usize,
+) -> Vector {
+    let [rd, rn] = [(); 2].map(|()| below(32) as u8);
+    // 元と先が重なる物も作る
+    let rm = [rd, rn, below(32) as u8][below(3)];
+    let size = below(4) as u8;
+    let mut element = |register, size: u8| Element {
+        register,
+        size,
+        index: below(16 >> size) as u8,
+    };
+    let (to, from) = (element(rd, size), element(rn, size));
+    let source = if flag {
+        ElementSource::General(gn)
+    } else {
+        ElementSource::Element(from)
+    };
+    let value = [0, u64::MAX, 0x00ff_00ff_00ff_00ff, 0xa5a5_a5a5_a5a5_a5a5][below(4)];
+    match form {
+        0 => match below(3) {
+            0 => Vector::Constant { q, rd, value },
+            1 => Vector::ChangeBits {
+                q,
+                clear: flag,
+                rd,
+                value,
+            },
+            _ => Vector::Scalar { rd, from },
+        },
+        1 => Vector::Duplicate {
+            q: q || size == 3,
+            size,
+            rd,
+            from: source,
+        },
+        2 => Vector::Insert { to, from: source },
+        3 => Vector::ToGeneral {
+            signed: flag && size < 3,
+            sf: if flag { q || size == 2 } else { size == 3 },
+            rd: gd,
+            from,
+        },
+        4 => Vector::Logic {
+            q,
+            op: [
+                VectorLogic::And,
+                VectorLogic::AndNot,
+                VectorLogic::Or,
+                VectorLogic::OrNot,
+                VectorLogic::Xor,
+                VectorLogic::Select,
+                VectorLogic::InsertTrue,
+                VectorLogic::InsertFalse,
+            ][below(8)],
+            rd,
+            rn,
+            rm,
+        },
+        5 if flag => Vector::Not { q, rd, rn },
+        5 => Vector::ReverseBits { q, rd, rn },
+        6 => {
+            let container = 1 + below(3) as u8;
+            Vector::Reverse {
+                q,
+                size: below(container.into()) as u8,
+                container,
+                rd,
+                rn,
+            }
+        }
+        7 => Vector::Extract {
+            q,
+            rd,
+            rn,
+            rm,
+            start: below(if q { 16 } else { 8 }) as u8,
+        },
+        8 => Vector::Permute {
+            q: q || size == 3,
+            op: [PermuteOp::Zip, PermuteOp::Unzip, PermuteOp::Transpose][below(3)],
+            second: flag,
+            size,
+            rd,
+            rn,
+            rm,
+        },
+        _ => Vector::Lookup {
+            q,
+            keep: flag,
+            count: 1 + below(4) as u8,
+            rd,
+            rn,
+            rm,
+        },
+    }
 }
 
 fn any_float(
@@ -609,8 +742,11 @@ pub fn one_of_each() -> Vec<Insn> {
         (state >> 33) as usize % limit
     };
     (0..FORMS)
-        // 浮動小数点は、1 つの形に多くの演算がある
-        .flat_map(|form| vec![form; if (42..56).contains(&form) { 12 } else { 6 }])
+        // 浮動小数点とベクトルは、1 つの形に多くの演算がある
+        .flat_map(|form| {
+            let many = (42..56).contains(&form) || (57..69).contains(&form);
+            vec![form; if many { 12 } else { 6 }]
+        })
         .map(|form| any(form, &mut below))
         .collect()
 }
@@ -650,16 +786,19 @@ fn every_instruction_passes_the_verifier() {
 #[test]
 fn missing_host_features_leave_instructions_to_kwemu() {
     let all = Processor::ALL;
-    let floats: Vec<Float> = one_of_each()
-        .into_iter()
-        .filter_map(|insn| match insn {
-            Insn::Float(float) => Some(float),
-            _ => None,
-        })
-        .collect();
-    assert!(floats.iter().all(|float| all.supports(float)));
+    let supports = |processor: Processor, insn: &Insn| match insn {
+        Insn::Float(float) => processor.supports(float),
+        Insn::Vector(vector) => processor.supports_vector(vector),
+        _ => true,
+    };
+    let insns = one_of_each();
+    assert!(insns.iter().all(|insn| supports(all, insn)));
     // 残した拡張だけで動くことを、作った機械語で確かめる
     for processor in [
+        Processor {
+            ssse3: false,
+            ..all
+        },
         Processor {
             sse4_1: false,
             ..all
@@ -668,8 +807,8 @@ fn missing_host_features_leave_instructions_to_kwemu() {
         Processor { f16c: false, ..all },
     ] {
         let mut left = 0;
-        for float in &floats {
-            let code = translate(PC, &[Insn::Float(*float)], false).code;
+        for insn in &insns {
+            let code = translate(PC, &[*insn], false).code;
             let mut runs = true;
             let mut at = 0;
             while at < code.len() {
@@ -677,7 +816,7 @@ fn missing_host_features_leave_instructions_to_kwemu() {
                 runs &= processor.runs(&decoded.inst);
                 at = decoded.end;
             }
-            assert_eq!(processor.supports(float), runs, "{processor:?} {float:?}");
+            assert_eq!(supports(processor, insn), runs, "{processor:?} {insn:?}");
             left += usize::from(!runs);
         }
         assert!(left > 0, "{processor:?}");
@@ -708,12 +847,34 @@ fn the_longest_blocks_fit() {
         rn: Reg::X(5),
         rm: Reg::X(6),
     });
-    for insn in one_of_each().into_iter().chain([longest]) {
+    let widest = |load, shape| {
+        Insn::Structure(Structure {
+            load,
+            shape,
+            size: 0,
+            first: 0,
+            count: 4,
+            base: Reg::X(4),
+            advance: Some(Advance::Register(Reg::X(5))),
+        })
+    };
+    let structures = [false, true].map(|load| widest(load, Shape::Interleaved { q: true }));
+    let lookup = Insn::Vector(Vector::Lookup {
+        q: true,
+        keep: true,
+        count: 4,
+        rd: 31,
+        rn: 30,
+        rm: 29,
+    });
+    let longest = [longest, lookup].into_iter().chain(structures);
+    for insn in one_of_each().into_iter().chain(longest) {
         let count = if insn.ends_block() { 1 } else { MAX_INSNS };
         for metered in [false, true] {
             let translation = translate(PC, &vec![insn; count], metered);
             check(PC, &translation);
-            assert!(translation.code.len() < crate::block::MAX_CODE / 2);
+            let bytes = translation.code.len();
+            assert!(bytes < crate::block::MAX_CODE / 2, "{bytes} {insn:?}");
         }
     }
 }

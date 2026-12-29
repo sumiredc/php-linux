@@ -1,10 +1,11 @@
 //! ホストの CPU にある命令。
 
-use super::Inst;
+use super::{Inst, ShuffleOp};
 
 /// 起動時に確かめる、x86_64 の全ての CPU にあるとは限らない命令。ないのに動かすと、プロセスが止まる
 #[derive(Clone, Copy, Debug)]
 pub struct Processor {
+    pub ssse3: bool,
     pub sse4_1: bool,
     pub fma: bool,
     pub f16c: bool,
@@ -12,6 +13,7 @@ pub struct Processor {
 
 impl Processor {
     pub const ALL: Self = Self {
+        ssse3: true,
         sse4_1: true,
         fma: true,
         f16c: true,
@@ -27,6 +29,7 @@ impl Processor {
         let vex = std::arch::is_x86_feature_detected!("avx");
         #[cfg(target_arch = "x86_64")]
         return Self {
+            ssse3: std::arch::is_x86_feature_detected!("ssse3"),
             sse4_1: std::arch::is_x86_feature_detected!("sse4.1"),
             fma: std::arch::is_x86_feature_detected!("fma") && vex,
             f16c: std::arch::is_x86_feature_detected!("f16c") && vex,
@@ -37,6 +40,10 @@ impl Processor {
 
     pub fn runs(self, inst: &Inst) -> bool {
         match inst {
+            Inst::Shuffle {
+                op: ShuffleOp::Bytes,
+                ..
+            } => self.ssse3,
             Inst::RoundFloat { .. } => self.sse4_1,
             Inst::MultiplyAdd { .. } => self.fma,
             Inst::HalfToSingle { .. } | Inst::SingleToHalf { .. } => self.f16c,

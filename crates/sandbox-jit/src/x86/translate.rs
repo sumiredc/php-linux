@@ -26,6 +26,8 @@ mod float;
 mod integer;
 mod memory;
 mod pins;
+mod structure;
+mod vector;
 
 use flags::{Kind, Test};
 #[cfg_attr(
@@ -43,6 +45,7 @@ pub use float::{collect_float_flags, detect_processor, set_rounding};
 pub fn supports(insn: &Insn) -> bool {
     match insn {
         Insn::Float(float) => Processor::current().supports(float),
+        Insn::Vector(vector) => Processor::current().supports_vector(vector),
         Insn::Data(_)
         | Insn::Address { .. }
         | Insn::Branch { .. }
@@ -53,6 +56,7 @@ pub fn supports(insn: &Insn) -> bool {
         | Insn::Syscall
         | Insn::Nop
         | Insn::Access(_)
+        | Insn::Structure(_)
         | Insn::ZeroBlock { .. }
         | Insn::Exclusive { .. }
         | Insn::ClearExclusive
@@ -196,6 +200,7 @@ impl Builder {
             Insn::Nop => {}
             Insn::Data(data) => self.data(data),
             Insn::Float(float) => self.float(float),
+            Insn::Vector(vector) => self.vector(vector),
             Insn::Address { rd, page, offset } => {
                 let from = if page { pc & !0xfff } else { pc };
                 self.constant(rd, from.wrapping_add_signed(offset));
@@ -254,6 +259,7 @@ impl Builder {
             }
             Insn::Syscall => self.exit(ExitReason::Syscall, next),
             Insn::Access(access) => self.access(access),
+            Insn::Structure(structure) => self.structure(structure),
             Insn::ZeroBlock { address } => self.zero_block(address),
             Insn::ReadSystem { rt, value } => self.read_system(rt, value),
             Insn::WriteSystem { rt, register } => {

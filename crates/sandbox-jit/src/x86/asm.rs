@@ -430,6 +430,18 @@ impl Assembler {
                 self.code.push(0b11 << 6 | xmm(src) << 3 | xmm(dst));
                 self.code.push(4); // MXCSR の丸め
             }
+            Inst::Shuffle { op, dst, src } => {
+                let opcode: &[u8] = match op {
+                    ShuffleOp::InterleaveBytes => &[0x0f, 0x60],
+                    ShuffleOp::InterleaveWords => &[0x0f, 0x61],
+                    ShuffleOp::InterleaveDoublewords => &[0x0f, 0x62],
+                    ShuffleOp::JoinLow => &[0x0f, 0x6c],
+                    ShuffleOp::JoinHigh => &[0x0f, 0x6d],
+                    ShuffleOp::Bytes => &[0x0f, 0x38, 0x00],
+                };
+                self.code.push(0x66);
+                self.op(W32, opcode, Field::Xmm(dst), Rm::Xmm(src));
+            }
             Inst::StoreControl { mem } => {
                 self.op(W32, &[0x0f, 0xae], Field::Digit(3), Rm::Mem(mem));
             }

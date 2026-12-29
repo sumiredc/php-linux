@@ -176,7 +176,7 @@ fn random_inst(rng: &mut Rng) -> Inst {
     let imm = rng.pick(&[0, 1, -1, 127, -128, 0xfff, i32::MAX, i32::MIN]);
     let few = rng.below(2) == 0; // OF は 1 のときだけ決まる
     let count = 1 + rng.below(if few { 2 } else { bits - 1 }) as u8;
-    match rng.below(33) {
+    match rng.below(35) {
         0 => Inst::Move { width, dst, src },
         1 => Inst::MoveImmediate {
             dst,
@@ -275,6 +275,7 @@ fn random_inst(rng: &mut Rng) -> Inst {
             bit: rng.below(64) as u8,
         },
         23..32 => random_float(rng, width, dst),
+        32..34 => random_shuffle(rng),
         _ => rng.pick(&[
             Inst::ComplementCarry,
             Inst::FlagsToAh,
@@ -282,6 +283,24 @@ fn random_inst(rng: &mut Rng) -> Inst {
             Inst::AddAl { imm: 0x7f },
             Inst::AddAl { imm: -3 },
         ]),
+    }
+}
+
+fn random_shuffle(rng: &mut Rng) -> Inst {
+    let [dst, src] = [(); 2].map(|()| rng.pick(&[Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2]));
+    let ops = [
+        ShuffleOp::InterleaveBytes,
+        ShuffleOp::InterleaveWords,
+        ShuffleOp::InterleaveDoublewords,
+        ShuffleOp::JoinLow,
+        ShuffleOp::JoinHigh,
+        ShuffleOp::Bytes,
+    ];
+    let count = ops.len() - usize::from(!Processor::current().ssse3);
+    Inst::Shuffle {
+        op: rng.pick(&ops[..count]),
+        dst,
+        src,
     }
 }
 

@@ -58,8 +58,8 @@ mod linked {
             ..Case::new("integer")
         },
         Case {
-            // ベクトルの即値と複写が 8 つ、ページをまたぐ読み書きが 3 つ
-            kwemu_per_round: || memory_kwemu(5, 8 + 3),
+            // ページをまたぐ読み書き
+            kwemu_per_round: || memory_kwemu(5, 3),
             ..Case::new("memory")
         },
         Case {
@@ -88,14 +88,19 @@ mod linked {
             ..Case::new("atomic")
         },
         Case {
-            // ベクトルの演算、FZ が 1 の 1 周分、NaN と範囲の外の値
-            kwemu_per_round: || float_kwemu(128),
+            // ベクトルの計算、FZ が 1 の 1 周分、NaN と範囲の外の値
+            kwemu_per_round: || float_kwemu(92),
             ..Case::new("float")
         },
         Case {
-            // 読み書きの他の、ベクトルの命令
-            kwemu_per_round: || memory_kwemu(2, 42),
+            // SDOT と UDOT
+            kwemu_per_round: || vector_kwemu(2, 8),
             ..Case::new("vector")
+        },
+        Case {
+            // ページをまたぐ読み書き
+            kwemu_per_round: || vector_kwemu(4, 4),
+            ..Case::new("structure")
         },
         Case {
             source: |_| random::integer(24),
@@ -109,6 +114,12 @@ mod linked {
             // NaN、範囲の外の値、FZ
             kwemu_per_round: || float_kwemu(45),
             ..Case::new("random-float")
+        },
+        Case {
+            source: |_| random::vector(16),
+            // 始めの値の読み込みの、ページをまたぐ LDP
+            kwemu_per_round: || vector_kwemu(16, 1),
+            ..Case::new("random-vector")
         },
     ];
 
@@ -147,6 +158,15 @@ mod linked {
             && is_x86_feature_detected!("f16c");
         #[cfg(not(target_arch = "x86_64"))]
         false
+    }
+
+    /// SSSE3 のあるホストだけで確かめるケースの、[`common_kwemu`]
+    fn vector_kwemu(checks: u64, others: u64) -> Option<u64> {
+        #[cfg(target_arch = "x86_64")]
+        let translates = is_x86_feature_detected!("ssse3");
+        #[cfg(not(target_arch = "x86_64"))]
+        let translates = false;
+        translates.then(|| common_kwemu(checks, others)).flatten()
     }
 
     /// 読み書きを変換し、ブロックをつなぐホストか

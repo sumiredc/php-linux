@@ -744,6 +744,1202 @@ fn scalar_floats() {
 }
 
 /// kwemu が違法とする物と、kwemu に任せる物
+/// ベクトルの移動、並べ替え、論理演算。
+#[test]
+fn vector_moves_and_logic() {
+    let expected = [
+        // movi v1.16b, #0x80
+        (
+            0x4f04e401,
+            Vector::Constant {
+                q: true,
+                rd: 1,
+                value: 0x8080_8080_8080_8080,
+            },
+        ),
+        // movi v1.8b, #0xa5
+        (
+            0x0f05e4a1,
+            Vector::Constant {
+                q: false,
+                rd: 1,
+                value: 0xa5a5_a5a5_a5a5_a5a5,
+            },
+        ),
+        // movi v1.4h, #0xa5
+        (
+            0x0f0584a1,
+            Vector::Constant {
+                q: false,
+                rd: 1,
+                value: 0x00a5_00a5_00a5_00a5,
+            },
+        ),
+        // movi v1.8h, #0xa5, lsl #8
+        (
+            0x4f05a4a1,
+            Vector::Constant {
+                q: true,
+                rd: 1,
+                value: 0xa500_a500_a500_a500,
+            },
+        ),
+        // movi v1.4s, #0xa5
+        (
+            0x4f0504a1,
+            Vector::Constant {
+                q: true,
+                rd: 1,
+                value: 0x0000_00a5_0000_00a5,
+            },
+        ),
+        // movi v1.4s, #0xa5, lsl #8
+        (
+            0x4f0524a1,
+            Vector::Constant {
+                q: true,
+                rd: 1,
+                value: 0x0000_a500_0000_a500,
+            },
+        ),
+        // movi v1.2s, #0xa5, lsl #16
+        (
+            0x0f0544a1,
+            Vector::Constant {
+                q: false,
+                rd: 1,
+                value: 0x00a5_0000_00a5_0000,
+            },
+        ),
+        // movi v1.4s, #0xa5, lsl #24
+        (
+            0x4f0564a1,
+            Vector::Constant {
+                q: true,
+                rd: 1,
+                value: 0xa500_0000_a500_0000,
+            },
+        ),
+        // movi v1.4s, #0xa5, msl #8
+        (
+            0x4f05c4a1,
+            Vector::Constant {
+                q: true,
+                rd: 1,
+                value: 0x0000_a5ff_0000_a5ff,
+            },
+        ),
+        // movi v1.4s, #0xa5, msl #16
+        (
+            0x4f05d4a1,
+            Vector::Constant {
+                q: true,
+                rd: 1,
+                value: 0x00a5_ffff_00a5_ffff,
+            },
+        ),
+        // movi v31.2d, #0xff00ff00ff0000ff
+        (
+            0x6f05e53f,
+            Vector::Constant {
+                q: true,
+                rd: 31,
+                value: 0xff00_ff00_ff00_00ff,
+            },
+        ),
+        // movi d1, #0xff00000000000000
+        (
+            0x2f04e401,
+            Vector::Constant {
+                q: false,
+                rd: 1,
+                value: 0xff00_0000_0000_0000,
+            },
+        ),
+        // mvni v1.8h, #0xa5
+        (
+            0x6f0584a1,
+            Vector::Constant {
+                q: true,
+                rd: 1,
+                value: 0xff5a_ff5a_ff5a_ff5a,
+            },
+        ),
+        // mvni v1.2s, #0xa5, lsl #24
+        (
+            0x2f0564a1,
+            Vector::Constant {
+                q: false,
+                rd: 1,
+                value: 0x5aff_ffff_5aff_ffff,
+            },
+        ),
+        // mvni v1.4s, #0xa5, msl #8
+        (
+            0x6f05c4a1,
+            Vector::Constant {
+                q: true,
+                rd: 1,
+                value: 0xffff_5a00_ffff_5a00,
+            },
+        ),
+        // mvni v1.4s, #0xa5, msl #16
+        (
+            0x6f05d4a1,
+            Vector::Constant {
+                q: true,
+                rd: 1,
+                value: 0xff5a_0000_ff5a_0000,
+            },
+        ),
+        // fmov v1.4s, #1.0
+        (
+            0x4f03f601,
+            Vector::Constant {
+                q: true,
+                rd: 1,
+                value: 0x3f80_0000_3f80_0000,
+            },
+        ),
+        // fmov v1.2s, #-0.5
+        (
+            0x0f07f401,
+            Vector::Constant {
+                q: false,
+                rd: 1,
+                value: 0xbf00_0000_bf00_0000,
+            },
+        ),
+        // fmov v1.2d, #-2.0
+        (
+            0x6f04f401,
+            Vector::Constant {
+                q: true,
+                rd: 1,
+                value: 0xc000_0000_0000_0000,
+            },
+        ),
+        // orr v1.4s, #0xa5, lsl #16
+        (
+            0x4f0554a1,
+            Vector::ChangeBits {
+                q: true,
+                clear: false,
+                rd: 1,
+                value: 0x00a5_0000_00a5_0000,
+            },
+        ),
+        // orr v1.4h, #0xa5
+        (
+            0x0f0594a1,
+            Vector::ChangeBits {
+                q: false,
+                clear: false,
+                rd: 1,
+                value: 0x00a5_00a5_00a5_00a5,
+            },
+        ),
+        // bic v1.8h, #0xa5, lsl #8
+        (
+            0x6f05b4a1,
+            Vector::ChangeBits {
+                q: true,
+                clear: true,
+                rd: 1,
+                value: 0xa500_a500_a500_a500,
+            },
+        ),
+        // bic v1.2s, #0xa5
+        (
+            0x2f0514a1,
+            Vector::ChangeBits {
+                q: false,
+                clear: true,
+                rd: 1,
+                value: 0x0000_00a5_0000_00a5,
+            },
+        ),
+        // dup v1.16b, w2
+        (
+            0x4e010c41,
+            Vector::Duplicate {
+                q: true,
+                size: 0,
+                rd: 1,
+                from: ElementSource::General(X(2)),
+            },
+        ),
+        // dup v1.4h, w2
+        (
+            0x0e020c41,
+            Vector::Duplicate {
+                q: false,
+                size: 1,
+                rd: 1,
+                from: ElementSource::General(X(2)),
+            },
+        ),
+        // dup v1.2s, wzr
+        (
+            0x0e040fe1,
+            Vector::Duplicate {
+                q: false,
+                size: 2,
+                rd: 1,
+                from: ElementSource::General(Zr),
+            },
+        ),
+        // dup v1.2d, x2
+        (
+            0x4e080c41,
+            Vector::Duplicate {
+                q: true,
+                size: 3,
+                rd: 1,
+                from: ElementSource::General(X(2)),
+            },
+        ),
+        // dup v1.8b, v2.b[15]
+        (
+            0x0e1f0441,
+            Vector::Duplicate {
+                q: false,
+                size: 0,
+                rd: 1,
+                from: ElementSource::Element(Element {
+                    register: 2,
+                    size: 0,
+                    index: 15,
+                }),
+            },
+        ),
+        // dup v1.8h, v2.h[5]
+        (
+            0x4e160441,
+            Vector::Duplicate {
+                q: true,
+                size: 1,
+                rd: 1,
+                from: ElementSource::Element(Element {
+                    register: 2,
+                    size: 1,
+                    index: 5,
+                }),
+            },
+        ),
+        // dup v1.4s, v2.s[3]
+        (
+            0x4e1c0441,
+            Vector::Duplicate {
+                q: true,
+                size: 2,
+                rd: 1,
+                from: ElementSource::Element(Element {
+                    register: 2,
+                    size: 2,
+                    index: 3,
+                }),
+            },
+        ),
+        // dup v1.2d, v2.d[1]
+        (
+            0x4e180441,
+            Vector::Duplicate {
+                q: true,
+                size: 3,
+                rd: 1,
+                from: ElementSource::Element(Element {
+                    register: 2,
+                    size: 3,
+                    index: 1,
+                }),
+            },
+        ),
+        // dup b1, v2.b[9]
+        (
+            0x5e130441,
+            Vector::Scalar {
+                rd: 1,
+                from: Element {
+                    register: 2,
+                    size: 0,
+                    index: 9,
+                },
+            },
+        ),
+        // dup d1, v2.d[1]
+        (
+            0x5e180441,
+            Vector::Scalar {
+                rd: 1,
+                from: Element {
+                    register: 2,
+                    size: 3,
+                    index: 1,
+                },
+            },
+        ),
+        // ins v1.b[15], w2
+        (
+            0x4e1f1c41,
+            Vector::Insert {
+                to: Element {
+                    register: 1,
+                    size: 0,
+                    index: 15,
+                },
+                from: ElementSource::General(X(2)),
+            },
+        ),
+        // ins v1.d[1], x2
+        (
+            0x4e181c41,
+            Vector::Insert {
+                to: Element {
+                    register: 1,
+                    size: 3,
+                    index: 1,
+                },
+                from: ElementSource::General(X(2)),
+            },
+        ),
+        // ins v1.b[14], v2.b[3]
+        (
+            0x6e1d1c41,
+            Vector::Insert {
+                to: Element {
+                    register: 1,
+                    size: 0,
+                    index: 14,
+                },
+                from: ElementSource::Element(Element {
+                    register: 2,
+                    size: 0,
+                    index: 3,
+                }),
+            },
+        ),
+        // ins v1.h[6], v2.h[3]
+        (
+            0x6e1a3441,
+            Vector::Insert {
+                to: Element {
+                    register: 1,
+                    size: 1,
+                    index: 6,
+                },
+                from: ElementSource::Element(Element {
+                    register: 2,
+                    size: 1,
+                    index: 3,
+                }),
+            },
+        ),
+        // ins v1.s[1], v2.s[3]
+        (
+            0x6e0c6441,
+            Vector::Insert {
+                to: Element {
+                    register: 1,
+                    size: 2,
+                    index: 1,
+                },
+                from: ElementSource::Element(Element {
+                    register: 2,
+                    size: 2,
+                    index: 3,
+                }),
+            },
+        ),
+        // ins v1.d[0], v2.d[1]
+        (
+            0x6e084441,
+            Vector::Insert {
+                to: Element {
+                    register: 1,
+                    size: 3,
+                    index: 0,
+                },
+                from: ElementSource::Element(Element {
+                    register: 2,
+                    size: 3,
+                    index: 1,
+                }),
+            },
+        ),
+        // umov w1, v2.b[13]
+        (
+            0x0e1b3c41,
+            Vector::ToGeneral {
+                signed: false,
+                sf: false,
+                rd: X(1),
+                from: Element {
+                    register: 2,
+                    size: 0,
+                    index: 13,
+                },
+            },
+        ),
+        // umov w1, v2.s[3]
+        (
+            0x0e1c3c41,
+            Vector::ToGeneral {
+                signed: false,
+                sf: false,
+                rd: X(1),
+                from: Element {
+                    register: 2,
+                    size: 2,
+                    index: 3,
+                },
+            },
+        ),
+        // umov x1, v2.d[1]
+        (
+            0x4e183c41,
+            Vector::ToGeneral {
+                signed: false,
+                sf: true,
+                rd: X(1),
+                from: Element {
+                    register: 2,
+                    size: 3,
+                    index: 1,
+                },
+            },
+        ),
+        // smov w1, v2.h[7]
+        (
+            0x0e1e2c41,
+            Vector::ToGeneral {
+                signed: true,
+                sf: false,
+                rd: X(1),
+                from: Element {
+                    register: 2,
+                    size: 1,
+                    index: 7,
+                },
+            },
+        ),
+        // smov x1, v2.b[7]
+        (
+            0x4e0f2c41,
+            Vector::ToGeneral {
+                signed: true,
+                sf: true,
+                rd: X(1),
+                from: Element {
+                    register: 2,
+                    size: 0,
+                    index: 7,
+                },
+            },
+        ),
+        // smov xzr, v2.s[2]
+        (
+            0x4e142c5f,
+            Vector::ToGeneral {
+                signed: true,
+                sf: true,
+                rd: Zr,
+                from: Element {
+                    register: 2,
+                    size: 2,
+                    index: 2,
+                },
+            },
+        ),
+        // and v1.8b, v2.8b, v30.8b
+        (
+            0x0e3e1c41,
+            Vector::Logic {
+                q: false,
+                op: VectorLogic::And,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // bic v1.16b, v2.16b, v30.16b
+        (
+            0x4e7e1c41,
+            Vector::Logic {
+                q: true,
+                op: VectorLogic::AndNot,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // orr v1.16b, v2.16b, v30.16b
+        (
+            0x4ebe1c41,
+            Vector::Logic {
+                q: true,
+                op: VectorLogic::Or,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // orn v1.8b, v2.8b, v30.8b
+        (
+            0x0efe1c41,
+            Vector::Logic {
+                q: false,
+                op: VectorLogic::OrNot,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // eor v1.16b, v2.16b, v30.16b
+        (
+            0x6e3e1c41,
+            Vector::Logic {
+                q: true,
+                op: VectorLogic::Xor,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // bsl v1.8b, v2.8b, v30.8b
+        (
+            0x2e7e1c41,
+            Vector::Logic {
+                q: false,
+                op: VectorLogic::Select,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // bit v1.16b, v2.16b, v30.16b
+        (
+            0x6ebe1c41,
+            Vector::Logic {
+                q: true,
+                op: VectorLogic::InsertTrue,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // bif v1.8b, v2.8b, v30.8b
+        (
+            0x2efe1c41,
+            Vector::Logic {
+                q: false,
+                op: VectorLogic::InsertFalse,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // mvn v1.16b, v30.16b
+        (
+            0x6e205bc1,
+            Vector::Not {
+                q: true,
+                rd: 1,
+                rn: 30,
+            },
+        ),
+        // mvn v1.8b, v30.8b
+        (
+            0x2e205bc1,
+            Vector::Not {
+                q: false,
+                rd: 1,
+                rn: 30,
+            },
+        ),
+        // rbit v1.16b, v30.16b
+        (
+            0x6e605bc1,
+            Vector::ReverseBits {
+                q: true,
+                rd: 1,
+                rn: 30,
+            },
+        ),
+        // rev64 v1.8b, v30.8b
+        (
+            0x0e200bc1,
+            Vector::Reverse {
+                q: false,
+                size: 0,
+                container: 3,
+                rd: 1,
+                rn: 30,
+            },
+        ),
+        // rev64 v1.8h, v30.8h
+        (
+            0x4e600bc1,
+            Vector::Reverse {
+                q: true,
+                size: 1,
+                container: 3,
+                rd: 1,
+                rn: 30,
+            },
+        ),
+        // rev64 v1.2s, v30.2s
+        (
+            0x0ea00bc1,
+            Vector::Reverse {
+                q: false,
+                size: 2,
+                container: 3,
+                rd: 1,
+                rn: 30,
+            },
+        ),
+        // rev32 v1.16b, v30.16b
+        (
+            0x6e200bc1,
+            Vector::Reverse {
+                q: true,
+                size: 0,
+                container: 2,
+                rd: 1,
+                rn: 30,
+            },
+        ),
+        // rev32 v1.4h, v30.4h
+        (
+            0x2e600bc1,
+            Vector::Reverse {
+                q: false,
+                size: 1,
+                container: 2,
+                rd: 1,
+                rn: 30,
+            },
+        ),
+        // rev16 v1.16b, v30.16b
+        (
+            0x4e201bc1,
+            Vector::Reverse {
+                q: true,
+                size: 0,
+                container: 1,
+                rd: 1,
+                rn: 30,
+            },
+        ),
+        // ext v1.16b, v2.16b, v30.16b, #15
+        (
+            0x6e1e7841,
+            Vector::Extract {
+                q: true,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+                start: 15,
+            },
+        ),
+        // ext v1.8b, v2.8b, v30.8b, #7
+        (
+            0x2e1e3841,
+            Vector::Extract {
+                q: false,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+                start: 7,
+            },
+        ),
+        // zip1 v1.16b, v2.16b, v30.16b
+        (
+            0x4e1e3841,
+            Vector::Permute {
+                q: true,
+                op: PermuteOp::Zip,
+                second: false,
+                size: 0,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // zip2 v1.4h, v2.4h, v30.4h
+        (
+            0x0e5e7841,
+            Vector::Permute {
+                q: false,
+                op: PermuteOp::Zip,
+                second: true,
+                size: 1,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // uzp1 v1.8b, v2.8b, v30.8b
+        (
+            0x0e1e1841,
+            Vector::Permute {
+                q: false,
+                op: PermuteOp::Unzip,
+                second: false,
+                size: 0,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // uzp2 v1.4s, v2.4s, v30.4s
+        (
+            0x4e9e5841,
+            Vector::Permute {
+                q: true,
+                op: PermuteOp::Unzip,
+                second: true,
+                size: 2,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // trn1 v1.2d, v2.2d, v30.2d
+        (
+            0x4ede2841,
+            Vector::Permute {
+                q: true,
+                op: PermuteOp::Transpose,
+                second: false,
+                size: 3,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // trn2 v1.2s, v2.2s, v30.2s
+        (
+            0x0e9e6841,
+            Vector::Permute {
+                q: false,
+                op: PermuteOp::Transpose,
+                second: true,
+                size: 2,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // zip2 v1.2d, v2.2d, v30.2d
+        (
+            0x4ede7841,
+            Vector::Permute {
+                q: true,
+                op: PermuteOp::Zip,
+                second: true,
+                size: 3,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // tbl v1.16b, {v2.16b}, v30.16b
+        (
+            0x4e1e0041,
+            Vector::Lookup {
+                q: true,
+                keep: false,
+                count: 1,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // tbl v1.8b, {v31.16b, v0.16b}, v30.8b
+        (
+            0x0e1e23e1,
+            Vector::Lookup {
+                q: false,
+                keep: false,
+                count: 2,
+                rd: 1,
+                rn: 31,
+                rm: 30,
+            },
+        ),
+        // tbx v1.8b, {v2.16b-v4.16b}, v30.8b
+        (
+            0x0e1e5041,
+            Vector::Lookup {
+                q: false,
+                keep: true,
+                count: 3,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+        // tbx v1.16b, {v2.16b-v5.16b}, v30.16b
+        (
+            0x4e1e7041,
+            Vector::Lookup {
+                q: true,
+                keep: true,
+                count: 4,
+                rd: 1,
+                rn: 2,
+                rm: 30,
+            },
+        ),
+    ];
+    for (word, vector) in expected {
+        assert_eq!(
+            decode(word, ALL),
+            Some(Insn::Vector(vector)),
+            "{word:#010x}"
+        );
+    }
+}
+
+/// 最後の数は、読み書きする大きさ。
+#[test]
+fn structures() {
+    let expected = [
+        // ld1 {v1.16b}, [x2]
+        (
+            0x4c407041,
+            Structure {
+                load: true,
+                shape: Shape::Whole { q: true },
+                size: 0,
+                first: 1,
+                count: 1,
+                base: X(2),
+                advance: None,
+            },
+            16,
+        ),
+        // st1 {v1.8h, v2.8h}, [sp], #32
+        (
+            0x4c9fa7e1,
+            Structure {
+                load: false,
+                shape: Shape::Whole { q: true },
+                size: 1,
+                first: 1,
+                count: 2,
+                base: Sp,
+                advance: Some(Advance::Bytes),
+            },
+            32,
+        ),
+        // ld1 {v1.2s-v3.2s}, [x2], x3
+        (
+            0x0cc36841,
+            Structure {
+                load: true,
+                shape: Shape::Whole { q: false },
+                size: 2,
+                first: 1,
+                count: 3,
+                base: X(2),
+                advance: Some(Advance::Register(X(3))),
+            },
+            24,
+        ),
+        // st1 {v31.1d, v0.1d, v1.1d, v2.1d}, [x2]
+        (
+            0x0c002c5f,
+            Structure {
+                load: false,
+                shape: Shape::Whole { q: false },
+                size: 3,
+                first: 31,
+                count: 4,
+                base: X(2),
+                advance: None,
+            },
+            32,
+        ),
+        // ld2 {v1.16b, v2.16b}, [x2]
+        (
+            0x4c408041,
+            Structure {
+                load: true,
+                shape: Shape::Interleaved { q: true },
+                size: 0,
+                first: 1,
+                count: 2,
+                base: X(2),
+                advance: None,
+            },
+            32,
+        ),
+        // st3 {v1.4h-v3.4h}, [x2], #24
+        (
+            0x0c9f4441,
+            Structure {
+                load: false,
+                shape: Shape::Interleaved { q: false },
+                size: 1,
+                first: 1,
+                count: 3,
+                base: X(2),
+                advance: Some(Advance::Bytes),
+            },
+            24,
+        ),
+        // ld4 {v1.2d-v4.2d}, [x2], x3
+        (
+            0x4cc30c41,
+            Structure {
+                load: true,
+                shape: Shape::Interleaved { q: true },
+                size: 3,
+                first: 1,
+                count: 4,
+                base: X(2),
+                advance: Some(Advance::Register(X(3))),
+            },
+            64,
+        ),
+        // st4 {v1.4s-v4.4s}, [x2]
+        (
+            0x4c000841,
+            Structure {
+                load: false,
+                shape: Shape::Interleaved { q: true },
+                size: 2,
+                first: 1,
+                count: 4,
+                base: X(2),
+                advance: None,
+            },
+            64,
+        ),
+        // ld1 {v1.b}[15], [x2]
+        (
+            0x4d401c41,
+            Structure {
+                load: true,
+                shape: Shape::One { index: 15 },
+                size: 0,
+                first: 1,
+                count: 1,
+                base: X(2),
+                advance: None,
+            },
+            1,
+        ),
+        // st2 {v1.b, v2.b}[6], [x2], #2
+        (
+            0x0dbf1841,
+            Structure {
+                load: false,
+                shape: Shape::One { index: 6 },
+                size: 0,
+                first: 1,
+                count: 2,
+                base: X(2),
+                advance: Some(Advance::Bytes),
+            },
+            2,
+        ),
+        // ld3 {v1.h, v2.h, v3.h}[5], [x2]
+        (
+            0x4d406841,
+            Structure {
+                load: true,
+                shape: Shape::One { index: 5 },
+                size: 1,
+                first: 1,
+                count: 3,
+                base: X(2),
+                advance: None,
+            },
+            6,
+        ),
+        // st4 {v1.h, v2.h, v3.h, v4.h}[2], [x2], x3
+        (
+            0x0da37041,
+            Structure {
+                load: false,
+                shape: Shape::One { index: 2 },
+                size: 1,
+                first: 1,
+                count: 4,
+                base: X(2),
+                advance: Some(Advance::Register(X(3))),
+            },
+            8,
+        ),
+        // ld1 {v1.s}[3], [sp], #4
+        (
+            0x4ddf93e1,
+            Structure {
+                load: true,
+                shape: Shape::One { index: 3 },
+                size: 2,
+                first: 1,
+                count: 1,
+                base: Sp,
+                advance: Some(Advance::Bytes),
+            },
+            4,
+        ),
+        // ld4 {v1.s, v2.s, v3.s, v4.s}[1], [x2]
+        (
+            0x0d60b041,
+            Structure {
+                load: true,
+                shape: Shape::One { index: 1 },
+                size: 2,
+                first: 1,
+                count: 4,
+                base: X(2),
+                advance: None,
+            },
+            16,
+        ),
+        // st1 {v1.d}[1], [x2]
+        (
+            0x4d008441,
+            Structure {
+                load: false,
+                shape: Shape::One { index: 1 },
+                size: 3,
+                first: 1,
+                count: 1,
+                base: X(2),
+                advance: None,
+            },
+            8,
+        ),
+        // ld3 {v1.d, v2.d, v3.d}[0], [x2], #24
+        (
+            0x0ddfa441,
+            Structure {
+                load: true,
+                shape: Shape::One { index: 0 },
+                size: 3,
+                first: 1,
+                count: 3,
+                base: X(2),
+                advance: Some(Advance::Bytes),
+            },
+            24,
+        ),
+        // ld1r {v1.8b}, [x2]
+        (
+            0x0d40c041,
+            Structure {
+                load: true,
+                shape: Shape::Replicate { q: false },
+                size: 0,
+                first: 1,
+                count: 1,
+                base: X(2),
+                advance: None,
+            },
+            1,
+        ),
+        // ld2r {v1.8h, v2.8h}, [x2], #4
+        (
+            0x4dffc441,
+            Structure {
+                load: true,
+                shape: Shape::Replicate { q: true },
+                size: 1,
+                first: 1,
+                count: 2,
+                base: X(2),
+                advance: Some(Advance::Bytes),
+            },
+            4,
+        ),
+        // ld3r {v1.4s, v2.4s, v3.4s}, [x2], x3
+        (
+            0x4dc3e841,
+            Structure {
+                load: true,
+                shape: Shape::Replicate { q: true },
+                size: 2,
+                first: 1,
+                count: 3,
+                base: X(2),
+                advance: Some(Advance::Register(X(3))),
+            },
+            12,
+        ),
+        // ld4r {v1.1d, v2.1d, v3.1d, v4.1d}, [x2]
+        (
+            0x0d60ec41,
+            Structure {
+                load: true,
+                shape: Shape::Replicate { q: false },
+                size: 3,
+                first: 1,
+                count: 4,
+                base: X(2),
+                advance: None,
+            },
+            32,
+        ),
+    ];
+    for (word, structure, bytes) in expected {
+        assert_eq!(
+            decode(word, ALL),
+            Some(Insn::Structure(structure)),
+            "{word:#010x}"
+        );
+        assert_eq!(structure.bytes(), bytes, "{word:#010x}");
+    }
+}
+
+/// 割り当てのない符号。どれも、上の 2 つの命令と 1 か所だけ違う。
+#[test]
+fn unallocated_vector_encodings_are_refused() {
+    for (word, what) in [
+        (0x0e000c20, "dup の要素の大きさがない"),
+        (0x0e100c20, "dup の imm5 が 16"),
+        (0x0e080c20, "dup v0.1d, x1"),
+        (0x0e080420, "dup v0.1d, v1.d[0]"),
+        (0x5e100420, "スカラーの dup の imm5 が 16"),
+        (0x0e011c20, "ins の Q が 0"),
+        (0x2e010420, "要素の ins の Q が 0"),
+        (0x4e013c20, "umov x0, v1.b[0]"),
+        (0x0e083c20, "umov w0, v1.d[0]"),
+        (0x0e042c20, "smov w0, v1.s[0]"),
+        (0x4e082c20, "smov x0, v1.d[0]"),
+        (0x2f00f400, "fmov v0.1d"),
+        (0x0f000c00, "即値のビット 11"),
+        (0x0ec23820, "zip1 v0.1d"),
+        (0x0e020820, "並べ替えの種類が 0"),
+        (0x2e024020, "8 バイトの ext の 8"),
+        (0x2e420020, "ext の大きさの欄"),
+        (0x0e420020, "tbl の大きさの欄"),
+        (0x0ee00820, "rev64 v0.1d"),
+        (0x2ea00820, "rev32 v0.2s"),
+        (0x0e601820, "rev16 v0.4h"),
+        (0x2ea05820, "not の大きさの欄"),
+        (0x0c008c20, "st2 {v0.1d, v1.1d}"),
+        (0x0c001020, "複数の種類が 1"),
+        (0x0c207020, "複数のビット 21"),
+        (0x0c017020, "書き戻しのない Rm"),
+        (0x0d010020, "1 要素の、書き戻しのない Rm"),
+        (0x0d004420, "2 バイトの要素の、番号の下のビット"),
+        (0x0d008820, "4 バイトの要素の大きさ"),
+        (0x0d009420, "8 バイトの要素の S"),
+        (0x0d00c020, "st1r"),
+        (0x0d40d020, "ld1r の S"),
+        (0x8c407020, "ビット 31"),
+    ] {
+        assert_eq!(decode(word, ALL), None, "{word:#010x} {what}");
+    }
+}
+
 #[test]
 fn everything_else_is_left_to_kwemu() {
     let words = [
@@ -850,7 +2046,6 @@ fn everything_else_is_left_to_kwemu() {
         0x0f0c8420, // shrn v0.8b, v1.8h, #4
         0x4ea28420, // add v0.4s, v1.4s, v2.4s
         0x4e284820, // aese v0.16b, v1.16b
-        0x4c407020, // ld1 {v0.16b}, [x1]
     ];
     for word in words {
         assert_eq!(decode(word, ALL), None, "{word:#010x}");
@@ -930,6 +2125,13 @@ fn any_word_is_decoded_safely() {
                         DataRegisters::Vector(_) | DataRegisters::VectorPair(..)
                     );
                     assert!(size <= if vector { 4 } else { 3 }, "{word:#010x}");
+                }
+                Insn::Structure(structure) => {
+                    let bytes = structure.bytes();
+                    assert!((1..=64).contains(&bytes), "{word:#010x}");
+                    if let Shape::One { index } = structure.shape {
+                        assert!(index << structure.size < 16, "{word:#010x}");
+                    }
                 }
                 Insn::Exclusive { size, .. }
                 | Insn::Atomic { size, .. }

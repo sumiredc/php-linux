@@ -66,7 +66,7 @@ pub fn supports(insn: &Insn) -> bool {
             !matches!(register, SystemRegister::Fpcr | SystemRegister::Fpsr)
         }
         // #64 で足す
-        Insn::Float(_) => false,
+        Insn::Float(_) | Insn::Vector(_) | Insn::Structure(_) => false,
         // #63 で足す
         Insn::Access(_)
         | Insn::ZeroBlock { .. }

@@ -78,6 +78,7 @@ impl Decoded {
             | Inst::IntegerToFloat { .. }
             | Inst::HalfToSingle { .. }
             | Inst::SingleToHalf { .. }
+            | Inst::Shuffle { .. }
             | Inst::StoreControl { .. } => Flow::Next,
         }
     }
@@ -614,6 +615,12 @@ impl Decoder<'_> {
                 }
                 0x2e | 0x2f => self.compare_float(Precision::Double, opcode),
                 0x3a => self.round_float(),
+                0x60 => self.shuffle(ShuffleOp::InterleaveBytes),
+                0x61 => self.shuffle(ShuffleOp::InterleaveWords),
+                0x62 => self.shuffle(ShuffleOp::InterleaveDoublewords),
+                0x6c => self.shuffle(ShuffleOp::JoinLow),
+                0x6d => self.shuffle(ShuffleOp::JoinHigh),
+                0x38 if self.byte()? == 0 => self.shuffle(ShuffleOp::Bytes),
                 _ => None,
             };
         }
@@ -665,6 +672,12 @@ impl Decoder<'_> {
             dst,
             src,
         })
+    }
+
+    fn shuffle(&mut self, op: ShuffleOp) -> Option<Inst> {
+        self.narrow()?;
+        let (dst, src) = self.xmm_pair()?;
+        Some(Inst::Shuffle { op, dst, src })
     }
 
     fn round_float(&mut self) -> Option<Inst> {

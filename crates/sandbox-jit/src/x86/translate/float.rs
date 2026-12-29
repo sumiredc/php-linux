@@ -95,7 +95,7 @@ fn precision(double: bool) -> Precision {
 }
 
 /// `reg` の半分。V0 の番地は R9 にある
-fn vector(reg: u8, half: i32) -> Mem {
+pub(super) fn vector(reg: u8, half: i32) -> Mem {
     pointed(R9, 16 * i32::from(reg) + 8 * half)
 }
 
