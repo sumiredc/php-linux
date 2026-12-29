@@ -201,6 +201,41 @@ fn hot_code_is_translated_at_the_given_run() {
     assert_eq!(translated, [0, 0, 1, 1, 2]);
 }
 
+/// 回数の表でぶつかる 2 か所を往復しても、いずれ機械語で動く。
+#[test]
+fn colliding_places_are_translated() {
+    let limits = Limits {
+        counters: 1,
+        ..Limits::DEFAULT
+    };
+    let mut machine = Machine::new(1, limits);
+    machine.engine.translate_from = 100;
+    machine.code(0, &[NOP, b(9)]);
+    machine.code(10, &[NOP, b(-11)]);
+    let (end, stats) = machine.counted(PC0, 10_000);
+    assert_eq!(end.retired, 10_000);
+    assert!(stats.translated > 9_000, "{stats:?}");
+}
+
+/// カーネルのメモリが壊れていて、`budget` の減り方が偽でも、止まらずにカーネルへ戻る。
+#[test]
+fn false_budgets_are_survived() {
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    machine.code(0, &[ADD, b(-1)]);
+    let guest = machine.guest();
+    // 進んだ数の合計が、u64 を超える
+    for left in [0, 0, u64::MAX, 1] {
+        guest.set_regs(PC, PC0);
+        guest.set_cpu(BUDGET, u64::MAX);
+        let mut run = Run::begin(&guest, &machine.stats).unwrap();
+        run.lent = u64::MAX;
+        guest.set_cpu(BUDGET, left);
+        let event = machine.engine.returned(&guest, &mut run, 6);
+        assert_eq!(event, Some(6));
+        assert_eq!(guest.cpu(BUDGET), left);
+    }
+}
+
 /// kwemu に任せるのは、変換できない命令だけ。
 #[test]
 fn stretches_end_where_translated_code_can_run() {

@@ -193,7 +193,8 @@ impl Engine {
         // ゲストが kw_cpu を書き換えられる状態だと、増えていることもある。そのときは、進まなかったことにする
         let retired = run.lent.saturating_sub(guest.cpu(BUDGET));
         run.left -= retired;
-        run.count(|stats| stats.kwemu += retired);
+        // budget が偽なら、合計は溢れうる
+        run.count(|stats| stats.kwemu = stats.kwemu.wrapping_add(retired));
         if kind == KIND_BUDGET && run.left > 0 {
             run.pc = untag(guest.regs(PC));
             return None;
@@ -234,9 +235,10 @@ impl Engine {
     }
 
     fn plan(&mut self, guest: &Guest, run: &Run) -> Plan {
-        // 読めなければ、kwemu がフォールトなどにする
+        // 読めなければ、kwemu がフォールトなどにする。フラッシュの前なら、kwemu は前の項目で動かし続けられるため、
+        // まとめて任せる
         let Some(words) = guest.code(run.pc) else {
-            return Plan::Kwemu(1);
+            return Plan::Kwemu(MAX_INSNS as u64);
         };
         let words = words.as_slice();
         if let Some(index) = self.blocks.find(run.pc, words) {

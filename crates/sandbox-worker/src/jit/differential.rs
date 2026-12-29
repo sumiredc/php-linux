@@ -53,6 +53,8 @@ const INTERRUPTED: u32 = 6;
 const NOP: u32 = 0xd503_201f;
 const SVC: u32 = 0xd400_0001;
 const BRK: u32 = 0xd420_0000;
+/// ADD X1, X1, #1。変換できない
+const ADD: u32 = 0x9100_0421;
 /// LDR X6, [X8]
 const LOAD: u32 = 0xf940_0106;
 
@@ -488,6 +490,74 @@ fn instruction(rng: &mut Rng) -> u32 {
         30 => rng.pick(&[0x9400_0003, 0xd503_211f, 0xd503_3bbf]), // BL、ヒント、DMB
         _ => rng.pick(&[0, BRK, 0x1234, 0x885f_7c84]), // 違法な命令、LDXR W4, [X4]
     }
+}
+
+/// 途中の表の項目が、無効か、大きいページの葉の形なら、その先はたどらない。
+#[test]
+fn broken_table_entries_match_kwemu() {
+    check(|lab| {
+        let tables = [
+            (ROOTS[0], 0, TABLES),
+            (TABLES, 0, TABLES + 1),
+            (TABLES + 1, 2, TABLES + 2),
+        ];
+        for (table, index, next) in tables {
+            for flags in 0..1 << 8 {
+                let name = format!("表 {table}: {flags:#x}");
+                let translated = lab.compare(&name, |lab, jit| {
+                    lab.code(0, 0, &[NOP, NOP, b(-2)]);
+                    lab.put(lab.page(table) + 8 * index, lab.entry(next, flags));
+                    lab.flush();
+                    lab.set_pc(0, LOW);
+                    vec![lab.run(jit, 0, 100)]
+                });
+                let link = flags & (PTE_VALID | PTE_READ | PTE_WRITE | PTE_EXECUTE) == PTE_VALID;
+                assert!(link || translated == 0, "{name}");
+            }
+        }
+        lab.finish();
+    });
+}
+
+/// 項目を変えてもフラッシュしなければ、kwemu は前の権限のまま動かし続けられる。そのときも 1 命令ずつにはしない。
+#[test]
+fn stale_entries_are_left_to_kwemu() {
+    check(|lab| {
+        let calls = Cell::new(0);
+        for removed in [PTE_ACCESSED, PTE_EXECUTE, PTE_USER, PTE_VALID] {
+            lab.compare(&format!("{removed:#x}"), |lab, jit| {
+                lab.code(0, 0, &[ADD; 63]);
+                lab.code(0, 63, &[b(-63)]);
+                lab.flush();
+                lab.set_pc(0, LOW);
+                let first = lab.run(jit, 0, 640);
+                lab.map(0, 0, lab.entry(CODE, ALL ^ removed));
+                let before = lab.stats();
+                let second = lab.run(jit, 0, 6400);
+                assert_eq!((first.kind, second.kind), (KIND_BUDGET, KIND_BUDGET));
+                if jit {
+                    assert_eq!(lab.stats().translated, before.translated);
+                    // 同じ状態から、kwemu を呼ぶ回数を数える
+                    let jit = &lab.host.jit.as_ref().unwrap().jit;
+                    lab.put(lab.cpu + BUDGET, 6400);
+                    // SAFETY: 線形メモリは、動く間変わらない
+                    unsafe {
+                        let memory = &*lab.host.memory.as_ptr();
+                        let guest = Guest::new(memory.data, memory.size, lab.cpu, lab.regs(0));
+                        jit.run(&guest, || {
+                            calls.set(calls.get() + 1);
+                            call_c(|| kwemu_kw_run(lab.kernel, lab.cpu, lab.regs(0)))
+                        });
+                    }
+                } else {
+                    lab.run(false, 0, 6400);
+                }
+                vec![first, second]
+            });
+        }
+        assert!(calls.get() <= 4 * (6400 / 64 + 1), "{}", calls.get());
+        lab.finish();
+    });
 }
 
 thread_local! {

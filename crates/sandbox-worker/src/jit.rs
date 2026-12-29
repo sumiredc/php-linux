@@ -191,9 +191,9 @@ host_functions! {
             let before = (icount(), jit.stats());
             // SAFETY: kwemu と同じメモリ。他は上のとおり
             let kind = unsafe { jit.run(&guest, kwemu) };
-            let counted = |stats: JitStats| stats.translated + stats.kwemu;
+            let counted = |stats: JitStats| stats.translated.wrapping_add(stats.kwemu);
             debug_assert_eq!(
-                counted(jit.stats()) - counted(before.1),
+                counted(jit.stats()).wrapping_sub(counted(before.1)),
                 icount().wrapping_sub(before.0),
                 "JIT の統計が、カーネルに見せた命令の数と違う"
             );

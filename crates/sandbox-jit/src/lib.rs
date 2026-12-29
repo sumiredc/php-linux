@@ -166,7 +166,8 @@ impl Jit {
         let before = guest.icount();
         let kind = kwemu();
         let mut stats = self.stats.get();
-        stats.kwemu += guest.icount().wrapping_sub(before);
+        let retired = guest.icount().wrapping_sub(before);
+        stats.kwemu = stats.kwemu.wrapping_add(retired);
         self.stats.set(stats);
         kind
     }

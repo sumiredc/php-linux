@@ -33,7 +33,7 @@ impl Limits {
             + self.words * size_of::<u32>()
             + self.sites * size_of::<u32>()
             + self.sets * size_of::<[u32; WAYS]>()
-            + self.counters * size_of::<u64>()
+            + self.counters * size_of::<u16>()
     }
 }
 
@@ -86,8 +86,9 @@ pub struct Blocks {
     sites: Vec<u32>,
     /// ブロックの番号 + 1。0 は空き
     sets: Vec<[u32; WAYS]>,
-    /// 上位 48 ビットが pc、下位 16 ビットが実行した回数。別の番地とぶつかれば、数え直す
-    counters: Vec<u64>,
+    /// 実行した回数。ぶつかる番地は、同じ欄を共有する。少ない実行で変換されることはあるが、ぶつかり続けて
+    /// いつまでも変換されないことはない
+    counters: Vec<u16>,
 }
 
 impl Blocks {
@@ -112,8 +113,10 @@ impl Blocks {
     }
 
     fn hash(pc: u64, len: usize) -> usize {
-        // 近い番地も離れた番地も散らばるように、黄金比の逆数を掛けた上位を使う
-        ((pc >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & (len - 1)
+        // 近い番地も離れた番地も散らばるように、黄金比の逆数を掛けた最上位のビットを使う
+        let product = (pc >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        // len が 1 なら、64 ビットずらすことになる
+        product.checked_shr(64 - len.ilog2()).unwrap_or(0) as usize
     }
 
     /// `pc` から始まり、今の内容 `words` から変換したブロックの番号。
@@ -222,17 +225,12 @@ impl Blocks {
         (site / MAX_INSNS == at).then_some(site % MAX_INSNS)
     }
 
-    /// `pc` の実行を 1 回数え、今回を含む回数を返す。u16 で止まる。
+    /// `pc` の実行を 1 回数え、今回を含む回数を返す。ぶつかる番地の分も入る。u16 で止まる。
     pub fn count(&mut self, pc: u64) -> u32 {
         let slot = Self::hash(pc, self.counters.len());
         let counter = &mut self.counters[slot];
-        if *counter >> 16 != pc {
-            *counter = pc << 16;
-        }
-        if *counter as u16 != u16::MAX {
-            *counter += 1;
-        }
-        u32::from(*counter as u16)
+        *counter = counter.saturating_add(1);
+        (*counter).into()
     }
 }
 
@@ -316,16 +314,35 @@ mod tests {
 
     #[test]
     fn runs_are_counted_per_place() {
-        let mut blocks = Blocks::new(SMALL);
+        let mut blocks = Blocks::new(Limits::DEFAULT);
         assert_eq!([(); 3].map(|()| blocks.count(0x1000)), [1, 2, 3]);
+        assert_eq!(blocks.count(0x1004), 1);
         assert_eq!(blocks.count((1 << 48) - 4), 1);
-        // 組が 1 つなので、追い出された
-        assert_eq!(blocks.count(0x1000), 1);
         for _ in 0..70_000 {
             blocks.count(0x1000);
         }
         assert_eq!(blocks.count(0x1000), u32::from(u16::MAX));
-        assert_eq!(blocks.count(0x1004), 1);
+        // ぶつかる番地は、同じ回数を進める。どちらも、いずれ変換する回数に届く
+        let mut blocks = Blocks::new(SMALL);
+        let places = [0x1000, 0x2000, 0x1000, 0x2000];
+        assert_eq!(places.map(|pc| blocks.count(pc)), [1, 2, 3, 4]);
+    }
+
+    /// 続いた番地も、ページごとに同じ位置の番地も、表の全体に散らばる。
+    #[test]
+    fn hashes_are_spread() {
+        const LEN: usize = 1 << 16;
+        for (step, count) in [(4, 4 * LEN), (4, LEN), (64, LEN), (4096, LEN)] {
+            let mut used = vec![0; LEN];
+            for number in 0..count {
+                used[Blocks::hash(0x40_0000 + (step * number) as u64, LEN)] += 1;
+            }
+            let places = used.iter().filter(|count| **count > 0).count();
+            let most = used.iter().max().unwrap();
+            assert!(places > LEN / 2, "{step} {count}: {places}");
+            assert!(*most <= 4 * count.div_ceil(LEN), "{step} {count}: {most}");
+        }
+        assert_eq!(Blocks::hash(u64::MAX, 1), 0);
     }
 
     /// どの表も、一杯になっても確保し直さない。
@@ -337,7 +354,7 @@ mod tests {
                 + blocks.words.capacity() * 4
                 + blocks.sites.capacity() * 4
                 + blocks.sets.capacity() * 16
-                + blocks.counters.capacity() * 8
+                + blocks.counters.capacity() * 2
         };
         assert_eq!(bytes(&blocks), Limits::DEFAULT.bytes());
         assert!(Limits::DEFAULT.bytes() <= 20 << 20);
