@@ -250,9 +250,11 @@ fn a_session_ends_at_its_deadline() {
 }
 
 /// 終わって、まだ回収されていない状態になるまで待つ。
+/// ワーカーの終了を待つ。回収はしない。最初のスレッドが先に終わることがあるため、残りがないことも確かめる。
 fn wait_for_zombie(pid: i32) {
+    let threads = || fs::read_dir(format!("/proc/{pid}/task")).unwrap().count();
     let stat = || fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    while !stat().contains(") Z ") {
+    while threads() > 1 || !stat().contains(") Z ") {
         thread::sleep(Duration::from_millis(5));
     }
 }

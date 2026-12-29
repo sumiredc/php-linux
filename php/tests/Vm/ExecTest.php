@@ -167,10 +167,7 @@ final class ExecTest extends VmTestCase
         $session = Sandbox::open();
         [$worker] = self::children();
         self::assertTrue(posix_kill($worker, SIGKILL));
-        // 終わるのを待つ。最初のスレッドが先に終わることがあるため、残りがないことも確かめる。回収は .so がする
-        $running = static fn(): bool => count((array) scandir("/proc/{$worker}/task")) > 3
-            || !str_contains((string) file_get_contents("/proc/{$worker}/stat"), ') Z ');
-        for ($i = 0; $i < 200 && $running(); $i++) {
+        for ($i = 0; $i < 200 && self::isRunning($worker); $i++) {
             usleep(10_000);
         }
         $e = self::assertThrows(SessionClosedException::class, fn() => self::sh($session, 'true'));
