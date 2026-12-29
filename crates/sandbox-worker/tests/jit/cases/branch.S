@@ -19,7 +19,8 @@
 	sub	x25, x25, #1
 	cbz	x25, 5f
 	b	4b
-5:	bl	leaf
+5:	CHECK	"loop"
+	bl	leaf
 	mov	x4, x0
 	adr	x26, leaf
 	blr	x26
@@ -39,7 +40,7 @@
 	mov	x8, #174                // getuid: 0 for root, the same in both runs
 	svc	#0
 	mov	x7, #1
-	CHECK	"branch"
+	CHECK	"call"
 
 	// ---- self-modifying code ----
 	adr	x0, smc

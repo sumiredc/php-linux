@@ -3,11 +3,13 @@
 	adr	x19, rounds
 	ldr	x0, [x19, #8]
 	mov	sp, x0
-	ldp	x20, x21, [x19, #16]		// 済んだ周の数、書き出した周の数
+	ldr	x21, [x19]
+	ldr	x20, [x19, #16]
 	add	x20, x20, #1
-	cmp	x21, #WRITTEN_ROUNDS
-	b.eq	2f
-	add	x21, x21, #1
+	str	x20, [x19, #16]
+	cmp	x20, #FIRST_ROUNDS
+	ccmp	x20, x21, #4, hi
+	b.ne	2f
 	mrs	x2, tpidr_el0
 	adr	x1, records
 	sub	x2, x2, x1
@@ -15,9 +17,7 @@
 	adr	x1, data
 	mov	x2, #DATA_SIZE
 	bl	write
-2:	stp	x20, x21, [x19, #16]
-	ldr	x0, [x19]
-	cmp	x20, x0
+2:	cmp	x20, x21
 	b.lo	round
 	mov	x0, #0
 exit:
@@ -41,7 +41,7 @@ write:
 
 	.bss
 	.balign	16
-rounds:	.zero	32		// 動かす周の数、sp、済んだ周の数、書き出した周の数
+rounds:	.zero	32		// 動かす周の数、sp、済んだ周の数
 	.balign	4096
 data:	.zero	DATA_SIZE / 2
 page2:	.zero	DATA_SIZE / 2

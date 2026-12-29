@@ -2,6 +2,22 @@
 
 	adr	x24, page2
 	add	x5, x5, #(BROKEN == 1)
+	.if	BROKEN == 8
+	// 7 周目からの間違い
+	adr	x16, count
+	ldr	w17, [x16]
+	add	w17, w17, #1
+	str	w17, [x16]
+	cmp	w17, #7
+	cinc	x5, x5, hs
+	.pushsection .bss
+count:	.zero	4
+	.popsection
+	.else
+	.rept	6
+	nop
+	.endr
+	.endif
 	cmp	xzr, xzr
 	.if	BROKEN == 2
 	cmp	x5, x6

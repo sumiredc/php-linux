@@ -73,15 +73,19 @@
 	fmov	x12, v16.d[1]
 	fmov	v20.d[1], x0
 	fcmp	d16, d0
+	mrs	x2, nzcv
 	cset	x13, mi
 	fcmpe	d21, d0				// invalid: a NaN
+	mrs	x3, nzcv
 	cset	x14, vs
 	fcmp	d6, #0.0
+	mrs	x4, nzcv
 	cset	x15, lt
 	fccmp	d0, d1, #0x4, ne
 	cset	x16, eq
 	fcsel	d6, d0, d1, ge
 	fmov	d10, #-2.5
+	CHECK	"\name"
 	and	v0.16b, v16.16b, v17.16b
 	orr	v1.16b, v16.16b, v17.16b
 	eor	v2.16b, v16.16b, v17.16b
@@ -93,7 +97,7 @@
 	bif	v9.16b, v16.16b, v17.16b
 	mrs	x17, fpsr
 	mrs	x18, fpcr
-	CHECK	"\name"
+	CHECK	"\name-bit"
 .endm
 
 	// ---- scalar floating point and vector logic: the same operations

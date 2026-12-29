@@ -1,6 +1,7 @@
 // ゲストで動く差分テストの、始まりの部分。jit/guest.rs が、この後に cases/ の 1 つと epilogue.S をつなぐ。
 //
-// ケースは、命令を動かし、CHECK "名前" でその時点のレジスタを記録する。名前は 16 バイトまで。
+// ケースは、命令を動かし、CHECK "名前" でその時点のレジスタを記録する。名前は 16 バイトまで。記録する前に
+// 上書きした結果は、間違っていても見つからない。
 // - x0〜x30、v0〜v31、NZCV、FPCR、FPSR は、周の始めに決まった値になる (この下)。メモリは前の周のまま残る
 // - 読み書きには data (4 KiB) と、その次のページの page2 (4 KiB) を使う。周の終わりに全体を記録する
 // - 結果が時刻や割り込みで変わる物は、記録する前にレジスタから消す
@@ -8,8 +9,8 @@
 //
 // go-linux の internal/kernel/testdata/translate/insns.S を手本にした (MIT、LICENSE-go-linux)。
 
-	// 記録を書き出す周の数。それより後の周は、動かすだけになる (guest.rs の WRITTEN_ROUNDS と同じ)
-	.equ	WRITTEN_ROUNDS, 4
+	// 始めの FIRST_ROUNDS 周と最後の 1 周だけ、記録を書き出す (guest.rs と同じ)。途中の周は、動かすだけになる
+	.equ	FIRST_ROUNDS, 3
 	.equ	DATA_SIZE, 8192
 	.equ	RECORD_SIZE, 816
 	.equ	MAX_RECORDS, 256
@@ -29,7 +30,7 @@
 
 	.text
 	.globl	_start
-// 引数は周の数 (10 進数)
+// 引数は周の数 (10 進数で、FIRST_ROUNDS より大きい)
 _start:
 	ldr	x0, [sp, #16]
 	mov	x1, #0

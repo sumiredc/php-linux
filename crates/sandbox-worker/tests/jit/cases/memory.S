@@ -25,6 +25,7 @@
 	mov	x18, #-8
 	ldr	x18, [x19, x18, sxtx]
 	ldr	w28, [x19, w13, sxtw]
+	CHECK	"offset"
 	stp	x16, x17, [x24, #64]
 	ldp	x26, x27, [x24, #64]
 	stp	w5, w6, [x24, #-8]!
@@ -41,7 +42,7 @@
 	ldp	x23, x3, [sp, #32]
 	ldr	x4, [sp], #16
 	add	sp, sp, #64
-	CHECK	"integer"
+	CHECK	"pair-sp"
 	// SIMD and FP loads and stores, DUP, MOVI
 	dup	v0.2d, x8
 	dup	v1.4s, w9
@@ -90,7 +91,7 @@
 	cmp	x8, x8
 	ldr	x9, [x19]
 	str	x9, [x19, #8]
-	cset	x10, eq
+	cset	x14, eq
 	CHECK	"zva-page"
 
 	// ---- SIMD&FP loads and stores of every size and mode ----

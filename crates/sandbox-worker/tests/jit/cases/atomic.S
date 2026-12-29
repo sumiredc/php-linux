@@ -122,13 +122,9 @@
 	cbz	w12, 2f
 	subs	x28, x28, #1
 	b.ne	1b
-2:	mov	x28, #RETRY
-1:	ldxp	x13, x14, [x0]
-	stxp	w15, w1, w1, [x0, #0]	// 16 bytes: passes
-	cbz	w15, 2f
-	subs	x28, x28, #1
-	b.ne	1b
-2:	ldxr	w16, [x0]
+2:	ldxp	x13, x14, [x0]
+	stxp	w15, w1, w1, [x0, #0]	// 8 of the 16 bytes: this kwemu (ABI 7) fails it
+	ldxr	w16, [x0]
 	stxp	w17, w1, w1, [x0]	// another size: fails
 	ldxp	x19, x19, [x0]		// Rt = Rt2: Rt2 wins
 	ldp	x20, x21, [x0]
@@ -177,12 +173,14 @@
 	ldumin	x8, x12, [x0]
 	swpl	x1, x13, [x0]
 	stadd	x2, [x0]		// Rt = XZR
+	CHECK	"lse"
 	add	x6, x0, #8
 	ldaddb	w2, w14, [x6]
 	ldaddh	w8, w15, [x6]
 	ldsmaxh	w2, w16, [x6]
 	lduminb	w8, w17, [x6]
 	ldeoral	w1, w19, [x6]
+	CHECK	"lse-narrow"
 	mov	x24, #7
 	ldadd	x24, x25, [x0]		// registers that live in the state
 	swp	x26, x26, [x0]		// Rs = Rt
@@ -216,7 +214,7 @@
 	b.ne	1b
 2:	ldr	x16, [x0]
 	mov	x28, #0
-	CHECK	"lse"
+	CHECK	"cas"
 
 	// ---- CASP: X and W pairs, in homes or not, x30 with XZR ----
 	adr	x0, data

@@ -5,6 +5,7 @@
 use std::io::ErrorKind;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
@@ -19,7 +20,8 @@ pub const PROMPT: &str = "~ # ";
 
 pub struct Machine {
     pub handle: Handle,
-    result: Receiver<(io::Result<Exit>, Duration)>,
+    /// 複数のスレッドから同じ VM に触れるように、Mutex に入れる
+    result: Mutex<Receiver<(io::Result<Exit>, Duration)>>,
 }
 
 pub struct Finished {
@@ -53,7 +55,10 @@ impl Machine {
             let exit = Vm::new(config, shared).and_then(Vm::run);
             let _ = sender.send((exit, thread_cpu_time()));
         });
-        Self { handle, result }
+        Self {
+            handle,
+            result: Mutex::new(result),
+        }
     }
 
     pub fn console(&self) -> String {
@@ -108,7 +113,7 @@ impl Machine {
     }
 
     pub fn finish(self) -> Finished {
-        match self.result.recv_timeout(TIMEOUT) {
+        match self.result.lock().unwrap().recv_timeout(TIMEOUT) {
             Ok((exit, cpu)) => Finished {
                 exit: exit.unwrap(),
                 console: self.console(),

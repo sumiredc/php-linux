@@ -4,28 +4,36 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{fmt, fs};
 
-/// 始めの何周かは、結果を書き出す (`prelude.S` と同じ値)
-pub const WRITTEN_ROUNDS: usize = 4;
+/// 比べるときに動かす周の数。何度か動いてから変換される物が、最後の周では必ず機械語で動くように、
+/// 変換を始める回数 (`JitSettings::translate_from`) より十分に多くする
+pub const ROUNDS: usize = 64;
+/// 結果を書き出す周 (1 から数える)。`prelude.S` の `FIRST_ROUNDS` と、最後の 1 周
+pub const WRITTEN: [usize; 4] = [1, 2, 3, ROUNDS];
 const DATA_SIZE: usize = 8192;
 const RECORD_SIZE: usize = 816;
 const NAME_SIZE: usize = 16;
 
-/// `tests/jit/` の `source` を、ゲストで動く実行ファイルにする。
+/// `tests/jit/` のファイルを読む。
+pub fn source(file: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/jit")
+        .join(file);
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// アセンブリの `case` を、ゲストで動く実行ファイルにする。
 ///
 /// 固定した版の rustc が持つアセンブラとリンカだけを使う。どのホストでも同じ物ができ、できた物を
-/// リポジトリに置かずに済む。`definitions` は、ソースの前に置くアセンブリ。
-pub fn build(name: &str, source: &str, definitions: &str) -> Vec<u8> {
-    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/jit");
+/// リポジトリに置かずに済む。
+pub fn build(name: &str, case: &str) -> Vec<u8> {
     let output = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("jit-{name}"));
     let wrapper = output.with_extension("rs");
-    let include = |file: &str| format!("include_str!({:?})", sources.join(file));
     let text = format!(
         "#![no_std]\n#![no_main]\n\
          #[panic_handler]\nfn panic(_: &core::panic::PanicInfo) -> ! {{ loop {{}} }}\n\
-         core::arch::global_asm!({definitions:?}, {}, {}, {}, options(raw));\n",
-        include("prelude.S"),
-        include(source),
-        include("epilogue.S"),
+         core::arch::global_asm!({:?}, {case:?}, {:?}, options(raw));\n",
+        source("prelude.S"),
+        source("epilogue.S"),
     );
     fs::write(&wrapper, text).unwrap();
     let result = Command::new("rustc")
@@ -36,7 +44,7 @@ pub fn build(name: &str, source: &str, definitions: &str) -> Vec<u8> {
         .unwrap();
     assert!(
         result.status.success(),
-        "{source} を組み立てられない。rustup target add aarch64-unknown-none が要る:\n{}",
+        "{name} を組み立てられない。rustup target add aarch64-unknown-none が要る:\n{}",
         String::from_utf8_lossy(&result.stderr)
     );
     fs::read(output).unwrap()
@@ -65,12 +73,12 @@ impl fmt::Display for Difference {
     }
 }
 
-/// 出力が正しい形であることを確かめて、違う所を全て返す。
+/// [`ROUNDS`] 周動かした 2 つの出力を比べ、違う所を全て返す。出力の形も確かめる。
 pub fn compare(kwemu: &[u8], jit: &[u8]) -> Vec<Difference> {
-    let round_size = kwemu.len() / WRITTEN_ROUNDS;
+    let round_size = kwemu.len() / WRITTEN.len();
     let records = round_size.saturating_sub(DATA_SIZE);
     assert!(
-        kwemu.len().is_multiple_of(WRITTEN_ROUNDS)
+        kwemu.len().is_multiple_of(WRITTEN.len())
             && records > 0
             && records.is_multiple_of(RECORD_SIZE),
         "kwemu の出力の大きさが不正: {}",
@@ -79,7 +87,7 @@ pub fn compare(kwemu: &[u8], jit: &[u8]) -> Vec<Difference> {
     let mut differences = Vec::new();
     if kwemu.len() != jit.len() {
         differences.push(Difference {
-            round: WRITTEN_ROUNDS,
+            round: ROUNDS,
             place: "出力の大きさ".into(),
             kwemu: kwemu.len().to_string(),
             jit: jit.len().to_string(),
@@ -97,14 +105,14 @@ pub fn compare(kwemu: &[u8], jit: &[u8]) -> Vec<Difference> {
             && actual != &kwemu[range.clone()]
         {
             differences.push(Difference {
-                round: round + 1,
+                round: WRITTEN[round],
                 place: place(),
                 kwemu: hex(&kwemu[range]),
                 jit: hex(actual),
             });
         }
     };
-    for round in 0..WRITTEN_ROUNDS {
+    for round in 0..WRITTEN.len() {
         for record in (0..records).step_by(RECORD_SIZE) {
             let start = round * round_size + record;
             let name = kwemu[start..start + NAME_SIZE].trim_ascii_end();

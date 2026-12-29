@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Python 入りのイメージを確かめ、測る。PR ごとの CI では動かさない (手動の .github/workflows/bench.yml から使う)。先に images/build-python.sh と、lib/ への
-# install.sh (ci/local.sh kernel でもよい) を実行しておく。
+# Python 入りのイメージを確かめ、測る。PR ごとの CI では動かさない (手動の .github/workflows/bench.yml から使う)。
+# 先に images/build-python.sh と、lib/ への install.sh (ci/local.sh kernel でもよい) を実行しておく。
 #   bench/run.sh check   PRD のコード例を動かす
 #   bench/run.sh [回数]  速度を、JIT なし、JIT あり、同じ CPU のネイティブで比べる (既定は 3 回で、1 分半ほどかかる)
 #   bench/run.sh kw-run [回数]  JIT が速くできる部分の割合を測る (bench/kw-run.sh)
