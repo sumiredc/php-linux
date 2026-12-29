@@ -78,7 +78,7 @@ final class Session
      *
      * @throws Exception\FileException 書けないとき。種類は `getErrorCode()` で分かり、`not_found` (パスの途中が
      *     ディレクトリでない)、`permission_denied`、`not_regular_file` (ディレクトリやシンボリックリンク)、
-     *     `no_space` のどれか。セッションは使い続けられる
+     *     `no_space` (空き容量、メモリ、プロセス数の不足) のどれか。セッションは使い続けられる
      * @throws Exception\SandboxException
      */
     public function writeFile(
@@ -100,8 +100,8 @@ final class Session
      * @return string バイト列
      *
      * @throws Exception\FileException 読めないとき。種類は `getErrorCode()` で分かり、`not_found`、
-     *     `permission_denied`、`not_regular_file` (ディレクトリや FIFO)、`too_large` のどれか。セッションは
-     *     使い続けられる
+     *     `permission_denied`、`not_regular_file` (ディレクトリや FIFO)、`too_large`、`no_space` (メモリかプロセス数の
+     *     不足) のどれか。セッションは使い続けられる
      * @throws Exception\SandboxException
      */
     public function readFile(string $path, int $maxBytes = 8388608): string

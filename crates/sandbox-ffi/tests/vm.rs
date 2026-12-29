@@ -357,6 +357,7 @@ fn file_failures_are_classified_and_keep_the_session() {
         echo old >mine; chown user mine; chmod 400 mine
         echo old >root-file; echo old >unreadable; chmod 600 unreadable
         echo old >/tmp/sticky; chmod 666 /tmp/sticky
+        echo old >mounted; chmod 666 mounted; mount --bind mounted mounted
         ln -s mine link; ln -s absent dangling; ln -s loop loop; ln -s /tmp dir-link
         mkfifo fifo; chmod 666 fifo; printf 12345 >five; chown user five";
     session.root_sh(prepare).assert_success();
@@ -389,6 +390,7 @@ fn file_failures_are_classified_and_keep_the_session() {
         ("/dev/null", special, special),
         ("/sys/class/net/lo/speed", special, denied),
         ("/work/link", "", special),
+        ("/work/mounted", "", special),
     ] {
         for (code, outcome) in [
             (read, session.read_file(path.as_bytes(), LIMIT)),
@@ -500,4 +502,72 @@ fn a_lying_guest_cannot_exceed_the_limit() {
     session
         .read_file(b"/work/f", 10)
         .assert_dead("session_closed", "手順");
+}
+
+/// 手順が壊れていれば、書き込みを成功や容量の不足にせず、VM を破棄する。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn a_broken_write_procedure_is_not_a_success() {
+    // 途中の緩衝には入り切らない大きさ
+    let data = vec![1; LIMIT];
+    let fake = "#!/tmp/busybox sh\\n";
+    let early = "成功したと伝えてきた";
+    for (break_it, expected) in [
+        (
+            format!("printf '{fake}exit 0\\n' >/tmp/f; mv /tmp/f /bin/sh"),
+            early,
+        ),
+        (
+            format!(
+                "printf '{fake}exit 0\\n' >/tmp/f; printf '{fake}echo {LIMIT}\\n' >/tmp/g
+                chmod 755 /tmp/g; mv /tmp/f /bin/cat; mv /tmp/g \"$(command -v stat)\""
+            ),
+            early,
+        ),
+        ("rm /bin/cat".into(), "Code(127)"),
+        ("rm \"$(command -v stat)\"".into(), "Code(127)"),
+        ("rm \"$(command -v mktemp)\"".into(), "Code(127)"),
+    ] {
+        let session = open();
+        let prepare = format!("cp \"$(command -v busybox)\" /tmp/busybox; umask 0; {break_it}");
+        let prepare = prepare.replace("; mv /tmp/f", "; chmod 755 /tmp/f; mv /tmp/f");
+        session.root_sh(&prepare).assert_success();
+        let outcome = session.write_file(b"/work/f", &data);
+        outcome.assert_dead("engine_error", expected);
+        assert_eq!(children(), Vec::<i32>::new());
+    }
+}
+
+/// `exec` を続けられる状態なら、ファイル操作も VM を破棄しない。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn too_many_processes_do_not_end_the_session() {
+    let session = open();
+    session.write_file(b"/work/f", b"kept").assert_ok();
+    // 上限まで増やしてから、1 つずつ空ける。init が回収するまでに、1 秒ほどかかる
+    let fill = "while :; do sleep 1000 >/dev/null 2>&1 & done";
+    let outcome = session.sh(fill, b"");
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(stderr.contains("can't fork"), "{outcome:?}");
+    let mut short = 0;
+    for free in 0..3 {
+        assert_eq!(session.sh("exit 0", b"").meta["exit_code"], 0, "{free}");
+        for outcome in [
+            session.read_file(b"/work/f", 4),
+            session.write_file(b"/work/f", b"kept"),
+        ] {
+            eprintln!("{free}: {}", outcome.meta);
+            assert_eq!(outcome.meta["session_alive"], true);
+            if outcome.status() != "ok" {
+                outcome.assert_file_error("no_space");
+                short += 1;
+            }
+        }
+        let kill = "kill $(pidof sleep | cut -d ' ' -f 1); sleep 1.1";
+        session.root_sh(kill).assert_success();
+    }
+    assert!(short >= 2, "{short}");
+    session.root_sh("killall sleep; sleep 1.1").assert_success();
+    assert_eq!(session.read_file(b"/work/f", 4).stdout, b"kept");
+    round_trip(&session, "/work/f", b"new");
 }
