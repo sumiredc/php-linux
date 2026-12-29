@@ -89,10 +89,16 @@ final class SessionTest extends VmTestCase
             $sh('echo kept >/tmp/f');
             $children = [
                 function () use ($sh, $session) {
-                    try {
-                        $sh('echo broken >/tmp/f');
-                    } catch (PhpLinux\Exception\InvalidArgumentException $e) {
-                        echo $e->getErrorCode(), ' ', var_export($e->isSessionAlive(), true), ' ', $e->getMessage(), "\n";
+                    foreach ([
+                        fn() => $sh('echo broken >/tmp/f'),
+                        fn() => $session->writeFile('/tmp/f', 'broken'),
+                        fn() => $session->readFile('/tmp/f'),
+                    ] as $call) {
+                        try {
+                            $call();
+                        } catch (PhpLinux\Exception\InvalidArgumentException $e) {
+                            echo $e->getErrorCode(), ' ', var_export($e->isSessionAlive(), true), ' ', $e->getMessage(), "\n";
+                        }
                     }
                     $session->close();
                     try {
@@ -115,7 +121,7 @@ final class SessionTest extends VmTestCase
             }
             PHP);
         self::assertSame(
-            "invalid_request false fork した子プロセスからは、親プロセスのセッションを使えない\n"
+            str_repeat("invalid_request false fork した子プロセスからは、親プロセスのセッションを使えない\n", 3)
                 . "session_closed\n0 kept\n0 kept\n",
             $stdout,
         );
