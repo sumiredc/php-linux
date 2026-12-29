@@ -43,7 +43,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Instant;
 use std::{io, mem, panic, ptr, thread};
 
-use sandbox_proto::{IMAGE_FD, WORKER_FD, exit_status};
+use sandbox_proto::{IMAGE_FD, Open, WORKER_FD, exit_status};
 
 use crate::block::Image;
 use crate::event::Event;
@@ -77,14 +77,20 @@ pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
 
     let socket = Arc::new(socket);
     let watchdog = Watchdog::start(socket.clone(), started).expect("スレッドを作れない");
-    let (start, memory_mb) = mpsc::channel();
+    let (start, open) = mpsc::channel();
     let mut control = Control::new(socket, watchdog, handle.clone(), end.clone(), start);
     thread::Builder::new()
         .name("control".into())
         .spawn(move || terminate(control.run()))
         .expect("スレッドを作れない");
 
-    let memory_mb = memory_mb.recv().expect("control はプロセスの終了まで残る");
+    // 分解して受け取り、渡し忘れた設定を未使用の警告で見つける
+    let Open {
+        memory_limit_mb: memory_mb,
+        jit,
+        session_timeout_ms: _,
+        idle_timeout_ms: _,
+    } = open.recv().expect("control はプロセスの終了まで残る");
     let reason = match Image::new(image) {
         Ok(image) => {
             let config = Config {
@@ -92,6 +98,7 @@ pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
                 cmdline: cmdline.to_vec(),
                 initrd: initrd.to_vec(),
                 image: Some(image),
+                jit,
             };
             match run_vm(config, handle) {
                 Ok(exit) => describe(exit),

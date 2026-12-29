@@ -135,6 +135,18 @@ pub(crate) fn leave_host(outer: bool) {
     set_in_host(outer);
 }
 
+/// ホスト関数から C に入る。入る前の状態を返す。
+pub(crate) fn enter_c() -> bool {
+    let outer = CURRENT.get().is_some_and(|context| context.in_host);
+    set_in_host(false);
+    outer
+}
+
+/// `outer` は [`enter_c`] が返した値
+pub(crate) fn leave_c(outer: bool) {
+    set_in_host(outer);
+}
+
 fn set_in_host(in_host: bool) {
     // シグナルハンドラーが読むため、前後のメモリアクセスと順番を入れ替えさせない
     compiler_fence(Ordering::SeqCst);

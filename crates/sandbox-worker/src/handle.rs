@@ -1,10 +1,11 @@
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::event::Event;
+use crate::jit::JitCalls;
 use crate::vsock::Vsock;
 
 const CONSOLE_TAIL: usize = 64 * 1024;
@@ -34,6 +35,16 @@ struct Shared {
     vsock: Mutex<Vsock>,
     tasks: AtomicUsize,
     peak_tasks: AtomicUsize,
+    jit_calls: JitCounters,
+}
+
+/// [`JitCalls`] の各項目
+#[derive(Default)]
+pub(crate) struct JitCounters {
+    pub(crate) run: AtomicU64,
+    pub(crate) set_pgd: AtomicU64,
+    pub(crate) flush_all: AtomicU64,
+    pub(crate) flush_range: AtomicU64,
 }
 
 struct Console {
@@ -53,6 +64,7 @@ impl Handle {
             vsock: Mutex::new(Vsock::new()),
             tasks: AtomicUsize::new(0),
             peak_tasks: AtomicUsize::new(0),
+            jit_calls: JitCounters::default(),
         })))
     }
 
@@ -88,6 +100,22 @@ impl Handle {
     pub(crate) fn set_tasks(&self, count: usize) {
         self.0.tasks.store(count, Ordering::Relaxed);
         self.0.peak_tasks.fetch_max(count, Ordering::Relaxed);
+    }
+
+    /// JIT を使う VM が、差し替えた関数を通った回数。使わない VM では増えない。
+    pub fn jit_calls(&self) -> JitCalls {
+        let calls = &self.0.jit_calls;
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        JitCalls {
+            run: load(&calls.run),
+            set_pgd: load(&calls.set_pgd),
+            flush_all: load(&calls.flush_all),
+            flush_range: load(&calls.flush_range),
+        }
+    }
+
+    pub(crate) fn count_jit(&self, counter: impl FnOnce(&JitCounters) -> &AtomicU64) {
+        counter(&self.0.jit_calls).fetch_add(1, Ordering::Relaxed);
     }
 
     /// まだ渡していない割り込みのビットを取り出す。

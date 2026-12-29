@@ -90,6 +90,22 @@ fn options_reach_the_guest() {
     assert_eq!(outcome.meta["session_alive"], true);
 }
 
+/// 代表的な操作だけを動かす。詳しい比較は、ワーカーのテストにある。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn a_vm_with_the_jit_gives_the_same_results() {
+    let data = binary(1_000_000);
+    let script = "cat >f; sha256sum f; seq 3000 | awk '{ s += $1 / 7 } END { print s }'; exit 3";
+    let [expected, actual] = [false, true].map(|jit| {
+        let session = open_with(&json!({"jit": jit}));
+        let outcome = session.sh(script, &data);
+        round_trip(&session, "/work/g", &data);
+        (outcome.stdout, outcome.meta["exit_code"].clone())
+    });
+    assert_eq!(expected.1, 3);
+    assert_eq!(actual, expected);
+}
+
 #[test]
 #[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
 fn a_worker_killed_during_a_command_is_an_engine_error() {

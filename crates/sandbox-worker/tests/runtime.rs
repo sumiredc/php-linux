@@ -12,7 +12,7 @@ use std::{env, ptr};
 
 use sandbox_worker::{
     Memory, RawFuncRef, RawFuncRefTable, RawMemory, Runtime, Stack, Step, Suspender, Task, Trap,
-    WASM_PAGE_SIZE, host_functions,
+    WASM_PAGE_SIZE, call_c, host_functions,
 };
 
 unsafe extern "C" {
@@ -386,6 +386,66 @@ fn a_host_function_drops_its_values_before_trapping() {
     assert!(SHARED_BY_FAILING.try_lock().is_ok());
 }
 
+host_functions! {
+    /// JIT が差し替えた関数のように、ホスト関数の本体から C に戻る。`argument` は `Inner`
+    fn reentering(argument: *mut c_void) {
+        // SAFETY: 呼び出し側が、動いている間だけ有効な Inner を渡す。ロックも借用も持たない
+        unsafe {
+            let Inner { memory, call } = *argument.cast();
+            call_c(|| match call {
+                Call::OutOfBounds => drop(fx_load8(memory, SIZE, 0)),
+                Call::DivideByZero => drop(fx_div(1, 0)),
+                Call::Overflow => drop(fx_recurse(u32::MAX)),
+                Call::Nested => fx_consume(0, nested),
+                Call::Nothing | Call::NothingThenFault => {}
+            });
+            if matches!(call, Call::NothingThenFault) {
+                fx_load8(memory, SIZE, 0);
+            }
+        }
+        Ok(())
+    }
+
+    fn nested() {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Inner {
+    memory: *mut RawMemory,
+    call: Call,
+}
+
+#[derive(Clone, Copy)]
+enum Call {
+    OutOfBounds,
+    DivideByZero,
+    Overflow,
+    Nested,
+    Nothing,
+    NothingThenFault,
+}
+
+fn reenter(vm: &Vm, call: Call) -> Result<(), Trap> {
+    run!(vm, |memory| {
+        let mut inner = Inner { memory, call };
+        fx_callback(reentering, (&raw mut inner).cast())
+    })
+}
+
+#[test]
+fn traps_in_c_called_by_a_host_function_end_the_task() {
+    let vm = Vm::new();
+    for _ in 0..3 {
+        assert_eq!(reenter(&vm, Call::OutOfBounds), Err(OOB));
+        assert_eq!(reenter(&vm, Call::DivideByZero), Err(Trap::DivideByZero));
+        assert_eq!(reenter(&vm, Call::Overflow), Err(Trap::StackExhausted));
+        assert_eq!(reenter(&vm, Call::Nested), Ok(()));
+        assert_eq!(reenter(&vm, Call::Nothing), Ok(()));
+    }
+}
+
 #[test]
 fn traps_can_repeat() {
     let vm = Vm::new();
@@ -613,6 +673,11 @@ crash_test!(stack_overflow_in_a_host_function, SIGSEGV, || {
 crash_test!(out_of_bounds_in_a_host_function, SIGSEGV, || {
     let vm = Vm::new();
     let _ = run!(vm, |m| fx_callback(trusting_the_guest, m.cast()));
+});
+
+// C から戻った後は、またホスト関数として扱う
+crash_test!(out_of_bounds_after_calling_c, SIGSEGV, || {
+    let _ = reenter(&Vm::new(), Call::NothingThenFault);
 });
 
 crash_test!(wasm_rt_trap_in_a_host_function, SIGABRT, || {

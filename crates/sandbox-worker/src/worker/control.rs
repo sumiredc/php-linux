@@ -40,8 +40,8 @@ pub(super) struct Control {
     handle: Handle,
     vm_end: Arc<VmEnd>,
     vm_ended: bool,
-    /// メモリ量を渡すと、メインスレッドが VM を動かし始める
-    start: Sender<u32>,
+    /// 検査した設定を渡すと、メインスレッドが VM を動かし始める
+    start: Sender<Open>,
     /// 終わると決めた後の期限。相手が読まなくても、これを過ぎたら終了する
     give_up_at: Option<Instant>,
 }
@@ -136,7 +136,7 @@ impl Control {
         watchdog: Arc<Watchdog>,
         handle: Handle,
         vm_end: Arc<VmEnd>,
-        start: Sender<u32>,
+        start: Sender<Open>,
     ) -> Self {
         Self {
             socket,
@@ -170,14 +170,15 @@ impl Control {
     fn serve(&mut self) -> Result<std::convert::Infallible> {
         // 相手の版を見る前に送る。違っていても、相手はこれで気付ける
         self.send_bytes(&preamble())?;
-        let Request::Open(Open {
+        let Request::Open(open) = self.receive()? else {
+            return Err(unexpected());
+        };
+        let Open {
             memory_limit_mb,
             session_timeout_ms,
             idle_timeout_ms,
-        }) = self.receive()?
-        else {
-            return Err(unexpected());
-        };
+            jit: _,
+        } = open;
         if !MEMORY_MB.contains(&memory_limit_mb) {
             return Err(Stop::Protocol(format!(
                 "memory_limit_mb が範囲外: {memory_limit_mb}"
@@ -195,9 +196,7 @@ impl Control {
             Duration::from_millis(session_timeout_ms),
             Duration::from_millis(idle_timeout_ms),
         );
-        self.start
-            .send(memory_limit_mb)
-            .expect("メインスレッドは待っている");
+        self.start.send(open).expect("メインスレッドは待っている");
         let stream = self.boot()?;
         self.set_up(stream, max_processes(memory_limit_mb))?;
         self.send(&Reply::Done)?;

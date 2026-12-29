@@ -215,6 +215,7 @@ mod linked {
             memory_limit_mb,
             session_timeout_ms,
             idle_timeout_ms,
+            jit: false,
         })
     }
 

@@ -25,18 +25,23 @@ defined=$(nm -g --defined-only "$out/libkernel.a" | awk 'NF == 3 { print $3 }' |
 undefined=$(nm -g --undefined-only "$out/libkernel.a" | awk 'NF == 2 { print $2 }' | sort -u)
 imports=$(comm -13 <(echo "$defined") <(echo "$undefined"))
 
-# 起動に使う関数と、JIT で差し替える関数 (PRD §5.4)
+# 起動に使う関数と、JIT が差し替えた元の関数 (hook.sh)
 for name in wasm2c_kernel_{instantiate,free,get_func_type,min_env_memory,max_env_memory} \
   w2c_kernel_{0x5Fstart,ret_from_fork,kw_resume,wasm_host_irqs,kw_abi_version} \
-  w2c_kernel_kw_{run,set_pgd,flush_tlb_all,flush_tlb_range}; do
+  kwemu_kw_{run,set_pgd,flush_tlb_all,flush_tlb_range}; do
   grep -qx "$name" <<<"$defined" || fail "$name がない"
+done
+# カーネルからの呼び出しは、ワーカーの関数に届く
+for name in w2c_kernel_kw_{run,set_pgd,flush_tlb_all,flush_tlb_range}; do
+  grep -qx "$name" <<<"$imports" || fail "$name が差し替えられていない"
 done
 
 # ランタイムは sandbox-worker が持つ。wasm2c 付属の実装 (Apache-2.0) を混ぜない
 ! grep -E '^_?wasm_rt_' <<<"$defined" || fail 'ランタイムの実装が入っている'
 
-# 外に求めてよいのは、ホスト関数、自作ヘッダーで宣言したランタイム、libc、libm、libgcc だけ
+# 外に求めてよいのは、ホスト関数、JIT が差し替える関数、自作ヘッダーで宣言したランタイム、libc、libm、libgcc だけ
 allowed='w2c_(env|unkernel|wasi__snapshot__preview1)_.+'
+allowed+='|w2c_kernel_kw_(run|set_pgd|flush_tlb_all|flush_tlb_range)'
 allowed+='|wasm_rt_(trap|is_initialized|grow_memory|allocate_funcref_table|free_funcref_table)'
 allowed+='|mem(cpy|move|set|cmp)|__assert_fail|_GLOBAL_OFFSET_TABLE_'
 allowed+='|(floor|ceil|trunc|nearbyint|sqrt|__isnan)f?|__popcount[ds]i2'

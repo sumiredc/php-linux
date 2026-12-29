@@ -17,6 +17,7 @@ final readonly class Config
      * @param int $idleTimeoutMs 最後の呼び出しが終わってから、次の呼び出しまでの期限。過ぎると VM は終了する。
      *     1 から 86400000
      * @param int $ioTimeoutMs `writeFile()` と `readFile()` 1 回の期限。1 から 86400000
+     * @param bool $jit ゲストの計算に JIT を使う。まだ変換する命令がなく、速さは変わらない
      */
     public function __construct(
         public ?string $image = null,

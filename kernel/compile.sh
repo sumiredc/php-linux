@@ -34,8 +34,8 @@ step C への変換
 "$wabt/bin/wasm2c" build/unkernel.wasm --module-name=kernel --num-outputs=48 --output=build/c/kernel.c
 cp build/c/kernel.h include/wasm-rt.h build/out/include/
 
-# JIT (PRD §5.4) で kw_run などを差し替えるときは、ここで build/c の定義を改名する。
-# 同じファイル内からも呼ばれるため、リンク時の差し替えでは漏れる。
+step JIT が差し替える関数の改名
+./hook.sh build/c
 
 step コンパイル
 cflags=(

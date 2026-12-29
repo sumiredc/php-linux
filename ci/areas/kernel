@@ -1,5 +1,5 @@
 ^kernel/
-^crates/sandbox-(worker|proto|ffi)/
+^crates/sandbox-(worker|proto|ffi|jit)/
 ^images/
 ^install\.sh$
 ^Cargo\.(toml|lock)$

@@ -160,6 +160,7 @@ fn no_argument_breaks_a_host_function() {
                 Step::Yield(Event::Switch(_)) => switches += 1,
                 Step::Yield(Event::Exit(_)) => break "exit",
                 Step::Yield(Event::ForkRejected) => break "fork rejected",
+                Step::Yield(Event::Violation(text)) => panic!("{name}: {text}"),
                 Step::Trap(Trap::Unreachable) => break "trap",
                 Step::Trap(trap) => panic!("{name}: {trap:?}"),
                 Step::Done => break "done",

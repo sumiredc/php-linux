@@ -44,6 +44,16 @@ final class ExecTest extends VmTestCase
         self::assertSame("0\n", $session->exec(['id', '-u'], user: 'root')->stdout);
     }
 
+    public function testJitDoesNotChangeTheResult(): void
+    {
+        $data = random_bytes(300_000);
+        $session = Sandbox::open(new Config(jit: true));
+        $result = self::exec($session, ['sha256sum'], stdin: $data);
+        self::assertSame(hash('sha256', $data) . "  -\n", $result->stdout);
+        $session->writeFile('/work/f', $data);
+        self::assertTrue($session->readFile('/work/f') === $data);
+    }
+
     public function testBinaryDataSurvives(): void
     {
         $session = Sandbox::open();
@@ -108,7 +118,6 @@ final class ExecTest extends VmTestCase
             new Config(image: ''),
             new Config(image: ChildPhp::root() . '/lib/alpine.erofs'),
             new Config(image: "\xff"),
-            new Config(jit: true),
             new Config(bootTimeoutMs: 0),
             new Config(ioTimeoutMs: 0),
             new Config(sessionTimeoutMs: 0),
@@ -182,7 +191,7 @@ final class ExecTest extends VmTestCase
         // 渡した値が届く
         self::assertThrows(InvalidArgumentException::class, fn() => Sandbox::run(['a'], timeoutMs: 0));
         self::assertThrows(InvalidArgumentException::class, fn() => Sandbox::run(['a'], env: ['=' => '']));
-        self::assertThrows(InvalidArgumentException::class, fn() => Sandbox::run(['a'], '', new Config(jit: true)));
+        self::assertThrows(InvalidArgumentException::class, fn() => Sandbox::run(['a'], '', new Config(memoryLimitMb: 1)));
         self::assertSame([], self::children());
     }
 }
