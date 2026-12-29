@@ -3,6 +3,8 @@
 mod common;
 
 use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
@@ -103,6 +105,55 @@ fn a_worker_killed_during_a_command_is_an_engine_error() {
     let outcome = session.sh("true", b"");
     outcome.assert_dead("session_closed", "シグナル 9");
     assert_eq!(outcome.meta["error"]["code"], "worker_died");
+}
+
+/// 本物のワーカーに、許可していないシステムコールを呼ばせる。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn a_worker_that_breaks_out_is_killed_by_seccomp() {
+    for name in ["php-linux-worke", "control"] {
+        let session = open();
+        let worker = only_child();
+        let tasks = fs::read_dir(format!("/proc/{worker}/task")).unwrap();
+        let tasks: Vec<_> = tasks.map(|task| task.unwrap().path()).collect();
+        assert_eq!(tasks.len(), 2);
+        let is_target =
+            |task: &PathBuf| fs::read_to_string(task.join("comm")).unwrap().trim_end() == name;
+        let thread = tasks.into_iter().find(is_target).unwrap();
+        let outcome = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(500));
+                let output = inject_syscall(&thread, libc::SYS_socket);
+                if !output.status.success() {
+                    // 終わらない exec を待たずに失敗させる
+                    kill(worker);
+                    panic!("{output:?}");
+                }
+            });
+            session.sh("echo before; sleep 1000", b"")
+        });
+        outcome.assert_dead("engine_error", "シグナル 31");
+        assert_eq!(outcome.stdout, b"before\n");
+        assert_eq!(children(), Vec::<i32>::new());
+    }
+}
+
+/// 特権で、スレッドが次に呼ぶシステムコールをすり替える (`ci/inject-syscall.pl`)。
+fn inject_syscall(task: &Path, number: libc::c_long) -> Output {
+    let mut command = match std::env::var_os("SANDBOX_PRIVILEGED_PERL") {
+        Some(perl) => Command::new(perl),
+        None => {
+            let mut sudo = Command::new("sudo");
+            sudo.args(["-n", "perl"]);
+            sudo
+        }
+    };
+    command
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/inject-syscall.pl"))
+        .arg(task.file_name().unwrap())
+        .arg(number.to_string())
+        .output()
+        .unwrap()
 }
 
 #[test]

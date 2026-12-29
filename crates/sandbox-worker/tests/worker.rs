@@ -1066,6 +1066,60 @@ mod linked {
         worker.expect_exit(exit_status::ENGINE);
     }
 
+    /// 中身は `worker::seccomp` のテストで確かめる。
+    #[test]
+    fn seccomp_covers_every_thread_before_the_vm_runs() {
+        // コンテナなどが先にかけた物も数えられるため、増えたことを見る
+        let filters = |worker: &Worker| -> Vec<u32> {
+            let count = |status: &String| {
+                assert!(!status.contains("\nSeccomp:\t1\n"), "{status}");
+                let count = status
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Seccomp_filters:"));
+                count.unwrap().trim().parse().unwrap()
+            };
+            worker.threads("status").iter().map(count).collect()
+        };
+        let mut worker = Worker::greeted();
+        let before = filters(&worker)[0];
+        worker.send(&open(128));
+        assert_eq!(worker.reply(), Some(Reply::Done));
+        assert_eq!(filters(&worker), [before + 1; 2]);
+        worker.close();
+
+        for errno in [libc::ENOSYS, libc::EINVAL, libc::EPERM] {
+            let mut worker = Worker::with_changes(alpine().into(), |command| {
+                let install = (0, libc::SECCOMP_SET_MODE_FILTER, true);
+                deny(command, libc::SYS_seccomp, install, errno);
+            });
+            (&worker.socket).write_all(&preamble()).unwrap();
+            worker.send(&open(128));
+            let message = worker.engine_failure();
+            assert!(message.contains("seccomp を適用できない"), "{message}");
+            // カーネルは動いていない
+            assert!(!message.contains("コンソール"), "{message}");
+            worker.expect_exit(exit_status::ENGINE);
+        }
+    }
+
+    /// `mmap(PROT_READ)` で得たメモリまで実行できるようになる、古い互換動作を使わせない。
+    #[test]
+    fn the_worker_does_not_ask_for_an_executable_stack() {
+        let elf = fs::read(env!("CARGO_BIN_EXE_php-linux-worker")).unwrap();
+        let number = |at: usize, len: usize| {
+            let mut bytes = [0; 8];
+            bytes[..len].copy_from_slice(&elf[at..at + len]);
+            u64::from_le_bytes(bytes)
+        };
+        let (table, size, count) = (number(32, 8), number(54, 2), number(56, 2));
+        let headers = (0..count).map(|i| (table + i * size) as usize);
+        let flags: Vec<_> = headers
+            .filter(|at| number(*at, 4) == u64::from(libc::PT_GNU_STACK))
+            .map(|at| number(at + 4, 4) as u32)
+            .collect();
+        assert_eq!(flags, [libc::PF_R | libc::PF_W]);
+    }
+
     #[test]
     fn a_wrong_file_descriptor_is_a_setup_error() {
         let datagram = UnixDatagram::pair().unwrap().0;

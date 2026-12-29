@@ -32,6 +32,7 @@
 mod control;
 mod files;
 mod isolation;
+pub(crate) mod seccomp;
 mod setup;
 
 use std::fs::File;
@@ -111,7 +112,11 @@ fn run_vm(config: Config, handle: Handle) -> io::Result<Exit> {
     let vm = Vm::new(config, handle)?;
     // 2. rlimit。seccomp の後では、prlimit を呼べない
     isolation::limit_resources(&budget)?;
-    // 3. seccomp を全スレッドに適用する (#20)
+    // 3. seccomp を全スレッドに適用する。スレッドは、作り終えるだけでなく、動き始めていること。control は、
+    //    ここまでに要求を受け取っている
+    seccomp::apply().map_err(|error| {
+        io::Error::new(error.kind(), format!("seccomp を適用できない: {error}"))
+    })?;
     vm.run()
 }
 
