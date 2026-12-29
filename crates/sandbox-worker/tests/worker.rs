@@ -985,7 +985,11 @@ mod linked {
         for data in [&b"1"[..], b"123"] {
             let worker = Worker::opened();
             worker.send(&write_file("/tmp/a", 2));
-            send_stdin(&worker.socket, data).unwrap();
+            // 大きすぎれば、終わりを送る前にワーカーが閉じることがある
+            if let Err(error) = send_stdin(&worker.socket, data) {
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+                assert!(data.len() > 2);
+            }
             refused(worker, "size");
         }
         let worker = Worker::opened();
