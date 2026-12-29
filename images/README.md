@@ -12,16 +12,17 @@ images/fetch.sh   # 基本イメージ (unkernel の Alpine、約 4 MB) を imag
 
 ```sh
 images/build-python.sh   # images/out/python.erofs (約 22 MB) を作る。Docker が要り、1〜2 分かかる
-./install.sh lib
+./install.sh lib         # cargo build --release の後に。macOS では代わりに ci/local.sh kernel を使う (lib/ まで作る)
 cp images/python/php-linux-images.json lib/   # alpine と python を登録する。既にある設定は置き換わる
 bench/run.sh check       # PRD のコード例を、このイメージで動かす
 ```
 
-`new Config(image: 'python', memoryLimitMb: 256)` で使う。`lib/` 以外に置くときは、イメージを写し、設定ファイルのパスを直す。
+`new Config(image: 'python', memoryLimitMb: 256)` で使う。軽いスクリプトなら、`memoryLimitMb` は既定値 (128) でも動く。`lib/` 以外に置くときは、イメージを写し、設定ファイルのパスを直す。
 
 - 中身は、基本イメージに、公式の Docker イメージ (`python:3.13`、Alpine 版) の Python と、足りない共有ライブラリを足した物。ゲストは aarch64 なので arm64 の物を使うが、ビルド中に arm64 のプログラムは動かさないため、x86_64 のホストでも作れる。
 - 標準ライブラリの `.pyc` を入れてある。元のイメージにはなく、ゲストの `user` は標準ライブラリの隣に書けないため、ないと起動のたびにコンパイルする。`.pyc` は元の `.py` と照合しない。標準ライブラリを書き換えたイメージを作るときは、`.pyc` も作り直す。
 - 材料が同じなら、同じ内容のイメージになる。ただし、erofs を作る `erofs-utils` は Debian trixie のパッケージで、版を固定していないため、更新されると変わりうる。
+- できたイメージには、GPL の物 (BusyBox、readline、gdbm など) が入る。手元で使うだけなら問題ないが、イメージを配るときは、それぞれのライセンスに従う。
 
 ## 要件
 

@@ -101,7 +101,7 @@ echo Sandbox::run(['id'])->stdout;
 
 Python 入りのイメージは `images/build-python.sh` で作る。作り方と、イメージの要件は [images/README.md](images/README.md) を参照。
 
-JIT がまだないため、ゲストの計算はネイティブより大幅に遅い。手元の測定では、Python の整数計算が約 74 倍、起動が約 28 倍 (約 0.4 秒) で、2,000 行の CSV を集計するスクリプトに 2〜3 秒かかる (PC が混んでいると、その 2 倍近く)。`exec()` の `timeoutMs` の既定値 (5 秒) では足りないことがあるため、Python を動かすときは延ばす。測定の条件と結果は [PRD.md](PRD.md) の §3 を参照。
+JIT がまだないため、ゲストの計算はネイティブより大幅に遅い。手元の測定では、Python の整数計算が約 74 倍、起動が約 28 倍 (約 0.4 秒) で、2,000 行の CSV を集計するスクリプトに 2〜3 秒かかる (PC が混んでいると、その 2 倍近く)。`exec()` の `timeoutMs` の既定値 (5 秒) では足りないことがあるため、Python を動かすときは、まず `timeoutMs: 30000` ほどに延ばし、実際のスクリプトを測って、その 2 倍以上を残す (過ぎると VM ごと破棄される)。PHP-FPM では、`request_terminate_timeout` も合わせて延ばす。測定の条件と結果は [PRD.md](PRD.md) の §3 を参照。
 
 ### PHP-FPM
 
