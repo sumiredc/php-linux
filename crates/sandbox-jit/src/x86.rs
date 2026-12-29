@@ -10,11 +10,13 @@
 //!
 //! どの処理もバイト列を扱うだけで、ホストの CPU によらない。両方の CPU でコンパイルし、テストする。
 
-mod asm;
+pub mod asm;
 mod decode;
+pub mod registers;
 pub mod stubs;
 #[cfg(test)]
 mod tests;
+pub mod verify;
 
 /// 汎用レジスタ。符号の番号は [`asm`] と [`decode`] が別々に持つ
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,6 +336,10 @@ pub enum Inst {
         mem: Mem,
     },
     Return,
+    /// INT3。実行すると例外 (#BP) になるため、通常の実行では届かない所にだけ置く。
+    ///
+    /// CPU は、無条件の分岐の直後のバイトを、分岐と分かる前に投機実行することがある。INT3 はそこで止める
+    Breakpoint,
 }
 
 /// 命令が読み書きする、レジスタの一部
@@ -526,7 +532,8 @@ impl Inst {
             | Self::FlagsToAh
             | Self::Jump { .. }
             | Self::JumpIf { .. }
-            | Self::JumpMemory { .. } => [None; 3],
+            | Self::JumpMemory { .. }
+            | Self::Breakpoint => [None; 3],
         };
         operands.into_iter().flatten()
     }
@@ -583,7 +590,8 @@ impl Inst {
             | Self::Jump { .. }
             | Self::JumpIf { .. }
             | Self::JumpRegister { .. }
-            | Self::JumpMemory { .. } => [None; 2],
+            | Self::JumpMemory { .. }
+            | Self::Breakpoint => [None; 2],
         };
         operands.into_iter().flatten()
     }
@@ -631,7 +639,8 @@ impl Inst {
             | Self::AddAl { .. }
             | Self::Jump { .. }
             | Self::JumpIf { .. }
-            | Self::JumpRegister { .. } => return None,
+            | Self::JumpRegister { .. }
+            | Self::Breakpoint => return None,
         };
         Some(Access { mem, size, kind })
     }
@@ -674,7 +683,8 @@ impl Inst {
             | Self::JumpIf { .. }
             | Self::JumpRegister { .. }
             | Self::JumpMemory { .. }
-            | Self::Return => false,
+            | Self::Return
+            | Self::Breakpoint => false,
         }
     }
 
@@ -778,7 +788,8 @@ impl Inst {
             | Self::Jump { .. }
             | Self::JumpRegister { .. }
             | Self::JumpMemory { .. }
-            | Self::Return => FlagEffect::default(),
+            | Self::Return
+            | Self::Breakpoint => FlagEffect::default(),
         }
     }
 }

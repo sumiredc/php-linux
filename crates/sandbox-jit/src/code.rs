@@ -21,9 +21,10 @@ use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::{self, NonNull};
 
-use crate::block::{ExitReason, Stub, Translation};
+use crate::block::{ExitReason, MAX_INSNS, Stub, Translation};
 use crate::state::{self, LinkSlot, State};
 use crate::x86::stubs::{self as host, Common};
+use crate::x86::verify::{MAX_CODE, Reason, Refusal, verify};
 
 const MIB: usize = 1 << 20;
 
@@ -50,6 +51,21 @@ const _: () = assert!(TABLE_BYTES + 16 * MIB < DATA_BYTES);
 /// ブロックの先頭を揃える大きさ
 const ALIGN: usize = 16;
 
+/// ブロックの間を埋める INT3
+const BREAKPOINT: u8 = 0xcc;
+
+/// 使う大きさ。終わりの分岐の直後への投機実行が、次に置くブロックや、捨てたブロックの残りへ進まないように、必ず
+/// 1 バイト以上の INT3 で区切る
+fn footprint(code: &[u8]) -> usize {
+    (code.len() + 1).next_multiple_of(ALIGN)
+}
+
+/// `at` に 4 バイトを書く。範囲の外なら、何もせずに false を返す
+fn put(code: &mut [u8], at: usize, value: u32) -> bool {
+    let place = code.get_mut(at..).and_then(|rest| rest.first_chunk_mut());
+    place.map(|place| *place = value.to_le_bytes()).is_some()
+}
+
 pub struct CodeArea {
     writable: Mapping,
     executable: Mapping,
@@ -70,6 +86,15 @@ pub struct Placed {
     pub code: u64,
     /// [`Translation::links`] の順に割り当てた、連結の番号
     pub links: Range<u32>,
+}
+
+/// 置かなかった理由
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unplaced {
+    /// 機械語か連結の表が一杯。[`CodeArea::clear`] の後なら入る
+    Full,
+    /// 検証器が通さなかった ([`crate::Stats::refused`])。このブロックは kwemu で動かす
+    Refused(Refusal),
 }
 
 impl CodeArea {
@@ -101,7 +126,9 @@ impl CodeArea {
             common,
             fresh: false,
         };
-        area.write(0, &area.common.code.clone());
+        let mut common = area.common.code.clone();
+        common.resize(footprint(&common), BREAKPOINT);
+        area.write(0, &common);
         area.clear();
         let quiet = 0;
         // SAFETY: quiet は読める
@@ -112,53 +139,106 @@ impl CodeArea {
         }
     }
 
-    /// ブロックを置く。機械語か連結の表に入りきらなければ None で、何も変えない。
+    /// `pc` から始まるブロックを確かめて置く。置けなければ、何も変えない。
+    ///
+    /// `metered` は、呼び出し側がどちらの版として動かすか。`translation` の中身は、付随情報も含めて信用しない。
+    pub fn place(
+        &mut self,
+        pc: u64,
+        translation: &Translation,
+        metered: bool,
+    ) -> Result<Placed, Unplaced> {
+        let numbered = self.number_links(translation)?;
+        let links = self.next_links(&numbered);
+        verify(pc, &numbered, metered, links).map_err(Unplaced::Refused)?;
+        // SAFETY: 確かめた
+        Ok(unsafe { self.install(numbered) })
+    }
+
+    /// 検証器を通さずに置く。テストが手で書いたブロックに使う。
     ///
     /// # Safety
     ///
-    /// `translation` は、検証器を通した物か、ゲストの値を含まない固定の物であること。
-    pub unsafe fn place(&mut self, translation: &Translation) -> Option<Placed> {
-        let Translation {
-            code, stubs, links, ..
-        } = translation;
-        let (start, first) = (self.used, self.links_used);
-        let next = start + code.len().next_multiple_of(ALIGN);
-        let last = first + links.len();
-        if next > CODE_BYTES || last > LINKS {
-            return None;
+    /// 動かすなら、正しいブロックであること。付随情報は、機械語の中を指すこと。
+    #[cfg(test)]
+    pub unsafe fn place_unverified(
+        &mut self,
+        translation: &Translation,
+    ) -> Result<Placed, Unplaced> {
+        let numbered = self.number_links(translation)?;
+        // SAFETY: 呼び出し側の条件による
+        Ok(unsafe { self.install(numbered) })
+    }
+
+    /// 入ることを確かめ、割り当てる連結の番号を書き込んだ写しを作る。
+    fn number_links(&self, translation: &Translation) -> Result<Translation, Unplaced> {
+        let refused = |at, reason| Err(Unplaced::Refused(Refusal { at, reason }));
+        let Translation { code, links, .. } = translation;
+        // 大きすぎる物は、空の領域にも入らない。「一杯」にすると、捨ててやり直しても終わらない
+        if code.len() > MAX_CODE {
+            return refused(0, Reason::Shape);
         }
-        let mut code = code.clone();
-        let mut put = |at: usize, value: u32| {
-            code[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        };
-        for stub in stubs {
+        if links.len() > MAX_INSNS + 1 {
+            return refused(0, Reason::LinkRef);
+        }
+        if self.used + footprint(code) > CODE_BYTES || self.links_used + links.len() > LINKS {
+            return Err(Unplaced::Full);
+        }
+        let mut numbered = translation.clone();
+        for (slot, link) in (self.links_used..).zip(links) {
+            if !put(&mut numbered.code, link.at, state::link_index(slot as u32)) {
+                return refused(link.at, Reason::LinkRef);
+            }
+        }
+        Ok(numbered)
+    }
+
+    /// 次のブロックに割り当てる連結の番号
+    fn next_links(&self, translation: &Translation) -> Range<u32> {
+        let first = self.links_used;
+        first as u32..(first + translation.links.len()) as u32
+    }
+
+    /// 共通コードへの飛び先と連結の表を書き、ブロックを置く。
+    ///
+    /// # Safety
+    ///
+    /// `translation` は、[`CodeArea::number_links`] の結果で、その後に検証器を通した物であること。
+    unsafe fn install(&mut self, translation: Translation) -> Placed {
+        let links = self.next_links(&translation);
+        let start = self.used;
+        let next = start + footprint(&translation.code);
+        let mut code = translation.code;
+        for stub in &translation.stubs {
             // 領域は 2 GiB より小さく、必ず届く
             let target = self.common.offset(stub.stub) as i32;
-            put(stub.at, (target - (start + stub.at + 4) as i32) as u32);
+            let relative = target - (start + stub.at + 4) as i32;
+            let written = put(&mut code, stub.at, relative as u32);
+            debug_assert!(written, "検証器が、範囲の外の StubRef を通した");
         }
         let unlinked = self.address(self.common.offset(Stub::Unlinked));
-        for (slot, link) in (first..).zip(links) {
-            put(link.at, state::link_index(slot as u32));
+        for (slot, link) in links.clone().zip(&translation.links) {
             let entry = LinkSlot {
                 code: unlinked,
                 pc: link.pc,
             };
-            // SAFETY: slot は LINKS より小さく、機械語は止まっている
-            unsafe { self.link(slot).write(entry) };
+            // SAFETY: 番号は LINKS より小さく、機械語は止まっている
+            unsafe { self.link(slot as usize).write(entry) };
         }
+        code.resize(next - start, BREAKPOINT);
         self.write(start, &code);
-        (self.used, self.links_used) = (next, last);
-        Some(Placed {
+        (self.used, self.links_used) = (next, links.end as usize);
+        Placed {
             code: self.address(start),
-            links: first as u32..last as u32,
-        })
+            links,
+        }
     }
 
     /// 置いたブロックを全て捨てる。領域の先頭から書き直せるようになる。
     ///
     /// ブロックの番地を持つ他の表 (実行ループの記録) は、呼び出し側が同時に捨てる。
     pub fn clear(&mut self) {
-        self.used = self.common.code.len().next_multiple_of(ALIGN);
+        self.used = footprint(&self.common.code);
         self.links_used = 0;
         let state = self.state();
         state.clear_jump_cache();
@@ -186,10 +266,15 @@ impl CodeArea {
     ///
     /// # Safety
     ///
-    /// - `block` は、[`CodeArea::place`] で置き、その後 [`CodeArea::clear`] で捨てていない物であること。
+    /// - `block` は、[`CodeArea::place`] で置き (テストでは、正しいと分かっている他の物でもよい)、その後 [`CodeArea::clear`] で捨てていない物であること。
     /// - [`State`] の中の番地 (`interrupt_word`、`vector_registers`、TLB) は、機械語が使う間、全て有効なこと。
     ///   ジャンプキャッシュと連結の表は、捨てていないブロックだけを指すこと。
+    ///
+    /// # Panics
+    ///
+    /// `budget` が負のとき。検証器は 0 以上を前提にする。負の数から引くと、あふれて正になりうる。
     pub unsafe fn run(&mut self, block: u64, budget: i64) -> i64 {
+        assert!(budget >= 0, "命令数の残りが負: {budget}");
         debug_assert!(
             (self.address(0)..self.address(self.used)).contains(&block),
             "ブロックの番地が領域の外にある"
@@ -221,16 +306,15 @@ impl CodeArea {
         self.clear();
         assert_eq!(start, self.used, "使っている領域は確かめられない");
         self.state().interrupt_word = interrupt_word as u64;
-        // SAFETY: ブロックは固定の物で、割り込みのワードの他に、State の外を触らない
-        let left = unsafe {
-            let block = self.place(&host::jump_to(pc)).expect("空の領域に入る");
-            self.run(block.code, BUDGET)
-        };
+        let block = self.place(0, &host::jump_to(pc), false);
+        let block = block.expect("固定のブロックは、空の領域に入り、検証器を通る");
+        // SAFETY: 置いたばかりで、割り込みのワードは読める。ジャンプキャッシュは空
+        let left = unsafe { self.run(block.code, BUDGET) };
         let state = self.state();
         state.interrupt_word = 0;
         let end = (left, state.exit_reason, state.exit_pc);
         self.clear();
-        end == (BUDGET, ExitReason::Lookup as u64, pc)
+        end == (BUDGET - 1, ExitReason::Lookup as u64, pc)
     }
 
     /// 実行用の写しでの番地
@@ -310,7 +394,10 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     use super::*;
-    use crate::block::LinkRef;
+    use crate::block::{LinkRef, StubRef};
+    use crate::x86::asm::Assembler;
+    use crate::x86::registers::{ARGUMENT, BUDGET, STATE};
+    use crate::x86::{AluOp, Cond, Inst, Mem, Scale, Width};
 
     /// 共通コードのテスト (`x86/stubs/tests.rs`) も使う
     impl CodeArea {
@@ -405,10 +492,10 @@ mod tests {
         assert!(code * 4096 <= 4 * MIB, "{code}");
         assert!(area.tables.resident() * 4096 <= 4 * MIB);
 
-        let block = filler(4096, 64);
+        let block = filler(4095, 64);
         let mut last = None;
         // SAFETY: 動かさない
-        while let Some(placed) = unsafe { area.place(&block) } {
+        while let Ok(placed) = unsafe { area.place_unverified(&block) } {
             last = Some(placed);
         }
         let last = last.unwrap();
@@ -417,7 +504,10 @@ mod tests {
         // 入らなければ、何も変えない
         let used = (area.used, area.links_used);
         // SAFETY: 動かさない
-        assert_eq!(unsafe { area.place(&block) }, None);
+        assert_eq!(
+            unsafe { area.place_unverified(&block) },
+            Err(Unplaced::Full)
+        );
         assert_eq!((area.used, area.links_used), used);
 
         area.state().epochs.fill(1);
@@ -444,7 +534,7 @@ mod tests {
         // 書き直しても増えない
         area.clear();
         // SAFETY: 動かさない
-        assert!(unsafe { area.place(&block) }.is_some());
+        assert!(unsafe { area.place_unverified(&block) }.is_ok());
         let again = area.writable.resident() + area.executable.resident();
         assert_eq!(again * 4096, code);
     }
@@ -452,18 +542,183 @@ mod tests {
     #[test]
     fn links_can_run_out_before_the_code() {
         let mut area = CodeArea::new().unwrap();
-        let block = filler(1024, 256);
-        for index in 0..LINKS / 256 {
+        let block = filler(256, 64);
+        for index in 0..LINKS / 64 {
             // SAFETY: 動かさない
-            let placed = unsafe { area.place(&block) }.unwrap();
-            assert_eq!(placed.links.start as usize, index * 256);
+            let placed = unsafe { area.place_unverified(&block) }.unwrap();
+            assert_eq!(placed.links.start as usize, index * 64);
         }
         assert!(area.used < CODE_BYTES);
         // SAFETY: 動かさない
         unsafe {
-            assert_eq!(area.place(&filler(16, 1)), None);
-            assert!(area.place(&filler(16, 0)).is_some());
+            assert_eq!(area.place_unverified(&filler(16, 1)), Err(Unplaced::Full));
+            assert!(area.place_unverified(&filler(16, 0)).is_ok());
         }
+    }
+
+    const PC: u64 = 0x40_1000;
+
+    /// 1 命令を課金し、`pc` へ連結で進むブロック
+    fn linked(pc: u64) -> Translation {
+        let mut asm = Assembler::default();
+        asm.emit(Inst::AluImmediate {
+            width: Width::W64,
+            op: AluOp::Sub,
+            dst: BUDGET,
+            imm: 1,
+        });
+        let short = asm.jump_if(Cond::Sign);
+        // 番号は置くときに書き込む。32 ビットの即値になる値を入れておく
+        asm.emit(Inst::MoveImmediate {
+            dst: ARGUMENT,
+            value: u64::from(u32::MAX),
+        });
+        let link = asm.position() - 4;
+        asm.jump_indirect(Inst::JumpMemory {
+            mem: Mem {
+                base: STATE,
+                index: Some((ARGUMENT, Scale::Eight)),
+                displacement: 0,
+            },
+        });
+        asm.patch(short, asm.position());
+        let start = asm.code_address(ARGUMENT);
+        asm.patch(start, 0);
+        let budget = asm.jump();
+        Translation {
+            code: asm.finish(),
+            insns: 1,
+            stubs: vec![StubRef {
+                at: budget,
+                stub: Stub::Budget,
+            }],
+            links: vec![LinkRef { at: link, pc }],
+            ..Translation::default()
+        }
+    }
+
+    /// 検証器を通って置いたブロックが、連結の表を通って、書いた pc へ進む。
+    #[test]
+    fn a_verified_block_runs() {
+        let mut area = CodeArea::new().unwrap();
+        let word = 0_u32;
+        area.state().interrupt_word = &raw const word as u64;
+        for (number, pc) in [PC + 8, PC + 16].into_iter().enumerate() {
+            let placed = area.place(PC, &linked(pc), false).unwrap();
+            assert_eq!(placed.links, number as u32..number as u32 + 1);
+            // SAFETY: 確かめたブロックで、割り込みのワードは読める
+            let left = unsafe { area.run(placed.code, 10) };
+            let state = area.state();
+            let end = (left, state.exit_reason, state.exit_pc);
+            assert_eq!(end, (9, ExitReason::Lookup as u64, pc));
+            // SAFETY: 同上。残りが足りなければ、ブロックの番地を持って戻る
+            assert_eq!(unsafe { area.run(placed.code, 0) }, -1);
+            let state = area.state();
+            let end = (state.exit_reason, state.exit_pc);
+            assert_eq!(end, (ExitReason::Budget as u64, placed.code));
+        }
+    }
+
+    #[test]
+    fn refused_blocks_change_nothing() {
+        let mut area = CodeArea::new().unwrap();
+        area.place(PC, &linked(PC + 8), false).unwrap();
+        let used = (area.used, area.links_used);
+        let mut refused = |change: &dyn Fn(&mut Translation)| {
+            let mut block = linked(PC + 8);
+            change(&mut block);
+            let Err(Unplaced::Refused(refusal)) = area.place(PC, &block, false) else {
+                panic!("通った");
+            };
+            assert_eq!((area.used, area.links_used), used);
+            // SAFETY: 表の中で、機械語は止まっている
+            assert_eq!(unsafe { area.link(used.1).read() }.code, 0);
+            refusal.reason
+        };
+        // 書き込む場所の嘘。範囲の外でも panic しない
+        let good = linked(PC + 8);
+        let end = good.code.len();
+        for at in (0..end + 8).chain([usize::MAX - 4, usize::MAX - 3, usize::MAX]) {
+            if at != good.links[0].at {
+                let reason = refused(&|t| t.links[0].at = at);
+                assert!(at < end - 3 || reason == Reason::LinkRef, "{at}");
+            }
+            if at != good.stubs[0].at {
+                assert_eq!(refused(&|t| t.stubs[0].at = at), Reason::StubRef, "{at}");
+            }
+        }
+        // 2 つが重なり、後の番号が前の番号を壊す
+        for distance in 0..4 {
+            refused(&|t| {
+                let LinkRef { at, pc } = t.links[0];
+                t.links.push(LinkRef {
+                    at: at + distance,
+                    pc,
+                });
+            });
+        }
+        assert_eq!(refused(&|t| t.metered = true), Reason::Shape);
+        assert_eq!(refused(&|t| t.insns = 2), Reason::Charge);
+        // 空の領域にも入らない物は、「一杯」ではない
+        assert_eq!(
+            refused(&|t| t.code.resize(CODE_BYTES + 1, BREAKPOINT)),
+            Reason::Shape
+        );
+        assert_eq!(
+            refused(&|t| t.links = vec![t.links[0]; LINKS + 1]),
+            Reason::LinkRef
+        );
+    }
+
+    #[test]
+    fn a_full_area_is_not_a_refusal() {
+        let mut area = CodeArea::new().unwrap();
+        area.skip_links(LINKS);
+        let placed = area.place(PC, &linked(PC + 8), false);
+        assert_eq!(placed, Err(Unplaced::Full));
+        area.clear();
+        assert!(area.place(PC, &linked(PC + 8), false).is_ok());
+    }
+
+    /// 終わりの分岐の直後への投機実行は、隣のブロックにも、捨てたブロックの残りにも進まない。
+    #[test]
+    fn blocks_are_separated() {
+        let mut area = CodeArea::new().unwrap();
+        // SAFETY: 動かさない
+        let old = unsafe { area.place_unverified(&filler(1000, 0)) }.unwrap();
+        // SAFETY: 書き込み用の写しの中
+        unsafe {
+            let start = area.writable.base.as_ptr().add(area.used - 1008);
+            start.write_bytes(0xc3, 1008);
+        }
+        let byte = |area: &CodeArea, at: usize| {
+            // SAFETY: 領域の中で、機械語は止まっている
+            unsafe { area.executable.base.as_ptr().add(at).read() }
+        };
+        area.clear();
+        assert_eq!(byte(&area, area.used - 1), BREAKPOINT);
+        for len in 1..=2 * ALIGN {
+            let start = area.used;
+            let mut block = filler(len, 0);
+            block.code.fill(0xc3);
+            // SAFETY: 動かさない
+            let placed = unsafe { area.place_unverified(&block) }.unwrap();
+            assert!(placed.code >= old.code);
+            assert_eq!(byte(&area, start + len - 1), 0xc3);
+            for at in start + len..area.used {
+                assert_eq!(byte(&area, at), BREAKPOINT);
+            }
+            assert!(start + len < area.used);
+        }
+    }
+
+    #[test]
+    #[should_panic = "命令数の残りが負"]
+    fn a_negative_budget_does_not_enter() {
+        let mut area = CodeArea::new().unwrap();
+        let placed = area.place(PC, &linked(PC + 8), false).unwrap();
+        // SAFETY: 確かめたブロック。入る前に止まる
+        unsafe { area.run(placed.code, -1) };
     }
 
     /// 書き込み用の写しの番地は、機械語が読める所にはない。
@@ -471,7 +726,7 @@ mod tests {
     fn the_writable_address_is_not_visible() {
         let mut area = CodeArea::new().unwrap();
         // SAFETY: 動かさない
-        unsafe { area.place(&filler(64, 2)) }.unwrap();
+        unsafe { area.place_unverified(&filler(64, 2)) }.unwrap();
         let secret = area.writable.range();
         for (mapping, len) in [(&area.tables, TABLE_BYTES), (&area.executable, area.used)] {
             for at in 0..len - 7 {

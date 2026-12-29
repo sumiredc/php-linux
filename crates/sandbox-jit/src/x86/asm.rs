@@ -111,10 +111,19 @@ impl Assembler {
         self.code
     }
 
-    /// 飛び先が後で決まる JMP。[`Assembler::patch`] と [`crate::block::StubRef`] に渡す位置を返す
+    /// 飛び先が後で決まる JMP と、その直後への投機実行を止める INT3。
+    /// [`Assembler::patch`] と [`crate::block::StubRef`] に渡す位置を返す
     pub fn jump(&mut self) -> usize {
         self.emit(Inst::Jump { relative: 0 });
-        self.position() - 4
+        let at = self.position() - 4;
+        self.emit(Inst::Breakpoint);
+        at
+    }
+
+    /// 間接分岐か RET と、その直後への投機実行を止める INT3
+    pub fn jump_indirect(&mut self, inst: Inst) {
+        self.emit(inst);
+        self.emit(Inst::Breakpoint);
     }
 
     /// 飛び先が後で決まる Jcc
@@ -306,6 +315,7 @@ impl Assembler {
             Inst::JumpRegister { reg } => self.op(W32, &[0xff], Field::Digit(4), Rm::Reg(reg)),
             Inst::JumpMemory { mem } => self.op(W32, &[0xff], Field::Digit(4), Rm::Mem(mem)),
             Inst::Return => self.code.push(0xc3),
+            Inst::Breakpoint => self.code.push(0xcc),
         }
     }
 
