@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # .so から本物のワーカーを動かすテスト。カーネル CI で動かす。先に kernel/build.sh と images/fetch.sh を実行して
 # おく。
+#   ci/ffi.sh        テストを動かす
+#   ci/ffi.sh build  ビルドして、PHP のテスト (ci/php-vm.sh) で使う lib/ に置くだけ
 set -euxo pipefail
 cd "$(dirname "$0")/.."
 
 export SANDBOX_REQUIRE_KERNEL=1
 # 配布する物と同じ、最適化したビルドで動かす。エラーの検査は、軽量 CI でも最適化なしで動く
 cargo build --package sandbox-ffi --package sandbox-worker --locked --release
+if [[ ${1-} == build ]]; then
+  ./install.sh lib
+  exit
+fi
 cargo test --package sandbox-ffi --locked --release -- --include-ignored
 
 dir=$(mktemp -d)
@@ -35,6 +41,3 @@ for name in 'a b' 日本語 'a"b' $'a\n'; do
   done
   [[ -z $(ls -A "$dir/$name") ]]
 done
-
-# この後の PHP のテスト (ci/php-vm.sh) で使う
-./install.sh lib
