@@ -125,7 +125,13 @@ impl Input {
             fields: std::array::from_fn(|_| value(rng)),
             pages: entries
                 .iter()
-                .map(|_| (0..PAGE).map(|_| rng.next() as u8).collect())
+                .map(|_| {
+                    let mut page = vec![0; PAGE];
+                    for word in page.chunks_mut(8) {
+                        word.copy_from_slice(&rng.next().to_le_bytes());
+                    }
+                    page
+                })
                 .collect(),
             interrupt: u32::from(rng.below(4) == 0),
             retired: rng.next() >> 20,

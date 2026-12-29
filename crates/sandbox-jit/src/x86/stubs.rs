@@ -103,7 +103,7 @@ impl Assembler {
         });
     }
 
-    fn copy(&mut self, dst: Gpr, src: Gpr) {
+    pub(super) fn copy(&mut self, dst: Gpr, src: Gpr) {
         self.emit(Inst::Move {
             width: Width::W64,
             dst,
@@ -115,7 +115,7 @@ impl Assembler {
         self.emit(Inst::MoveImmediate { dst, value });
     }
 
-    fn alu(&mut self, op: AluOp, dst: Gpr, src: Gpr) {
+    pub(super) fn alu(&mut self, op: AluOp, dst: Gpr, src: Gpr) {
         self.emit(Inst::Alu {
             width: Width::W64,
             op,
@@ -130,6 +130,15 @@ impl Assembler {
             op,
             dst,
             imm: i32::try_from(imm).expect("表の大きさは 31 ビットに収まる"),
+        });
+    }
+
+    pub(super) fn alu_immediate_32(&mut self, op: AluOp, dst: Gpr, imm: i32) {
+        self.emit(Inst::AluImmediate {
+            width: Width::W32,
+            op,
+            dst,
+            imm,
         });
     }
 

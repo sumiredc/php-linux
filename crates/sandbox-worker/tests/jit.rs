@@ -26,6 +26,7 @@ mod common;
 mod guest;
 #[cfg(kernel_linked)]
 #[path = "jit/random.rs"]
+#[expect(dead_code, reason = "src/jit/differential.rs だけが使う物がある")]
 mod random;
 
 #[cfg(kernel_linked)]
@@ -51,24 +52,45 @@ mod linked {
     }
 
     const INSTRUCTIONS: &[Case] = &[
-        Case::new("integer"),
-        Case::new("memory"),
-        Case::new("branch"),
         Case {
-            // ケースの始めの MOV 2 つと、ケースの外の分だけ
-            kwemu_per_round: || cfg!(target_arch = "x86_64").then_some(127),
+            kwemu_per_round: || common_kwemu(12, 0),
+            ..Case::new("integer")
+        },
+        Case::new("memory"),
+        Case {
+            // 書き換えるコードの読み書きと、DC と IC が 4 つずつ
+            kwemu_per_round: || common_kwemu(3, 8),
+            ..Case::new("branch")
+        },
+        Case {
+            kwemu_per_round: || common_kwemu(1, 0),
             ..Case::new("control")
         },
         Case::new("rewrite"),
-        Case::new("system"),
+        Case {
+            // 有効な拡張か kwemu の版で値が変わる ID レジスタ 3 つと、FPCR と FPSR の読み書き 14 個
+            kwemu_per_round: || common_kwemu(4, 3 + 14),
+            ..Case::new("system")
+        },
         Case::new("atomic"),
         Case::new("float"),
         Case::new("vector"),
         Case {
             source: |_| random::integer(24),
+            // 組ごとに、始めの値を読む LDP が 14 個と LDR が 1 つ
+            kwemu_per_round: || common_kwemu(24, 24 * 15),
             ..Case::new("random-integer")
         },
     ];
+
+    /// ケースの `others` 個の他に kwemu で動く、どのケースにも共通の命令の数。
+    ///
+    /// 全てメモリと V レジスタの読み書きか、FPCR と FPSR の読み書きになる。`checks` は CHECK の数
+    fn common_kwemu(checks: u64, others: u64) -> Option<u64> {
+        const ROUND: u64 = 53;
+        const CHECK: u64 = 49;
+        cfg!(target_arch = "x86_64").then_some(ROUND + CHECK * checks + others)
+    }
 
     impl Case {
         const fn new(name: &'static str) -> Self {
@@ -100,19 +122,29 @@ mod linked {
                 translated_percent: || None,
             }
         }
+
+        /// 変換できるホストで求める割合。測った値 (66% と 84%) より少し低くする
+        const fn percent(self, translated_percent: fn() -> Option<u64>) -> Self {
+            Self {
+                translated_percent,
+                ..self
+            }
+        }
     }
 
     /// どれも、時刻や pid で変わる物を出力しない。
     const PROGRAMS: &[Program] = &[
         Program::new(
             "シェルのループ",
-            "i=0; s=1; while [ $i -lt 5000 ]; do s=$((s * 31 % 65521)); i=$((i+1)); done; echo $s",
-        ),
+            "i=0; s=1; while [ $i -lt 2000 ]; do s=$((s * 31 % 65521)); i=$((i+1)); done; echo $s",
+        )
+        .percent(|| cfg!(target_arch = "x86_64").then_some(60)),
         Program::new(
             "浮動小数点",
             "awk 'BEGIN { for (i = 1; i < 500; i++) x += sin(i) / i; print x, exp(1) }'",
         ),
-        Program::new("sha256sum", "head -c 1000000 /dev/zero | sha256sum"),
+        Program::new("sha256sum", "head -c 400000 /dev/zero | sha256sum")
+            .percent(|| cfg!(target_arch = "x86_64").then_some(80)),
         Program::new(
             "ハッシュ",
             "seq 3000 | tee /tmp/seq | md5sum; sha1sum /tmp/seq; sha512sum /tmp/seq",
@@ -232,6 +264,25 @@ mod linked {
         problems
     }
 
+    /// 数えるには多くの周が要るため、最適化したビルドだけにする。命令の数は、どちらのビルドでも、
+    /// `src/jit/differential.rs` が `kw_run` の 1 回ごとに確かめる
+    const COUNTS: bool = !cfg!(debug_assertions);
+
+    /// 置いてあるケースの 1 周の命令の数が、kwemu と同じで、機械語で動いているか。
+    fn check_counts(kwemu: &Machine, jit: &Machine, case: &Case) -> Vec<String> {
+        let (expected, actual) = thread::scope(|scope| {
+            let expected = scope.spawn(|| per_round(kwemu));
+            let actual = per_round(jit);
+            (expected.join().unwrap(), actual)
+        });
+        report(&format!("{}: 1 周あたり {actual:?}", case.name));
+        let mut problems = Vec::from_iter(check_count(expected, actual).err());
+        if let Some(limit) = (case.kwemu_per_round)() {
+            problems.extend(check_rounds(actual, limit).err());
+        }
+        problems
+    }
+
     /// 1 つのケースを、全て kwemu で動かす VM と JIT の VM で動かし、問題を全て返す。
     fn check_case(kwemu: &Machine, jit: &Machine, case: &Case) -> Vec<String> {
         let program = case.build();
@@ -240,17 +291,8 @@ mod linked {
         }
         let mut problems = check_results(kwemu, jit);
         // 結果が違えば、終わらないこともあるため、数えない
-        if problems.is_empty() {
-            let (expected, actual) = thread::scope(|scope| {
-                let expected = scope.spawn(|| per_round(kwemu));
-                let actual = per_round(jit);
-                (expected.join().unwrap(), actual)
-            });
-            report(&format!("{}: 1 周あたり {actual:?}", case.name));
-            problems.extend(check_count(expected, actual).err());
-            if let Some(limit) = (case.kwemu_per_round)() {
-                problems.extend(check_rounds(actual, limit).err());
-            }
+        if problems.is_empty() && COUNTS {
+            problems = check_counts(kwemu, jit, case);
         }
         named(case.name, problems)
     }
@@ -355,10 +397,13 @@ mod linked {
         let (kwemu, jit) = (boot(None), boot(Some(JitSettings::FIRST_RUN)));
         let mut problems = Vec::new();
         for program in PROGRAMS {
-            let expected = sh(&kwemu, program.script);
+            let (expected, (actual, stats)) = thread::scope(|scope| {
+                let expected = scope.spawn(|| sh(&kwemu, program.script));
+                let actual = counted(&jit, || sh(&jit, program.script));
+                (expected.join().unwrap(), actual)
+            });
             assert!(!expected.stdout.is_empty(), "{}", program.name);
             assert_eq!(expected.end, SUCCESS, "{}", program.name);
-            let (actual, stats) = counted(&jit, || sh(&jit, program.script));
             if actual.text() != expected.text() {
                 let (expected, actual) = (expected.text(), actual.text());
                 problems.push(format!("{}: {expected:?} != {actual:?}", program.name));
@@ -427,8 +472,9 @@ mod linked {
             ..Case::new("untranslated")
         };
         assert_eq!(check_case(&kwemu, &jit, &case), Vec::<String>::new());
+        assert_eq!(check_counts(&kwemu, &jit, &case), Vec::<String>::new());
         case.kwemu_per_round = || Some(u64::MAX);
-        let problems = check_case(&kwemu, &jit, &case);
+        let problems = check_counts(&kwemu, &jit, &case);
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("何も変換していない"), "{problems:?}");
 

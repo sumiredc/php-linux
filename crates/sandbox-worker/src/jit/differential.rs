@@ -16,6 +16,12 @@ use super::*;
 use crate::handle::Handle;
 use crate::vm::{Config, Exit, Halt, Vm};
 
+#[path = "../../tests/jit/random.rs"]
+#[expect(dead_code, reason = "tests/jit.rs だけが使う物がある")]
+mod random_words;
+
+use random_words::{Random, any_word, integer_word};
+
 thread_local! {
     /// このスレッドで次に起動する、JIT を使う VM で動かす物
     pub(super) static TEST: Cell<Option<fn(&Lab)>> = const { Cell::new(None) };
@@ -53,8 +59,8 @@ const INTERRUPTED: u32 = 6;
 const NOP: u32 = 0xd503_201f;
 const SVC: u32 = 0xd400_0001;
 const BRK: u32 = 0xd420_0000;
-/// ADD X1, X1, #1。変換できない
-const ADD: u32 = 0x9100_0421;
+/// MRS X1, ID_AA64ISAR0_EL1。値が有効な拡張で決まるため、変換しない
+const UNTRANSLATED: u32 = 0xd538_0601;
 /// LDR X6, [X8]
 const LOAD: u32 = 0xf940_0106;
 
@@ -475,7 +481,9 @@ fn registers(lab: &Lab, task: usize, rng: &mut Rng, span: u64) {
 fn instruction(rng: &mut Rng) -> u32 {
     let near = |rng: &mut Rng| rng.below(24) as i32 - 10;
     match rng.below(32) {
-        0..12 => NOP,
+        // X1〜X5 と X8 は、番地や回数のまま残す
+        0..8 => integer_word(&mut Random(rng.next()), rng.pick(&[0, 6, 7, 9, 10, 30])),
+        8..12 => NOP,
         12..18 => b(near(rng)),
         18 => b(rng.pick(&[1024, -1024, 2048, 5000, -(1 << 25), (1 << 25) - 1])),
         19 => SVC,
@@ -488,11 +496,100 @@ fn instruction(rng: &mut Rng) -> u32 {
         25 => rng.pick(&[0xd61f_0040, 0xd63f_0040]), // BR X2、BLR X2
         26 => rng.pick(&[0xb900_0083, 0xb900_00a3]), // STR W3, [X4] か [X5]
         27 => rng.pick(&[0xd50b_7524, 0xd503_3fdf]), // IC IVAU, X4、ISB
-        28 => rng.pick(&[0xd53b_e047, 0xd53b_4207, 0xd51b_4203]), // CNTVCT と NZCV の読み書き
-        29 => rng.pick(&[0xf900_0101, LOAD]),        // STR X1, [X8]
+        // CNTVCT、NZCV と TPIDR の読み書き
+        28 => rng.pick(&[
+            0xd53b_e047,
+            0xd53b_4207,
+            0xd51b_4203,
+            0xd53b_d047,
+            0xd51b_d043,
+        ]),
+        29 => rng.pick(&[0xf900_0101, LOAD]), // STR X1, [X8]
         30 => rng.pick(&[0x9400_0003, 0xd503_211f, 0xd503_3bbf]), // BL、ヒント、DMB
         _ => rng.pick(&[0, BRK, 0x1234, 0x885f_7c84]), // 違法な命令、LDXR W4, [X4]
     }
+}
+
+/// 変換できる整数、分岐、システムの命令の全ての形を、端の値で 1 つずつと、続けて動かす。どれも機械語だけで動く。
+#[test]
+fn every_translated_form_matches_kwemu() {
+    check(|lab| {
+        lab.reset();
+        let random = &mut Random(0x53);
+        let before = lab.stats();
+        let mut runs = 0;
+        let mut kinds = [0_u64; 7];
+        for round in 0..WORDS {
+            // 1 つだけか、いくつか続けた後の SVC まで
+            let (slot, count) = if round % 4 == 0 { (16, 13) } else { (4, 1) };
+            for page in 0..CODE_PAGES {
+                let words: Vec<_> = (0..1024)
+                    .map(|index| {
+                        if index % slot < count {
+                            any_word(random)
+                        } else {
+                            SVC
+                        }
+                    })
+                    .collect();
+                lab.code(page, 0, &words);
+            }
+            lab.flush();
+            for number in 0..CODE_PAGES * 1024 / slot {
+                let pc = LOW + 4 * slot * number;
+                for budget in [1000, 1 + u64::from(random.below(slot as u32))] {
+                    let regs = random_registers(random, pc);
+                    let [expected, actual] = [false, true].map(|jit| {
+                        lab.host.memory.write(lab.regs(0), &regs).unwrap();
+                        lab.put(lab.cpu + ICOUNT, 1000);
+                        lab.run(jit, 0, budget)
+                    });
+                    if expected != actual {
+                        let page = lab.page(CODE) + 4 * slot * number;
+                        let words: Vec<_> = (0..slot)
+                            .map(|index| lab.word(page + 4 * index) as u32)
+                            .collect();
+                        let regs: Vec<_> = regs.chunks(8).take(34).collect();
+                        panic!("{words:08x?} {budget} {regs:x?}\n{expected:x?}\n{actual:x?}");
+                    }
+                    kinds[actual.kind as usize] += 1;
+                    runs += 1;
+                }
+            }
+        }
+        let stats = lab.stats();
+        println!("{runs} 回、{stats:?}、出来事 {kinds:?}");
+        assert_eq!(stats.refused, 0);
+        if TRANSLATES {
+            assert!(stats.translated - before.translated > runs);
+            // フォールトなどを作るだけで、kwemu は 1 命令も進めない
+            assert_eq!(stats.kwemu, before.kwemu);
+        }
+        lab.finish();
+    });
+}
+
+/// [`every_translated_form_matches_kwemu`] で、コードを書き直す回数。1 回で約 3,000 の語を試す
+const WORDS: u64 = if cfg!(debug_assertions) { 4 } else { 60 };
+
+/// 計算の端の値と、BR などで届くコードの番地を入れた `kw_regs`
+fn random_registers(random: &mut Random, pc: u64) -> Vec<u8> {
+    let mut regs = vec![0; REGS_SIZE as usize];
+    let mut put = |at: u64, value: u64| {
+        regs[at as usize..at as usize + 8].copy_from_slice(&value.to_le_bytes());
+    };
+    for at in (0..PC).step_by(8) {
+        let value = if random.below(8) == 0 {
+            (LOW + 4 * u64::from(random.below(8 * 1024))) | u64::from(random.below(3)) << 55
+        } else {
+            random.value()
+        };
+        put(at, value);
+    }
+    put(PC, pc);
+    put(NZCV, u64::from(random.below(16)) << 28);
+    put(THREAD_POINTER, random.next());
+    regs
 }
 
 /// 途中の表の項目が、無効か、大きいページの葉の形なら、その先はたどらない。
@@ -529,7 +626,7 @@ fn stale_entries_are_left_to_kwemu() {
         let calls = Cell::new(0);
         for removed in [PTE_ACCESSED, PTE_EXECUTE, PTE_USER, PTE_VALID] {
             lab.compare(&format!("{removed:#x}"), |lab, jit| {
-                lab.code(0, 0, &[ADD; 63]);
+                lab.code(0, 0, &[UNTRANSLATED; 63]);
                 lab.code(0, 63, &[b(-63)]);
                 lab.flush();
                 lab.set_pc(0, LOW);

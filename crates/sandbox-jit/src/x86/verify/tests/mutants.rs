@@ -1,9 +1,12 @@
 //! 正しいブロックを機械的に変え、検証器が通した物を解釈器で動かす。
 
 use super::machine::{Input, Rng, try_input};
-use super::program::{Item, Program, check};
-use super::{good, rounds};
-use crate::block::{Stub, Translation};
+use super::program::{Item, Program, check, number_links};
+use super::{PC, good, rounds};
+use crate::block::{MAX_INSNS, Stub, Translation};
+use crate::insn::Insn;
+use crate::x86::translate::tests::{one_of_each, random_insn};
+use crate::x86::translate::translate;
 use crate::x86::*;
 
 /// 通した変種が安全なことを、いくつかの入力で確かめる
@@ -174,6 +177,119 @@ fn alter_inst(inst: &mut Inst, rng: &mut Rng) {
         },
         _ => {}
     }
+}
+
+fn translated(insns: &[Insn], metered: bool) -> Translation {
+    let mut translation = translate(PC, insns, metered);
+    number_links(&mut translation);
+    translation
+}
+
+/// 変換器の作った物は、番地を漏らさず、固定したレジスタを状態と揃えて出る。
+#[test]
+fn translated_blocks_run_safely() {
+    let mut rng = Rng(0x53_0001);
+    for _ in 0..rounds(300) {
+        let mut insns = Vec::new();
+        let limit = 1 + rng.below(rng.clone().pick(&[4, 12, MAX_INSNS]));
+        while insns.len() < limit && !insns.last().is_some_and(Insn::ends_block) {
+            insns.push(random_insn(&mut |limit| rng.below(limit)));
+        }
+        for metered in [false, true] {
+            let translation = translated(&insns, metered);
+            assert_eq!(check(&translation), Ok(()), "{insns:?}");
+            for _ in 0..4 {
+                let input = Input::random(&mut rng);
+                if let Err(reason) = try_input(&translation, &input, &mut rng) {
+                    panic!("{insns:?}: {reason}");
+                }
+            }
+        }
+    }
+}
+
+/// 変換できる命令の全てで、機械語を 1 か所ずつ壊す。検証器が拒否するか、通しても隔離は保たれる。
+///
+/// 通るのは、ゲストの値だけの計算が変わる物。それは差分テストが見つける。
+#[test]
+fn each_broken_place_of_a_translation_is_refused_or_safe() {
+    let mut rng = Rng(0x53_0002);
+    let mut seen = Seen::default();
+    for insn in one_of_each() {
+        // 後ろの命令は、飛び越す分岐と、残したフラグを読む所を作る
+        let mut insns = vec![insn];
+        if !insn.ends_block() {
+            insns.push(Insn::Nop);
+            insns.push(Insn::ReadSystem {
+                rt: crate::insn::Reg::X(9),
+                value: crate::insn::SystemValue::Register(crate::insn::SystemRegister::Flags),
+            });
+        }
+        for metered in [false, true] {
+            let translation = translated(&insns, metered);
+            let program = Program::from_translation(&translation);
+            assert_eq!(program.translation(), translation, "{insn:?}");
+            let name = format!("{insn:?} (metered: {metered})");
+            let before = seen.accepted;
+            let tried = seen.tried;
+            for at in 0..program.items.len() {
+                let mut changed = program.clone();
+                changed.items.remove(at);
+                judge(&name, &changed.translation(), 2, &mut rng, &mut seen);
+                let mut changed = program.clone();
+                changed.items.swap(at, (at + 1) % program.items.len());
+                judge(&name, &changed.translation(), 2, &mut rng, &mut seen);
+                for _ in 0..rounds(2) {
+                    let mut changed = program.clone();
+                    alter(&mut changed.items[at], &mut rng);
+                    judge(&name, &changed.translation(), 2, &mut rng, &mut seen);
+                }
+            }
+            let accepted = seen.accepted - before;
+            assert!(accepted < seen.tried - tried, "{name}: 1 つも拒否しない");
+        }
+    }
+    seen.report("変換した物を 1 か所ずつ壊した変種");
+}
+
+/// 固定したレジスタか状態の欄の、片方にしか書かない物は、どの命令でも拒否する。
+#[test]
+fn results_kept_in_one_place_are_refused() {
+    use crate::x86::registers::PINS;
+    let mut broken = 0;
+    for insn in one_of_each() {
+        let translation = translated(&[insn], false);
+        let program = Program::from_translation(&translation);
+        for (number, item) in program.items.iter().enumerate() {
+            let Item::Inst(Inst::Store { mem, src, .. }) = item else {
+                continue;
+            };
+            let pinned = PINS.iter().any(|(reg, _)| {
+                crate::state::register(*reg) == Some(mem.displacement) && mem.index.is_none()
+            });
+            if !pinned {
+                continue;
+            }
+            let mut changed = program.clone();
+            changed.items.remove(number);
+            let refusal = changed.verify().expect_err("状態に書かない物を通した");
+            assert_eq!(refusal.reason, super::Reason::PinnedRegister, "{insn:?}");
+            // 別の値を書く
+            let mut changed = program.clone();
+            changed.items.insert(
+                number,
+                Item::Inst(Inst::Unary {
+                    width: Width::W64,
+                    op: UnaryOp::Not,
+                    reg: *src,
+                }),
+            );
+            let in_pin = PINS.iter().any(|(_, host)| host == src);
+            assert_eq!(changed.verify().is_err(), !in_pin, "{insn:?}");
+            broken += 1;
+        }
+    }
+    assert!(broken > 30, "{broken}");
 }
 
 /// 1〜3 か所を変えた変種。

@@ -12,8 +12,8 @@ use crate::x86::{AluOp, Cond, Inst, Width};
 
 const NOP: u32 = 0xd503_201f;
 const SVC: u32 = 0xd400_0001;
-/// ADD X1, X1, #1。変換できない
-const ADD: u32 = 0x9100_0421;
+/// MRS X1, ID_AA64ISAR0_EL1。値が有効な拡張で決まるため、変換しない
+const UNTRANSLATED: u32 = 0xd538_0601;
 
 const fn b(insns: i32) -> u32 {
     0x1400_0000 | insns as u32 & 0x3ff_ffff
@@ -195,9 +195,9 @@ fn the_budget_ends_at_any_instruction() {
 fn hot_code_is_translated_at_the_given_run() {
     let mut machine = Machine::new(1, Limits::DEFAULT);
     machine.engine.translate_from = 3;
-    machine.code(0, &[NOP, ADD, SVC]);
+    machine.code(0, &[NOP, UNTRANSLATED, SVC]);
     let translated = [(); 5].map(|()| machine.counted(PC0, 100).1.translated);
-    // ADD の後の SVC は、NOP が別のブロックになってから数え始める
+    // 変換しない命令の後の SVC は、NOP が別のブロックになってから数え始める
     assert_eq!(translated, [0, 0, 1, 1, 2]);
 }
 
@@ -221,7 +221,7 @@ fn colliding_places_are_translated() {
 #[test]
 fn false_budgets_are_survived() {
     let mut machine = Machine::new(1, Limits::DEFAULT);
-    machine.code(0, &[ADD, b(-1)]);
+    machine.code(0, &[UNTRANSLATED, b(-1)]);
     let guest = machine.guest();
     // 進んだ数の合計が、u64 を超える
     for left in [0, 0, u64::MAX, 1] {
@@ -240,12 +240,13 @@ fn false_budgets_are_survived() {
 #[test]
 fn stretches_end_where_translated_code_can_run() {
     const CBZ: u32 = 0xb400_0040;
-    assert_eq!(stretch(&[ADD, ADD, NOP], false), 2);
-    assert_eq!(stretch(&[ADD, ADD, NOP], true), 3);
-    assert_eq!(stretch(&[ADD, CBZ, ADD], false), 2);
-    assert_eq!(stretch(&[NOP, b(1), ADD], true), 2);
+    assert_eq!(stretch(&[UNTRANSLATED, UNTRANSLATED, NOP], false), 2);
+    assert_eq!(stretch(&[UNTRANSLATED, UNTRANSLATED, NOP], true), 3);
+    assert_eq!(stretch(&[UNTRANSLATED, CBZ, UNTRANSLATED], false), 1);
+    assert_eq!(stretch(&[UNTRANSLATED, CBZ, UNTRANSLATED], true), 2);
+    assert_eq!(stretch(&[NOP, b(1), UNTRANSLATED], true), 2);
     assert_eq!(stretch(&[NOP], false), 1);
-    assert_eq!(stretch(&[ADD; 64], false), 64);
+    assert_eq!(stretch(&[UNTRANSLATED; 64], false), 64);
 }
 
 /// 内容が変われば、フラッシュがなくても新しい物が動く。元に戻れば、前の物を使う。
@@ -458,6 +459,49 @@ fn side_exits_count_only_retired_instructions() {
     }
 }
 
+/// レジスタと NZCV と TPIDR は、2 つのタスクで混ざらず、機械語の書いた値が `kw_regs` に戻る。
+#[test]
+fn state_of_each_task_is_kept() {
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    // msr tpidr_el0, x4; msr nzcv, x5; add x6, x4, #1; add sp, x4, #2; svc
+    let write = [0xd51b_d044, 0xd51b_4205, 0x9100_0486, 0x9100_089f, SVC];
+    // mrs x7, tpidr_el0; mrs x8, nzcv; svc
+    let read = [0xd53b_d047, 0xd53b_4208, SVC];
+    machine.code(0, &write);
+    machine.code(16, &read);
+    let mut saved = [vec![0; REGS_SIZE as usize], vec![0; REGS_SIZE as usize]];
+    let range = REGS as usize..(REGS + REGS_SIZE) as usize;
+    for round in 0..6 {
+        for (task, saved) in (0_u64..).zip(&mut saved) {
+            machine.memory.borrow_mut()[range.clone()].copy_from_slice(saved);
+            let (tpidr, nzcv) = (round << 32 | (task + 1) << 60, (round + task * 5) << 28);
+            let guest = machine.guest();
+            if round > 0 {
+                machine.counted(PC0 + 64, 100);
+                let before = (
+                    (round - 1) << 32 | (task + 1) << 60,
+                    (round - 1 + task * 5) << 28,
+                );
+                assert_eq!((guest.regs(8 * 7), guest.regs(8 * 8)), before);
+            }
+            guest.set_regs(8 * 4, tpidr);
+            guest.set_regs(8 * 5, nzcv);
+            let (end, stats) = machine.counted(PC0, 100);
+            assert_eq!(
+                (end.kind, stats.translated, stats.kwemu),
+                (KIND_SYSCALL, 5, 0)
+            );
+            assert_eq!(guest.regs(THREAD_POINTER), tpidr);
+            assert_eq!(guest.nzcv(), nzcv as u32);
+            assert_eq!(
+                (guest.regs(8 * 6), guest.regs(8 * 31)),
+                (tpidr + 1, tpidr + 2)
+            );
+            saved.copy_from_slice(&machine.memory.borrow()[range.clone()]);
+        }
+    }
+}
+
 /// カーネルのタスクは、ホスト関数のために 64 KiB のスタックを残す。変換と検証は、そこに収まる。
 #[test]
 fn translating_fits_in_a_small_stack() {
@@ -470,6 +514,25 @@ fn translating_fits_in_a_small_stack() {
         for budget in [64, 63, 200] {
             assert_eq!(machine.run(PC0, budget).retired, budget);
         }
+        // 機械語の長い命令、途中の分岐、フラグの書き出しが続くブロック:
+        // adcs x9, x10, x11; rbit x9, x10; sdiv x9, x10, x11; ccmp x9, x10, #5, hi; tbz x9, #3, +32
+        let long = [
+            0xba0b_0149,
+            0xdac0_0149,
+            0x9acb_0d49,
+            0xfa4a_8125,
+            0x3618_0109,
+        ];
+        for word in long {
+            machine.code(0, &[word; 64]);
+            machine.run(PC0, 64);
+            machine.run(PC0, 63);
+        }
+        for (word, long) in words.iter_mut().zip(long.iter().cycle()).take(63) {
+            *word = *long;
+        }
+        machine.code(0, &words);
+        machine.run(PC0, 200);
         assert_eq!(machine.stats.get().refused, 0);
     });
     run.unwrap().join().unwrap();

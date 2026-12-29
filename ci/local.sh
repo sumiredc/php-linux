@@ -27,7 +27,7 @@ case ${1-light} in
     in_rust_container 'ci/selftest.sh; ci/rust.sh'
     ci/php-docker.sh
     ;;
-  # ci/kernel.sh と同じ順番。道具が違うため、コンテナを分ける
+  # ci/kernel.sh と同じ検査。道具が違うため、コンテナを分ける
   kernel)
     kernel/build.sh
     kernel/build.sh check
