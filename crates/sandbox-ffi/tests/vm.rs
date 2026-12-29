@@ -692,7 +692,9 @@ fn a_lying_guest_cannot_exceed_the_limit() {
 fn a_broken_write_procedure_is_not_a_success() {
     // 途中の緩衝には入り切らない大きさ
     let data = vec![1; LIMIT];
-    let fake = "#!/tmp/busybox sh\\n";
+    // 読まずに終わると、kwtty が残りの stdin を捨て、送り切ったように見えることがある。stdin を開いたままの
+    // プロセスを残し、捨てられないようにする
+    let fake = "#!/tmp/busybox sh\\nexec 3<&0; /tmp/busybox sleep 1000 >/dev/null 2>&1 &\\n";
     let early = "成功したと伝えてきた";
     for (break_it, expected) in [
         (

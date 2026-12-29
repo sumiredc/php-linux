@@ -268,7 +268,8 @@ impl Control {
         let detail = String::from_utf8_lossy(&streams.diagnostics);
         let detail = detail.trim_end();
         let result = match &end {
-            // cat は stdin の終わりまで読むため、書き込みの成功より先に StdinEnd が届いている
+            // cat は stdin の終わりまで読むため、書き込みの成功より先に StdinEnd が届いている。逆に、届いていても
+            // cat が読んだとは限らない。読まずに終わると、残りは kwtty が捨てる。壊れた cat は、気付ける分だけ止める
             End::Exited(Exit::Code(0)) if !streams.stdin_ended => {
                 Err("内容を受け取り終える前に、成功したと伝えてきた".into())
             }
