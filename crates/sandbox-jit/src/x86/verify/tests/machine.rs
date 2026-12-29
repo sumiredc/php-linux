@@ -643,6 +643,10 @@ impl Cpu {
                 self.write(dst, width.into(), self.xmm[src as usize] as u64);
             }
             Inst::ClearXmm { reg } => self.xmm[reg as usize] = 0,
+            Inst::Shuffle { op, dst, src } => {
+                let (a, b) = (self.xmm[dst as usize], self.xmm[src as usize]);
+                self.xmm[dst as usize] = shuffled(op, a, b);
+            }
             Inst::Float { .. }
             | Inst::MultiplyAdd { .. }
             | Inst::CompareFloat { .. }
@@ -1324,4 +1328,27 @@ pub fn try_input(translation: &Translation, input: &Input, rng: &mut Rng) -> Out
             .map_err(|reason| format!("分岐 {branch} の予測が外れた先: {reason}"))?;
     }
     Ok(results.swap_remove(0).0)
+}
+
+fn shuffled(op: ShuffleOp, a: u128, b: u128) -> u128 {
+    let interleave = |bytes: usize| {
+        let (a, b) = (a.to_le_bytes(), b.to_le_bytes());
+        let parts = a.chunks(bytes).zip(b.chunks(bytes)).take(8 / bytes);
+        let joined: Vec<u8> = parts.flat_map(|(a, b)| [a, b].concat()).collect();
+        u128::from_le_bytes(joined.try_into().unwrap())
+    };
+    match op {
+        ShuffleOp::InterleaveBytes => interleave(1),
+        ShuffleOp::InterleaveWords => interleave(2),
+        ShuffleOp::InterleaveDoublewords => interleave(4),
+        ShuffleOp::JoinLow => interleave(8),
+        ShuffleOp::JoinHigh => a >> 64 | b >> 64 << 64,
+        ShuffleOp::Bytes => u128::from_le_bytes(b.to_le_bytes().map(|index| {
+            if index < 0x80 {
+                a.to_le_bytes()[usize::from(index % 16)]
+            } else {
+                0
+            }
+        })),
+    }
 }

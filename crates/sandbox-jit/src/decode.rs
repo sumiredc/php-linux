@@ -1,4 +1,4 @@
-//! A64 の命令の解読。整数、分岐、メモリ、スカラーの浮動小数点の命令だけを扱う。
+//! A64 の命令の解読。整数、分岐、メモリ、スカラーの浮動小数点と、ベクトルの移動の命令だけを扱う。
 //!
 //! go-linux の `internal/translate` の `decode.go` と `a64sem.go` を手本にした (`LICENSE-go-linux`)。
 //!
@@ -7,6 +7,8 @@
 
 use crate::features::Features;
 use crate::insn::*;
+
+mod vector;
 
 /// 命令を 1 つ解読する。
 ///
@@ -17,7 +19,9 @@ pub fn decode(word: u32, enabled: Features) -> Option<Insn> {
         0b1010 | 0b1011 => branch_or_system(word),
         0b0100 | 0b0110 | 0b1100 | 0b1110 => load_store(word),
         0b0101 | 0b1101 => data_register(word).map(Insn::Data),
-        0b0111 | 0b1111 => float(word).map(Insn::Float),
+        0b0111 | 0b1111 => float(word)
+            .map(Insn::Float)
+            .or_else(|| vector::vector(word).map(Insn::Vector)),
         _ => None, // 未割り当て、SVE
     }?;
     enabled.contains(insn.features()).then_some(insn)
@@ -466,13 +470,14 @@ fn load_store(word: u32) -> Option<Insn> {
     let vector = bit(word, 26);
     match bits(word, 29, 27) {
         1 if !vector && !bit(word, 24) => exclusive_or_ordered(word),
+        1 if vector => vector::structure(word).map(Insn::Structure),
         3 if !bit(word, 24) => literal(word),
         5 => pair(word),
         7 if bits(word, 25, 24) == 0 && bit(word, 21) && bits(word, 11, 10) == 0 && !vector => {
             atomic(word)
         }
         7 if !bit(word, 25) => single(word),
-        _ => None, // ベクトルの構造体の読み書き、LDAPUR など
+        _ => None, // LDAPUR など
     }
 }
 

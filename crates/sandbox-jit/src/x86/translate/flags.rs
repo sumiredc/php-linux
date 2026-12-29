@@ -124,6 +124,13 @@ fn flags_use(insn: &Insn) -> Use {
             // 途中で kwemu に任せるときに、前のフラグが状態にあるようにする。比較も同じ
             _ => Use::Stored,
         },
+        Insn::Vector(vector) => {
+            if vector::keeps_flags(vector) {
+                Use::Kept
+            } else {
+                Use::Lost
+            }
+        }
         _ => Use::Stored,
     }
 }

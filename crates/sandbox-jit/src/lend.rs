@@ -6,7 +6,9 @@
 use crate::decode::decode;
 use crate::features::Features;
 use crate::host::translate as host;
-use crate::insn::{Access, AccessOp, AddressMode, Data, DataRegisters, ExclusiveOp, Insn, Reg};
+use crate::insn::{
+    Access, AccessOp, AddressMode, Data, DataRegisters, ExclusiveOp, Insn, Reg, Structure,
+};
 use crate::tlb::{Target, target};
 
 /// `features` は、ゲストで有効な拡張 ([`crate::probe`])。有効でない拡張の命令は None になり、kwemu が違法な命令にする
@@ -156,6 +158,8 @@ fn effect(pc: u64, word: u32, insn: Option<&Insn>, registers: &[u64; 32]) -> Eff
             op: ExclusiveOp::Load,
             ..
         }) => return Effect::None,
+        Some(Insn::Structure(Structure { load: true, .. })) => return Effect::None,
+        Some(Insn::Structure(Structure { base, .. })) => bit(*base),
         // 有効でない LSE の命令も、ここに来る
         None if uses_plain_base(word) => return plain_base(word, registers),
         None if is_access(word) => return Effect::Unknown,
@@ -169,6 +173,7 @@ fn effect(pc: u64, word: u32, insn: Option<&Insn>, registers: &[u64; 32]) -> Eff
         Some(
             Insn::Data(_)
             | Insn::Float(_)
+            | Insn::Vector(_)
             | Insn::Address { .. }
             | Insn::Branch { .. }
             | Insn::BranchIf { .. }
@@ -208,6 +213,7 @@ fn writes(word: u32, insn: Option<&Insn>) -> u32 {
             };
             loaded | base
         }
+        Some(Insn::Structure(Structure { base, advance, .. })) => advance.map_or(0, |_| bit(*base)),
         // CMP など。31 は SP ではない
         Some(Insn::Data(Data::AddSub {
             set_flags: true,

@@ -298,6 +298,11 @@ pub fn target(registers: &[u64; 32], pc: u64, insn: &Insn) -> Option<Target> {
             bytes: total_bytes(size, data),
             write: op != ExclusiveOp::Load,
         }),
+        Insn::Structure(structure) => Some(Target {
+            address: register(registers, structure.base),
+            bytes: structure.bytes().into(),
+            write: !structure.load,
+        }),
         Insn::Atomic { size, base, .. } => Some(Target {
             address: register(registers, base),
             bytes: 1 << size,

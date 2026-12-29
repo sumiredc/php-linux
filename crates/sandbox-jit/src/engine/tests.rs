@@ -329,6 +329,49 @@ fn many_addresses_fit_in_bounded_memory() {
     assert!(largest - empty < 1000 * 1024);
 }
 
+/// 記録に入りきらない広いコードを回り続けても、作っては捨てることを繰り返さない。狭いループは変換する。
+#[test]
+fn translation_backs_off_when_code_does_not_fit() {
+    const PAGES: u64 = 32;
+    let limits = Limits {
+        versions: 20,
+        ..Limits::DEFAULT
+    };
+    let mut machine = Machine::new(PAGES, limits);
+    machine.engine.translate_from = 4;
+    let count = PAGES as usize * 1024;
+    machine.code(0, &vec![NOP; count]);
+    machine.code(count - 1, &[b(1 - count as i32)]);
+    machine.code(8, &[NOP, b(-1)]);
+    let round = |machine: &mut Machine| {
+        let before = machine.engine.reset_at;
+        let translated = machine.counted(PC0 + 64, count as u64 - 16).1.translated;
+        (translated > 0, machine.engine.reset_at != before)
+    };
+    let rounds: Vec<_> = (0..50).map(|_| round(&mut machine)).collect();
+    // 4 周目の途中で一杯になり、捨てる
+    assert_eq!(rounds[..3], [(false, false); 3]);
+    assert_eq!(rounds[3], (true, true));
+    assert_eq!(rounds[4..], [(false, false); 46]);
+    // 前の回数は忘れ、捨てた周から数え直す
+    assert_eq!(machine.engine.blocks.count(PC0 + 64), 47);
+
+    let stats = machine.counted(PC0 + 32, 10_000).1;
+    assert!(stats.translated > 7_000, "{stats:?}");
+
+    // 十分に動いたら、元の回数に戻す
+    let mut total = machine.stats.get();
+    total.kwemu = total.kwemu.wrapping_sub(CALM);
+    machine.engine.reset_at = total;
+    assert_eq!(round(&mut machine), (true, true));
+    // 機械語がよく動いていれば、捨てた後もすぐに変換する
+    machine.engine.patient = false;
+    machine.engine.reset_at.translated = total.translated.wrapping_sub(2 * WORTHWHILE);
+    let run = Run::begin(&machine.guest(), &machine.stats).unwrap();
+    machine.engine.reset(&run);
+    assert!(!machine.engine.patient);
+}
+
 /// 機械語の領域が先に一杯になっても、全て捨てて続ける。
 #[test]
 fn a_full_code_area_starts_over() {

@@ -48,7 +48,7 @@ pub enum Gpr {
     R15,
 }
 
-/// XMM レジスタ。1 命令の中の計算だけに使う。変換器が使う 3 つだけで、他は復号しない
+/// XMM レジスタ。1 命令の中の計算と並べ替えだけに使う。変換器が使う 3 つだけで、他は復号しない
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Xmm {
     Xmm0,
@@ -83,6 +83,23 @@ pub enum RoundTo {
     Zero,
     /// MXCSR の丸め
     Current,
+}
+
+/// XMM の中身の並べ替え。`dst` と `src` の両方を読み、`dst` の 128 ビットを書く
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShuffleOp {
+    /// PUNPCKLBW。下位 64 ビットのバイトを、`dst` から交互に並べる
+    InterleaveBytes,
+    /// PUNPCKLWD。同じく 2 バイトずつ
+    InterleaveWords,
+    /// PUNPCKLDQ。同じく 4 バイトずつ
+    InterleaveDoublewords,
+    /// PUNPCKLQDQ。`dst` の下位 64 ビットの上に、`src` の下位を置く
+    JoinLow,
+    /// PUNPCKHQDQ。`dst` の上位 64 ビットの上に、`src` の上位を置く
+    JoinHigh,
+    /// PSHUFB (SSSE3)。各バイトを、`src` の下位 4 ビットが指す `dst` のバイトにする。ビット 7 が 1 なら 0 にする
+    Bytes,
 }
 
 /// 演算の幅。32 ビットの結果は、64 ビットにゼロ拡張して書かれる
@@ -447,6 +464,12 @@ pub enum Inst {
         dst: Xmm,
         src: Xmm,
     },
+    /// ベクトルの並べ替え。MXCSR には触らない
+    Shuffle {
+        op: ShuffleOp,
+        dst: Xmm,
+        src: Xmm,
+    },
     /// STMXCSR
     StoreControl {
         mem: Mem,
@@ -672,6 +695,7 @@ impl Inst {
             | Self::RoundFloat { .. }
             | Self::HalfToSingle { .. }
             | Self::SingleToHalf { .. }
+            | Self::Shuffle { .. }
             | Self::XmmToGpr { .. }
             | Self::DoubleToInteger { .. }
             | Self::StoreControl { .. }
@@ -742,6 +766,7 @@ impl Inst {
             | Self::RoundFloat { .. }
             | Self::HalfToSingle { .. }
             | Self::SingleToHalf { .. }
+            | Self::Shuffle { .. }
             | Self::GprToXmm { .. }
             | Self::IntegerToFloat { .. }
             | Self::StoreControl { .. }
@@ -806,6 +831,7 @@ impl Inst {
             | Self::RoundFloat { .. }
             | Self::HalfToSingle { .. }
             | Self::SingleToHalf { .. }
+            | Self::Shuffle { .. }
             | Self::DoubleToInteger { .. }
             | Self::IntegerToFloat { .. }
             | Self::Jump { .. }
@@ -824,6 +850,7 @@ impl Inst {
             | Self::HalfToSingle { src, .. }
             | Self::SingleToHalf { src, .. } => [Some(src), None, None],
             Self::Float { dst, src, .. }
+            | Self::Shuffle { dst, src, .. }
             | Self::ConvertFloat { dst, src, .. }
             | Self::RoundFloat { dst, src, .. } => [Some(dst), Some(src), None],
             Self::CompareFloat { a, b, .. } => [Some(a), Some(b), None],
@@ -840,6 +867,7 @@ impl Inst {
             Self::GprToXmm { dst, .. }
             | Self::ClearXmm { reg: dst }
             | Self::Float { dst, .. }
+            | Self::Shuffle { dst, .. }
             | Self::MultiplyAdd { dst, .. }
             | Self::ConvertFloat { dst, .. }
             | Self::RoundFloat { dst, .. }
@@ -894,6 +922,7 @@ impl Inst {
             | Self::RoundFloat { .. }
             | Self::HalfToSingle { .. }
             | Self::SingleToHalf { .. }
+            | Self::Shuffle { .. }
             | Self::DoubleToInteger { .. }
             | Self::IntegerToFloat { .. }
             | Self::StoreControl { .. }
@@ -1014,6 +1043,7 @@ impl Inst {
             | Self::RoundFloat { .. }
             | Self::HalfToSingle { .. }
             | Self::SingleToHalf { .. }
+            | Self::Shuffle { .. }
             | Self::DoubleToInteger { .. }
             | Self::IntegerToFloat { .. }
             | Self::StoreControl { .. }

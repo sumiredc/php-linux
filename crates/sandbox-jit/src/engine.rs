@@ -66,6 +66,15 @@ use crate::tlb::{Tlb, target};
 use crate::versions::Versions;
 use crate::{Flush, Settings, Stats};
 
+/// 全て捨ててから次に捨てるまでに、機械語で動いた命令がこれより少なければ、変換を控える。
+///
+/// 32 MiB を作るのに約 6 秒かかり、kwemu ならその間に約 3 億命令を動かせる
+const WORTHWHILE: u64 = 1 << 26;
+/// 控えている間、変換を始める回数に掛ける数
+const PATIENCE: u32 = 256;
+/// 控えるのをやめるまでに動かす命令の数。kwemu で 10 秒ほど。後で動く普通のプログラムも、それまでは遅い
+const CALM: u64 = 1 << 27;
+
 pub struct Engine {
     pub area: CodeArea,
     blocks: Blocks,
@@ -73,6 +82,10 @@ pub struct Engine {
     tlb: Tlb,
     /// 何回目の実行から変換するか。1 以上
     translate_from: u32,
+    /// 前に全て捨てたときの数
+    reset_at: Stats,
+    /// 作っては捨てているため、[`PATIENCE`] 倍の回数まで変換しない
+    patient: bool,
     /// ゲストで有効な拡張。最初に動かす前に決め、その後は変えない
     pub features: Features,
     /// 変換した結果を、検証器に渡す前に壊す
@@ -167,6 +180,8 @@ impl Engine {
             versions: Versions::new(limits.versions),
             tlb: Tlb::default(),
             translate_from: settings.translate_from.clamp(1, u16::MAX.into()),
+            reset_at: Stats::default(),
+            patient: false,
             features: Features::NONE,
             #[cfg(test)]
             sabotage: None,
@@ -406,7 +421,7 @@ impl Engine {
         if translatable(words.as_slice()[0], self.features).is_none() {
             return Plan::Kwemu(Some(words), Extent::Untranslated);
         }
-        if self.blocks.count(run.pc) < self.translate_from {
+        if self.blocks.count(run.pc) < self.threshold(run) {
             return Plan::Kwemu(Some(words), Extent::Cold);
         }
         let version = match place {
@@ -419,7 +434,7 @@ impl Engine {
         };
         match version {
             Some(version) => self.translate(words.as_slice(), version, run),
-            None => self.reset(),
+            None => self.reset(run),
         }
     }
 
@@ -460,7 +475,7 @@ impl Engine {
         }
         let translation = self.make(run.pc, &insns, false);
         if !self.blocks.has_room(translation.sites.len()) {
-            return self.reset();
+            return self.reset(run);
         }
         let next = self.area.next();
         let (address, code) = match self.area.place(run.pc, &translation, false) {
@@ -470,7 +485,7 @@ impl Engine {
                     metered: Metered::Unmade,
                 },
             ),
-            Err(Unplaced::Full) => return self.reset(),
+            Err(Unplaced::Full) => return self.reset(run),
             Err(Unplaced::Refused(_)) => {
                 run.count(|stats| stats.refused += 1);
                 (next, Code::Refused)
@@ -483,6 +498,20 @@ impl Engine {
         Plan::Again
     }
 
+    /// 今、何回目の実行から変換するか
+    fn threshold(&mut self, run: &Run) -> u32 {
+        let now = run.stats.get();
+        // 数は、カーネルのメモリが壊れていると一周しうる
+        let total = |stats: Stats| stats.translated.wrapping_add(stats.kwemu);
+        let since = total(now).wrapping_sub(total(self.reset_at));
+        self.patient &= since < CALM;
+        if self.patient {
+            self.translate_from.saturating_mul(PATIENCE)
+        } else {
+            self.translate_from
+        }
+    }
+
     /// `whole` のブロックの、1 命令ごとに引く版を作る。`words` は、そのブロックの命令。
     fn translate_metered(&mut self, whole: u32, words: &[u32], run: &Run) -> Plan {
         let insns: Vec<_> = words
@@ -491,14 +520,14 @@ impl Engine {
             .collect();
         let translation = self.make(run.pc, &insns, true);
         if !self.blocks.has_room(translation.sites.len()) {
-            return self.reset();
+            return self.reset(run);
         }
         match self.area.place(run.pc, &translation, true) {
             Ok(placed) => {
                 let index = self.blocks.insert_metered(whole, placed.code, &translation);
                 return Plan::Block(index);
             }
-            Err(Unplaced::Full) => return self.reset(),
+            Err(Unplaced::Full) => return self.reset(run),
             Err(Unplaced::Refused(_)) => {
                 run.count(|stats| stats.refused += 1);
                 self.blocks.set_metered(whole, Metered::Refused);
@@ -519,7 +548,15 @@ impl Engine {
     }
 
     /// 全て捨てる。空の領域には、どのブロックも、その 1 命令ごとに引く版と一緒に入るため、やり直しは続かない。
-    fn reset(&mut self) -> Plan {
+    fn reset(&mut self, run: &Run) -> Plan {
+        let now = run.stats.get();
+        // 機械語が動いた分より、作る手間の方が大きかった。1 回目から変換する設定 (テスト用) では、いつも変換する
+        self.patient = now.translated.wrapping_sub(self.reset_at.translated) < WORTHWHILE
+            && self.translate_from > 1;
+        self.reset_at = now;
+        if self.patient {
+            self.blocks.forget_counts();
+        }
         self.versions.clear(self.area.state());
         self.area.clear();
         self.blocks.clear();

@@ -169,6 +169,83 @@ pub const FLOATS: &[Form] = &[
     form(0xd53b_4400, 0x0000_0020, &[Rd]),
 ];
 
+/// ベクトルの移動、並べ替え、論理演算。Rd と Rn は、命令によって汎用レジスタか V レジスタになる
+pub const VECTORS: &[Form] = &[
+    // AND、BIC、ORR、ORN、EOR、BSL、BIT、BIF
+    form(0x0e20_1c00, 0x60c0_0000, &[Rd, Rn, Rm]),
+    // MOVI、MVNI、ORR と BIC の即値、FMOV。cmode と Q の組に、使えない物がある
+    form(0x0f00_0400, 0x6007_73e0, &[Rd]),
+    form(0x0f00_8400, 0x6007_63e0, &[Rd]),
+    form(0x0f00_9400, 0x6007_23e0, &[Rd]),
+    form(0x0f00_d400, 0x6007_03e0, &[Rd]),
+    form(0x0f00_f400, 0x4007_03e0, &[Rd]),
+    form(0x6f00_f400, 0x0007_03e0, &[Rd]),
+    // DUP。要素から (ビット 11 が 0) と、汎用レジスタから
+    form(0x0e01_0400, 0x401e_0800, &[Rd, Rn]),
+    form(0x0e02_0400, 0x401c_0800, &[Rd, Rn]),
+    form(0x0e04_0400, 0x4018_0800, &[Rd, Rn]),
+    form(0x4e08_0400, 0x0010_0800, &[Rd, Rn]),
+    // スカラーの DUP
+    form(0x5e01_0400, 0x001e_0000, &[Rd, Rn]),
+    form(0x5e02_0400, 0x001c_0000, &[Rd, Rn]),
+    form(0x5e04_0400, 0x0018_0000, &[Rd, Rn]),
+    form(0x5e08_0400, 0x0010_0000, &[Rd, Rn]),
+    // INS。汎用レジスタから、要素から
+    form(0x4e01_1c00, 0x001e_0000, &[Rd, Rn]),
+    form(0x4e02_1c00, 0x001c_0000, &[Rd, Rn]),
+    form(0x4e04_1c00, 0x0018_0000, &[Rd, Rn]),
+    form(0x4e08_1c00, 0x0010_0000, &[Rd, Rn]),
+    form(0x6e01_0400, 0x001e_7800, &[Rd, Rn]),
+    form(0x6e02_0400, 0x001c_7800, &[Rd, Rn]),
+    form(0x6e04_0400, 0x0018_7800, &[Rd, Rn]),
+    form(0x6e08_0400, 0x0010_7800, &[Rd, Rn]),
+    // UMOV、SMOV
+    form(0x0e01_3c00, 0x001e_0000, &[Rd, Rn]),
+    form(0x0e02_3c00, 0x001c_0000, &[Rd, Rn]),
+    form(0x0e04_3c00, 0x0018_0000, &[Rd, Rn]),
+    form(0x4e08_3c00, 0x0010_0000, &[Rd, Rn]),
+    form(0x0e01_2c00, 0x401e_0000, &[Rd, Rn]),
+    form(0x0e02_2c00, 0x401c_0000, &[Rd, Rn]),
+    form(0x4e04_2c00, 0x0018_0000, &[Rd, Rn]),
+    // UZP と ZIP、TRN。8 バイトの要素は Q が 1 のときだけ
+    form(0x0e00_1800, 0x4040_6000, &[Rd, Rn, Rm]),
+    form(0x0e80_1800, 0x0000_6000, &[Rd, Rn, Rm]),
+    form(0x4e80_1800, 0x0040_6000, &[Rd, Rn, Rm]),
+    form(0x0e00_2800, 0x4040_4000, &[Rd, Rn, Rm]),
+    form(0x0e80_2800, 0x0000_4000, &[Rd, Rn, Rm]),
+    form(0x4e80_2800, 0x0040_4000, &[Rd, Rn, Rm]),
+    // EXT、TBL と TBX
+    form(0x2e00_0000, 0x0000_3800, &[Rd, Rn, Rm]),
+    form(0x6e00_0000, 0x0000_7800, &[Rd, Rn, Rm]),
+    form(0x0e00_0000, 0x4000_7000, &[Rd, Rn, Rm]),
+    // REV64、REV32、REV16、NOT と RBIT
+    form(0x0e20_0800, 0x4040_0000, &[Rd, Rn]),
+    form(0x0ea0_0800, 0x4000_0000, &[Rd, Rn]),
+    form(0x2e20_0800, 0x4040_0000, &[Rd, Rn]),
+    form(0x0e20_1800, 0x4000_0000, &[Rd, Rn]),
+    form(0x2e20_5800, 0x4040_0000, &[Rd, Rn]),
+];
+
+/// 1 命令ずつ確かめるための、[`VECTORS`] の番号と語
+pub fn any_vector_word(random: &mut Random) -> (Option<usize>, u32) {
+    let number = random.below(VECTORS.len() as u32) as usize;
+    let same = (random.below(4) == 0).then(|| random.register());
+    let word = VECTORS[number].fill(random, |random, _| {
+        same.unwrap_or_else(|| random.register())
+    });
+    (Some(number), word)
+}
+
+/// V レジスタの 64 ビット。半分は、TBL の番号になる小さいバイトを並べる
+pub fn vector_value(random: &mut Random) -> u64 {
+    let value = random.next();
+    match random.below(4) {
+        0 => value & 0x1f1f_1f1f_1f1f_1f1f,
+        1 => value & 0x7f7f_7f7f_7f7f_7f7f,
+        _ => value,
+    }
+}
+
 /// [`FLOATS`] の中の、倍精度から半精度への FCVT の番号
 pub const DOUBLE_TO_HALF: usize = 9;
 
@@ -305,6 +382,8 @@ pub struct MemoryWord {
     pub zero: bool,
     /// 書き戻すレジスタに読み込む。結果が決まっていないため、変換しない
     pub overlaps: bool,
+    /// LD1 や ST4 など
+    pub structure: bool,
 }
 
 pub struct Index {
@@ -335,7 +414,7 @@ pub struct Registers<'a> {
     pub data: &'a [u32],
 }
 
-/// 整数とベクトルの読み書きと、排他アクセス、LSE のアトミックの、どれか。`near` なら即値を小さくする。
+/// 整数とベクトルの読み書きと、構造体の読み書き、排他アクセス、LSE のアトミックの、どれか。`near` なら即値を小さくする。
 ///
 /// 組の読み込みで 2 つが同じ物は、結果が決まっていないため作らない
 pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> MemoryWord {
@@ -362,6 +441,7 @@ pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> Me
         conditional: false,
         zero: false,
         overlaps: false,
+        structure: false,
     };
     let v = u32::from(vector) << 26;
     // 符号付きの即値。`near` なら -8〜7
@@ -369,7 +449,7 @@ pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> Me
         let bits = if near { 4 } else { bits };
         random.below(1 << bits) as i32 - (1 << (bits - 1))
     };
-    let kind = random.below(25);
+    let kind = random.below(31);
     match kind {
         // LDP、STP、LDPSW、LDNP、STNP。前後の更新も
         0..6 => {
@@ -405,6 +485,14 @@ pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> Me
         20..25 => {
             atomic_word(random, registers.data, &mut result);
             result.word |= base << 5;
+        }
+        25..31 => {
+            let by = pick(random, registers.indexes);
+            let (word, bytes) = structure_word(random, by);
+            result.word = word | base << 5;
+            result.bytes = bytes;
+            result.store = word >> 22 & 1 == 0;
+            result.structure = true;
         }
         8 => {
             // 31 は SP ではなく XZR になる
@@ -467,6 +555,44 @@ pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> Me
         }
     }
     result
+}
+
+/// LD1〜LD4、ST1〜ST4、LD1R〜LD4R と、その大きさ。書き戻しは、大きさか `by` の値を足す。
+/// 番地のレジスタの欄は 0 のままにする
+fn structure_word(random: &mut Random, by: u32) -> (u32, u64) {
+    let (q, load) = (random.below(2), random.below(2));
+    let first = random.below(32);
+    let back = match random.below(3) {
+        0 => 0,
+        1 => 1 << 23 | 31 << 16,
+        _ => 1 << 23 | by << 16,
+    };
+    let word = 0x0c00_0000 | q << 30 | back | load << 22 | first;
+    let size = random.below(4);
+    if random.below(2) == 0 {
+        // 種類と、レジスタの数
+        let (kind, count) =
+            [(0, 4), (2, 4), (4, 3), (6, 3), (7, 1), (8, 2), (10, 2)][random.below(7) as usize];
+        let whole = [2, 6, 7, 10].contains(&kind);
+        // 8 バイトの要素を交互に並べる物は、Q が 1 のときだけ
+        let q = if size == 3 && !whole { 1 } else { q };
+        let word = word | q << 30 | kind << 12 | size << 10;
+        return (word, (8 << q) * count);
+    }
+    let count = random.below(4);
+    let word = word | 1 << 24 | (count & 1) << 21 | (count >> 1) << 13;
+    let bytes = u64::from(count + 1) << size;
+    if random.below(3) == 0 {
+        return (word | 1 << 22 | 0xc000 | size << 10, bytes);
+    }
+    // S と size の欄は、要素の番号になる
+    let field = match size {
+        0 => random.below(8) << 10,
+        1 => 0x4000 | random.below(4) << 11,
+        2 => 0x8000 | random.below(2) << 12,
+        _ => 0x8400,
+    };
+    (word | field, bytes)
 }
 
 /// 排他アクセス、LDADD など、CAS、CASP。番地のレジスタの欄は 0 のままにする
@@ -568,12 +694,31 @@ pub fn integer(groups: u32) -> String {
     text
 }
 
-/// [`integer`] と同じ形の、浮動小数点の命令列。1 組の前に FPCR と V レジスタも置く。
+/// [`integer`] と同じ形の、浮動小数点の命令列。
 pub fn float(groups: u32) -> String {
-    let mut random = Random(0x57);
+    with_vectors("float", FLOATS, groups, Random(0x57), |random| {
+        (float_value(random), random.next())
+    })
+}
+
+/// [`integer`] と同じ形の、ベクトルの移動、並べ替え、論理演算の命令列。
+pub fn vector(groups: u32) -> String {
+    with_vectors("vector", VECTORS, groups, Random(0x58), |random| {
+        (vector_value(random), vector_value(random))
+    })
+}
+
+/// 1 組の前に FPCR と V レジスタも置く。V レジスタの値は `value` で決める
+fn with_vectors(
+    name: &str,
+    table: &[Form],
+    groups: u32,
+    mut random: Random,
+    value: fn(&mut Random) -> (u64, u64),
+) -> String {
     let mut text = String::new();
-    assert!((groups * LENGTH / 2) as usize >= FLOATS.len());
-    let mut forms = FLOATS.iter().cycle();
+    assert!((groups * LENGTH / 2) as usize >= table.len());
+    let mut forms = table.iter().cycle();
     for group in 0..groups {
         text += "\tadr\tx30, 8f\n\tldr\tx28, [x30, #672]\n\tmsr\tfpcr, x28\n";
         for i in (0..28).step_by(2) {
@@ -585,7 +730,7 @@ pub fn float(groups: u32) -> String {
             let form = if i % 2 == 0 {
                 forms.next().unwrap()
             } else {
-                &FLOATS[random.below(FLOATS.len() as u32) as usize]
+                &table[random.below(table.len() as u32) as usize]
             };
             let word = form.word(&mut random, FIRST_RD + i);
             writeln!(text, "\t.inst\t{word:#010x}").unwrap();
@@ -593,14 +738,14 @@ pub fn float(groups: u32) -> String {
         // 番地の計算のために、16 バイトに揃える
         write!(
             text,
-            "\tCHECK\t\"float-{group}\"\n\tmsr\tfpcr, xzr\n\tb\t9f\n\t.balign 16\n8:\n"
+            "\tCHECK\t\"{name}-{group}\"\n\tmsr\tfpcr, xzr\n\tb\t9f\n\t.balign 16\n8:\n"
         )
         .unwrap();
         for _ in 0..28 {
             writeln!(text, "\t.quad\t{:#x}", float_integer(&mut random)).unwrap();
         }
         for _ in 0..28 {
-            let (low, high) = (float_value(&mut random), random.next());
+            let (low, high) = value(&mut random);
             writeln!(text, "\t.quad\t{low:#x}, {high:#x}").unwrap();
         }
         writeln!(text, "\t.quad\t{:#x}\n9:", float_control(&mut random)).unwrap();

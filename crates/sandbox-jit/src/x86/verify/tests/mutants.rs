@@ -177,6 +177,7 @@ fn alter_inst(inst: &mut Inst, rng: &mut Rng) {
         | Inst::RoundFloat { dst, src, .. }
         | Inst::HalfToSingle { dst, src }
         | Inst::SingleToHalf { dst, src }
+        | Inst::Shuffle { dst, src, .. }
         | Inst::CompareFloat { a: dst, b: src, .. } => {
             *(if rng.below(2) == 0 { dst } else { src }) = xmm(rng);
         }

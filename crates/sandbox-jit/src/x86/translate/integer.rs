@@ -532,7 +532,7 @@ impl Builder {
     }
 
     /// RAX の、`mask` のビットと、その `count` だけ上のビットを入れ替える。
-    fn swap_bits(&mut self, sf: bool, count: u8, mask: u64) {
+    pub(super) fn swap_bits(&mut self, sf: bool, count: u8, mask: u64) {
         let width = width(sf);
         self.asm.set(Rdx, mask);
         self.asm.copy(Rcx, Rax);

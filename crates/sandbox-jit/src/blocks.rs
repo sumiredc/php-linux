@@ -114,6 +114,11 @@ impl Blocks {
         self.sets.fill([0; WAYS]);
     }
 
+    /// 回数も 0 からにする。
+    pub fn forget_counts(&mut self) {
+        self.counters.fill(0);
+    }
+
     fn hash(pc: u64, len: usize) -> usize {
         // 近い番地も離れた番地も散らばるように、黄金比の逆数を掛けた最上位のビットを使う
         let product = (pc >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15);

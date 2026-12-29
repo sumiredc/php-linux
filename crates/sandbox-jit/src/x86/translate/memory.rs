@@ -7,7 +7,8 @@
 //!
 //! 作業用のレジスタは RAX (番地)、RCX、RDX、RSI、RDI (ページ)、R8 (ページの中の位置)、R9 (V0 の番地)。
 //!
-//! ベクトルレジスタの値も、汎用レジスタで運ぶ。XMM は、計算する命令 (`float.rs`) だけで使う。
+//! ベクトルレジスタの値も、汎用レジスタで運ぶ。XMM は、計算する命令 (`float.rs`) と並べ替える命令 (`vector.rs`)
+//! だけで使う。
 
 use super::*;
 use crate::insn::{Access, AccessOp, AddressMode, DataRegisters};
@@ -160,7 +161,7 @@ impl Builder {
     }
 
     /// `dst` = `src` + `offset`。フラグは変えない
-    fn add(&mut self, dst: Gpr, src: Gpr, offset: i64) {
+    pub(super) fn add(&mut self, dst: Gpr, src: Gpr, offset: i64) {
         let displacement = i32::try_from(offset).expect("読み書きの即値は 32 ビットに収まる");
         self.asm.emit(Inst::Address {
             dst,
@@ -173,7 +174,7 @@ impl Builder {
     /// 組は最初のバイト、タグは最後のバイトのページ番号なので、ページをまたげば必ず外れる。外れても次の組を見て、
     /// どちらにもなければ [`Stub::Miss`] へ出る。予測が外れて先へ進んでも、届くのは TLB にあるページ (空きなら 0) と、
     /// その後ろの `bytes` バイトまで。
-    fn check(&mut self, address: Gpr, bytes: i32, write: bool) -> usize {
+    pub(super) fn check(&mut self, address: Gpr, bytes: i32, write: bool) -> usize {
         let half = if write {
             std::mem::offset_of!(TlbEntry, write_tag)
         } else {
