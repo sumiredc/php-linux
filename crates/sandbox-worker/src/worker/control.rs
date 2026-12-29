@@ -5,8 +5,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use sandbox_proto::{
-    Decoder, Error, Exec, Exit, Failure, FileErrorCode, MAX_DATA, Message, Open, ReadFile, Reply,
-    Request, WriteFile, exit_status, preamble,
+    Decoder, Error, Exec, Exit, Failure, FileErrorCode, MAX_DATA, MAX_REPLY_JSON, Message, Open,
+    ReadFile, Reply, Request, WriteFile, exit_status, preamble,
 };
 
 use super::{VmEnd, files, setup};
@@ -24,6 +24,8 @@ const GRACE: Duration = Duration::from_secs(5);
 const SHUTDOWN: Duration = Duration::from_secs(3);
 /// `Failure::Engine` に入れる、パニックの文言とコンソールの末尾それぞれの上限
 const MAX_TEXT: usize = 4096;
+// 不正なバイトは 3 バイトの文字に置き換わる。JSON のエスケープ (2 倍) より大きい
+const _: () = assert!(3 * (2 * MAX_TEXT + 200) <= MAX_REPLY_JSON);
 
 /// 通信路の処理。待つ所は全て [`wait`](Self::wait) を通り、切断を見逃さない。
 pub(super) struct Control {

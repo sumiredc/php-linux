@@ -239,8 +239,8 @@ fn oversized_length_is_rejected_from_the_header_alone() {
     check::<Request>(0x05, MAX_DATA);
     check::<Request>(0x06, 0);
     check::<Reply>(0x81, 0);
-    check::<Reply>(0x82, MAX_JSON);
-    check::<Reply>(0x83, MAX_JSON);
+    check::<Reply>(0x82, MAX_REPLY_JSON);
+    check::<Reply>(0x83, MAX_REPLY_JSON);
     check::<Reply>(0x84, MAX_DATA);
     check::<Reply>(0x85, MAX_DATA);
 }

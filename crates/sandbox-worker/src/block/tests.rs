@@ -64,8 +64,12 @@ fn host(image: Option<Image>) -> Host {
     host
 }
 
+pub(crate) fn image() -> Image {
+    Image::new(file(&content())).unwrap()
+}
+
 fn host_with_image() -> Host {
-    host(Some(Image::new(file(&content())).unwrap()))
+    host(Some(image()))
 }
 
 struct Request {
