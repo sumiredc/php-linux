@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 use crate::block::Image;
 use crate::handle::Handle;
 use crate::host_functions;
-use crate::jit::{self, Jit};
+use crate::jit::{self, Jit, JitSettings};
 use crate::memory::{Memory, RawMemory, WASM_PAGE_SIZE};
 use crate::table::RawFuncRefTable;
 use crate::task::{Stack, Step, Suspender, Task};
@@ -54,8 +54,8 @@ pub struct Config {
     pub initrd: Vec<u8>,
     /// ルートにするイメージ。None なら、initramfs の基本シェルで起動する
     pub image: Option<Image>,
-    /// ゲストの計算に JIT を使う。結果は変わらない
-    pub jit: bool,
+    /// ゲストの計算に JIT を使う。結果は変わらない。None なら使わない
+    pub jit: Option<JitSettings>,
 }
 
 /// カーネルが止まった理由
@@ -155,7 +155,7 @@ impl Vm {
             Wasi::new(config.cmdline, config.initrd),
         );
         host.image = config.image;
-        host.jit = config.jit.then(Jit::default);
+        host.jit = config.jit.map(Jit::new);
         Ok(Self {
             kernel: Kernel::new(),
             host: Box::new(host),
@@ -421,7 +421,7 @@ pub(crate) mod tests {
             cmdline: Vec::new(),
             initrd: Vec::new(),
             image: None,
-            jit,
+            jit: jit.then(JitSettings::default),
         };
         Vm::new(config, handle).unwrap()
     }

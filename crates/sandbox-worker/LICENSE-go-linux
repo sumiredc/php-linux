@@ -1,5 +1,6 @@
 src/block.rs、src/vm.rs、src/wasi.rs は go-linux (https://github.com/goccy/go-linux) の internal/kernel を、
-src/vsock.rs と src/vsock/ は internal/vsock を、src/session.rs は internal/session を手本にした。次はそのライセンス。
+src/vsock.rs と src/vsock/ は internal/vsock を、src/session.rs は internal/session を手本にした。
+tests/jit/ の *.S は internal/kernel/testdata/translate/insns.S から移した。次はそのライセンス。
 
 MIT License
 

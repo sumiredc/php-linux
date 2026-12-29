@@ -1,0 +1,56 @@
+# 速度の測定。手動でだけ動かす。aarch64 は手元で測れないため、JIT の目標 (PRD §7) の判定に使う。
+#   gh workflow run bench.yml --ref <ブランチ> -f runner=ubuntu-24.04-arm
+name: Bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 測るマシン
+        type: choice
+        options: [ubuntu-24.04-arm, ubuntu-latest]
+        default: ubuntu-24.04-arm
+      rounds:
+        description: 測る回数
+        type: choice
+        options: ['3', '5']
+        default: '3'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bench:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20 # 10 分以内を目安にする
+    env:
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: key
+        run: |
+          key=$(kernel/build.sh key)
+          echo "prefix=kernel-${{ runner.arch }}-$key-" | tee -a "$GITHUB_OUTPUT"
+      # カーネルは、時間がかかるためビルドしない。なければ失敗させる。ci.yml を main で動かすと保存される
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: kernel/out
+          key: ${{ steps.key.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.key.outputs.prefix }}
+          fail-on-cache-miss: true
+      - run: rustup toolchain install # 版は rust-toolchain.toml に従う
+      - run: images/build-python.sh
+      - run: cargo build --package sandbox-ffi --package sandbox-worker --locked --release
+        env:
+          SANDBOX_REQUIRE_KERNEL: 1
+      - run: ./install.sh lib
+      - run: |
+          { lscpu | grep -E '^(Architecture|CPU\(s\)|Vendor ID|Model name)'; echo; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: bench/run.sh "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: bench/kw-run.sh 1 | tee -a "$GITHUB_STEP_SUMMARY"

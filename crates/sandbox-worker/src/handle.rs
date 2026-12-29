@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::event::Event;
-use crate::jit::JitCalls;
+use crate::jit::{JitCalls, JitStats};
 use crate::vsock::Vsock;
 
 const CONSOLE_TAIL: usize = 64 * 1024;
@@ -36,6 +36,7 @@ struct Shared {
     tasks: AtomicUsize,
     peak_tasks: AtomicUsize,
     jit_calls: JitCounters,
+    jit_stats: Mutex<JitStats>,
 }
 
 /// [`JitCalls`] の各項目
@@ -65,6 +66,7 @@ impl Handle {
             tasks: AtomicUsize::new(0),
             peak_tasks: AtomicUsize::new(0),
             jit_calls: JitCounters::default(),
+            jit_stats: Mutex::default(),
         })))
     }
 
@@ -116,6 +118,15 @@ impl Handle {
 
     pub(crate) fn count_jit(&self, counter: impl FnOnce(&JitCounters) -> &AtomicU64) {
         counter(&self.0.jit_calls).fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// JIT を使う VM の、命令の数など。kwemu が動いている間の分は、まだ入っていない。使わない VM では増えない。
+    pub fn jit_stats(&self) -> JitStats {
+        *self.0.jit_stats.lock().unwrap()
+    }
+
+    pub(crate) fn set_jit_stats(&self, stats: JitStats) {
+        *self.0.jit_stats.lock().unwrap() = stats;
     }
 
     /// まだ渡していない割り込みのビットを取り出す。

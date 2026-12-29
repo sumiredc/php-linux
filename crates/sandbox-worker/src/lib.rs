@@ -10,7 +10,7 @@
 //!     cmdline: std::fs::read("kernel/out/cmdline")?,
 //!     initrd: std::fs::read("kernel/out/initrd")?,
 //!     image: None,
-//!     jit: false,
+//!     jit: None,
 //! };
 //! // メモリの確保と実行は、同じスレッドで行う
 //! let vm = std::thread::spawn(move || Vm::new(config, shared)?.run());
@@ -60,7 +60,7 @@ pub use block::{Image, ImageError};
 pub use handle::{Handle, Irq};
 #[doc(hidden)]
 pub use host::{call_c, host_call};
-pub use jit::JitCalls;
+pub use jit::{JitCalls, JitSettings, JitStats};
 pub use memory::{Memory, OutOfRange, RawMemory, WASM_PAGE_SIZE};
 pub use table::{RawFuncRef, RawFuncRefTable};
 pub use task::{Stack, Step, Suspender, Task};

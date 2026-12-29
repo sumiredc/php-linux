@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-// native.jsonl と vm.jsonl (1 行が 1 回分) を表にする。bench/run.sh が使う。引数: 2 つのあるディレクトリ
+// native.jsonl、vm.jsonl (JIT なし)、jit.jsonl (JIT あり) (1 行が 1 回分) を表にする。bench/run.sh が使う。引数: これらのあるディレクトリ
 // 他の処理の影響は遅くなる向きにだけ働くため、比べるのは最も速い回にし、最も遅い回も示す。
 
 /** @return list<array<mixed>> */
@@ -29,21 +29,32 @@ function range_of(array $seconds, float $unit): string
 $workloads = json_decode((string) file_get_contents(__DIR__ . '/workloads.json'), true, flags: JSON_THROW_ON_ERROR);
 $native = rounds("{$argv[1]}/native.jsonl");
 $vm = rounds("{$argv[1]}/vm.jsonl");
+$jit = rounds("{$argv[1]}/jit.jsonl");
 
-echo "| VM だけの項目 | 時間 (ms) |\n| --- | ---: |\n";
+echo "| VM だけの項目 | JIT なし (ms) | JIT あり (ms) |\n| --- | ---: | ---: |\n";
 foreach (array_keys($vm[0]['steps']) as $step) {
-    printf("| %s | %s |\n", $step, range_of(array_column(array_column($vm, 'steps'), $step), 1e-3));
+    $times = array_map(
+        static fn(array $rounds): string => range_of(array_column(array_column($rounds, 'steps'), $step), 1e-3),
+        [$vm, $jit],
+    );
+    printf("| %s | %s | %s |\n", $step, ...$times);
 }
-echo "\n| 処理 | 単位 | ネイティブ (µs) | VM (µs) | 遅さ |\n| --- | --- | ---: | ---: | ---: |\n";
+echo "\n「遅さ」はネイティブとの比 (JIT なし / あり)、「JIT の効果」は JIT なしの何倍速いか。\n\n";
+echo "| 処理 | 単位 | ネイティブ (µs) | JIT なし (µs) | JIT あり (µs) | 遅さ | JIT の効果 |\n";
+echo "| --- | --- | ---: | ---: | ---: | ---: | ---: |\n";
 foreach ($workloads as $i => $workload) {
     $base = array_column($native, $i);
     $guest = array_column(array_column($vm, 'rates'), $i);
+    $fast = array_column(array_column($jit, 'rates'), $i);
     printf(
-        "| %s | 1 %s | %s | %s | %.0f 倍 |\n",
+        "| %s | 1 %s | %s | %s | %s | %.0f / %.0f 倍 | %.2f 倍 |\n",
         $workload['name'],
         $workload['unit'],
         range_of($base, 1e-6),
         range_of($guest, 1e-6),
+        range_of($fast, 1e-6),
         min($guest) / min($base),
+        min($fast) / min($base),
+        min($guest) / min($fast),
     );
 }
