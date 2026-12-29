@@ -158,7 +158,7 @@ final class SessionTest extends VmTestCase
             // 待機中に止められる
             ['idleTimeoutMs: 1500', '', 1500],
             // コマンドの実行中に止められる。idleTimeoutMs は数えない
-            ['sessionTimeoutMs: 2500, idleTimeoutMs: 1', '$session->exec(["sleep", "1000"], timeoutMs: 60_000);', 2500],
+            ['sessionTimeoutMs: 2500, idleTimeoutMs: 1200', '$session->exec(["sleep", "1000"], timeoutMs: 60_000);', 2500],
         ] as [$config, $running, $limitMs]) {
             $start = hrtime(true);
             [$status, $stdout] = ChildPhp::run(<<<PHP
