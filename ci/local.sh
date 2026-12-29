@@ -10,7 +10,8 @@ in_rust_container() { # コマンド... (options は docker run に渡す)
   local version image
   version=$(sed -nE 's/^channel = "(.*)"$/\1/p' rust-toolchain.toml)
   image=php-linux-ci:rust-$version
-  docker build --quiet --tag "$image" --build-arg "RUST_VERSION=$version" - <ci/Dockerfile >&2
+  # $(...) の中では set -e が外れるため、失敗したら自分で戻る。古いイメージで続けない
+  docker build --quiet --tag "$image" --build-arg "RUST_VERSION=$version" - <ci/Dockerfile >&2 || return
 
   # CI と同じく毎回まっさらな状態からビルドする。ホストの target/ とも混ざらない
   # SYS_PTRACE は、ci/Dockerfile で権限を付けた perl だけが使う。一般ユーザーで動く他のプロセスには付かない

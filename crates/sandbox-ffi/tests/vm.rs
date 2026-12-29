@@ -463,11 +463,13 @@ fn exec_measured(session: &Session, request: &Value) -> (Outcome, u64) {
     let done = AtomicBool::new(false);
     let (ready, started) = mpsc::channel();
     thread::scope(|scope| {
-        let peak = scope.spawn(|| {
+        let (status, done) = (&status, &done);
+        // 測る側が落ちたら、待つ側も止まらずに失敗するように、ready は渡してしまう
+        let peak = scope.spawn(move || {
             let mut peak = 0;
             while !done.load(Ordering::Relaxed) {
                 // 終わった後は、読めないか、行がない
-                let status = fs::read_to_string(&status).unwrap_or_default();
+                let status = fs::read_to_string(status).unwrap_or_default();
                 let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
                 let kib = line.map(|l| l.trim_end_matches("kB").trim().parse::<u64>().unwrap());
                 peak = peak.max(kib.unwrap_or(0) / 1024);

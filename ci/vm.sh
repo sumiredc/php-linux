@@ -20,7 +20,11 @@ ci/php-docker.sh --vm composer install --no-interaction --no-progress &
 background=$!
 "$@" ci/worker.sh
 "$@" ci/ffi.sh build
-wait "$background"
+wait "$background" || {
+  status=$?
+  echo '裏で動かした composer install が失敗した。ログは上にある' >&2
+  exit "$status"
+}
 
 # PHP のテストが使うのは lib/ の写しなので、.so のテストが target/ を作り直しても影響しない。
 # ログが混ざらないように、PHP の方は終わってから出す。片方が失敗しても、もう片方の結果まで出す
