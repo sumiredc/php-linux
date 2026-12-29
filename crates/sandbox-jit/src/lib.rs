@@ -12,6 +12,7 @@ mod decode;
 mod features;
 mod insn;
 mod state;
+mod x86;
 
 /// VM 1 つの JIT。
 #[derive(Debug, Default)]
