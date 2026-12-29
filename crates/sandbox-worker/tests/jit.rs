@@ -7,10 +7,8 @@
 //! 結果が同じでも、全て kwemu で動いていれば、変換器を何も確かめていない。変換できるようになった物には
 //! [`Case::kwemu_per_round`] か [`Program::translated_percent`] を付け、機械語で動いたことも確かめる。
 //!
-//! この 2 つは、テストを動かすホストごとに値を決める関数にする。例:
-//! `|| cfg!(target_arch = "x86_64").then_some(0)`。変換できる命令は、ホストの CPU で違うため。
-//! ホストの拡張 (SHA など) がなければ変換できない命令は、別のケースに分け、拡張があるときだけ値を返す
-//! (`is_x86_feature_detected!`)。値がなくても、結果は必ず比べる。
+//! この 2 つは、テストを動かすホストごとに値を決める関数にする。ホストの拡張 (SHA など) がなければ変換できない命令は、
+//! 別のケースに分け、拡張があるときだけ値を返す (`is_x86_feature_detected!`)。値がなくても、結果は必ず比べる。
 //!
 //! 初回の実行から変換する設定で動かす。命令単位では、既定の設定でも比べる。
 
@@ -53,18 +51,17 @@ mod linked {
 
     const INSTRUCTIONS: &[Case] = &[
         Case {
-            // aarch64 では、CRC32 の 10 個も
-            kwemu_per_round: || common_kwemu(13, if TRANSLATES_MEMORY { 0 } else { 10 }),
+            kwemu_per_round: || common_kwemu(13, 0),
             ..Case::new("integer")
         },
         Case {
             // ベクトルの即値と複写が 8 つ、ページをまたぐ読み書きが 3 つ
-            kwemu_per_round: || memory_kwemu(5, 8 + 3),
+            kwemu_per_round: || common_kwemu(5, 8 + 3),
             ..Case::new("memory")
         },
         Case {
             // 実行したページへの書き込みと、DC CVAU と IC IVAU が 2 つずつ
-            kwemu_per_round: || memory_kwemu(3, 6),
+            kwemu_per_round: || common_kwemu(3, 6),
             ..Case::new("branch")
         },
         Case {
@@ -73,18 +70,18 @@ mod linked {
         },
         Case {
             // 実行したページへの書き込み
-            kwemu_per_round: || memory_kwemu(1, 6),
+            kwemu_per_round: || common_kwemu(1, 6),
             ..Case::new("rewrite")
         },
         // カーネルが書いた後の動き方は、機械語の割合では決まらない
         Case::new("read"),
         Case {
             // 有効な拡張か kwemu の版で値が変わる ID レジスタ 3 つと、aarch64 では、FPCR と FPSR の読み書き 14 個
-            kwemu_per_round: || common_kwemu(4, if TRANSLATES_MEMORY { 3 } else { 3 + 14 }),
+            kwemu_per_round: || common_kwemu(4, if TRANSLATES_FLOATS { 3 } else { 3 + 14 }),
             ..Case::new("system")
         },
         Case {
-            kwemu_per_round: || memory_kwemu(8, 0),
+            kwemu_per_round: || common_kwemu(8, 0),
             ..Case::new("atomic")
         },
         Case {
@@ -94,14 +91,13 @@ mod linked {
         },
         Case {
             // 読み書きの他の、ベクトルの命令
-            kwemu_per_round: || memory_kwemu(2, 42),
+            kwemu_per_round: || common_kwemu(2, if TRANSLATES_FLOATS { 42 } else { 55 }),
             ..Case::new("vector")
         },
         Case {
             source: |_| random::integer(24),
-            // 始めの値の読み込み。x86_64 では、ページをまたぐ LDP だけ、aarch64 では、24 組の 15 個ずつの全てと、
-            // 乱数で入る CRC32 の 19 個
-            kwemu_per_round: || common_kwemu(24, if TRANSLATES_MEMORY { 2 } else { 24 * 15 + 19 }),
+            // 始めの値の読み込みのうち、ページをまたぐ LDP
+            kwemu_per_round: || common_kwemu(24, 2),
             ..Case::new("random-integer")
         },
         Case {
@@ -114,23 +110,10 @@ mod linked {
 
     /// ケースの `others` 個の他に kwemu で動く、どのケースにも共通の命令の数。
     ///
-    /// x86_64 では、共通の部分は全て機械語で動く。aarch64 では、FPCR と FPSR、メモリの読み書きになる。`checks` は
-    /// CHECK の数
+    /// 周の始めと終わりと、`checks` 個の CHECK のそれぞれで、FPCR と FPSR を読み書きする。aarch64 では、まだ変換しない
     fn common_kwemu(checks: u64, others: u64) -> Option<u64> {
-        // 周の始めと終わり、CHECK 1 つ
-        let (round, check) = if TRANSLATES_MEMORY {
-            (0, 0)
-        } else {
-            (2 + 51, 2 + 47)
-        };
-        Some(round + check * checks + others)
-    }
-
-    /// 読み書きを変換するホストだけで確かめるケースの、[`common_kwemu`]
-    fn memory_kwemu(checks: u64, others: u64) -> Option<u64> {
-        TRANSLATES_MEMORY
-            .then(|| common_kwemu(checks, others))
-            .flatten()
+        let common = if TRANSLATES_FLOATS { 0 } else { 2 + 2 * checks };
+        Some(common + others)
     }
 
     /// 浮動小数点を全て変換できるホストだけで確かめるケースの、kwemu で動いてよい命令の数
@@ -149,8 +132,8 @@ mod linked {
         false
     }
 
-    /// 読み書きを変換し、ブロックをつなぐホストか
-    const TRANSLATES_MEMORY: bool = cfg!(target_arch = "x86_64");
+    /// FPCR と FPSR の読み書きと、FMOV などを変換するホストか (#64)
+    const TRANSLATES_FLOATS: bool = cfg!(target_arch = "x86_64");
 
     impl Case {
         const fn new(name: &'static str) -> Self {
@@ -198,22 +181,19 @@ mod linked {
             "シェルのループ",
             "i=0; s=1; while [ $i -lt 2000 ]; do s=$((s * 31 % 65521)); i=$((i+1)); done; echo $s",
         )
-        .percent(|| TRANSLATES_MEMORY.then_some(98)),
+        .percent(|| Some(98)),
         Program::new(
             "浮動小数点",
             "awk 'BEGIN { for (i = 1; i < 500; i++) x += sin(i) / i; print x, exp(1) }'",
         )
         .percent(|| translates_floats().then_some(98)),
-        Program::new("sha256sum", "head -c 400000 /dev/zero | sha256sum")
-            .percent(|| TRANSLATES_MEMORY.then_some(99)),
+        Program::new("sha256sum", "head -c 400000 /dev/zero | sha256sum").percent(|| Some(99)),
         Program::new(
             "ハッシュ",
             "seq 3000 | tee /tmp/seq | md5sum; sha1sum /tmp/seq; sha512sum /tmp/seq",
         ),
-        Program::new("並べ替え", "seq 1000 | sort -r | md5sum")
-            .percent(|| TRANSLATES_MEMORY.then_some(95)),
-        Program::new("圧縮", "seq 5000 | gzip | gunzip | md5sum")
-            .percent(|| TRANSLATES_MEMORY.then_some(95)),
+        Program::new("並べ替え", "seq 1000 | sort -r | md5sum").percent(|| Some(95)),
+        Program::new("圧縮", "seq 5000 | gzip | gunzip | md5sum").percent(|| Some(95)),
         Program::new(
             "fork",
             "i=0; while [ $i -lt 30 ]; do (exit $i); s=$((s + $?)); i=$((i+1)); done; echo $s",
@@ -474,9 +454,7 @@ mod linked {
             assert_eq!(compare(&expected.stdout, &actual.stdout), []);
             assert_eq!(stats.refused, 0);
             report(&format!("スレッド: {stats:?}"));
-            if TRANSLATES_MEMORY {
-                check_percent(stats, 99).unwrap();
-            }
+            check_percent(stats, 99).unwrap();
         }
         // 最後の周の終わりの、data の始め。3 スレッド × 1,000 回 × 周の数
         let data = &expected.stdout[expected.stdout.len() - 8192..];

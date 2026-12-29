@@ -1,16 +1,14 @@
 //! 解読 ([`crate::decode`]) は、アセンブラの出力と kwemu に照らしてある。それと逆の変換になることを確かめる。
 
-use super::super::translate::tests::{Rng, random_word};
+use super::super::translate::tests::{EXTENSIONS, Rng, random_word};
 use super::*;
 use crate::decode::decode;
-use crate::features::Features;
-use crate::insn::Extend;
 
 const X1: Reg = Reg::X(1);
 const X2: Reg = Reg::X(2);
 
 fn decoded(word: u32) -> Option<Insn> {
-    decode(word, Features::NONE)
+    decode(word, EXTENSIONS)
 }
 
 #[test]
@@ -30,6 +28,7 @@ fn every_instruction_reads_back() {
             | Insn::TestBranch { .. } => true,
             Insn::Address { page, .. } => !page,
             Insn::Branch { link, .. } | Insn::BranchRegister { link, .. } => !link,
+            Insn::Access(access) => writes_as_is(access),
             _ => false,
         };
         if encodable {
@@ -40,7 +39,27 @@ fn every_instruction_reads_back() {
         }
     }
     // 違うのは、同じ意味の符号が 2 つある物 (RET と BR、論理演算の即値、0 の MOVZ など)
-    assert!(total > 200_000 && same * 100 > total * 90, "{same} {total}");
+    assert!(total > 150_000 && same * 100 > total * 90, "{same} {total}");
+}
+
+/// 変換器が使う形の読み書きか
+fn writes_as_is(access: Access) -> bool {
+    let whole = Extend {
+        signed: false,
+        size: 3,
+    };
+    let address = match access.address {
+        AddressMode::Offset { .. } => true,
+        AddressMode::Indexed { extend, .. } => {
+            extend == whole && matches!(access.data, DataRegisters::General(_))
+        }
+        _ => false,
+    };
+    let general = matches!(
+        access.data,
+        DataRegisters::General(_) | DataRegisters::GeneralPair(..)
+    );
+    general && address && !access.aligned
 }
 
 /// 0 と全て 1 の他は、周期と 1 の数と回す量の全ての組。
@@ -157,6 +176,42 @@ fn accesses_read_back() {
             });
             assert_eq!(decoded(encode(&insn)), Some(insn));
         }
+    }
+    let access = |op, size, data, address| {
+        Insn::Access(Access {
+            op,
+            size,
+            data,
+            address,
+            aligned: false,
+        })
+    };
+    // 書けない形は、別の番地や大きさにせずに panic する
+    for insn in [
+        access(AccessOp::Load, 3, general, offset(-257)),
+        access(AccessOp::Load, 3, general, offset(257)),
+        access(AccessOp::Load, 3, general, offset(8 << 12)),
+        access(AccessOp::Load, 3, pair, offset(4)),
+        access(AccessOp::Load, 3, pair, offset(512)),
+        access(AccessOp::Load, 1, pair, offset(0)),
+        access(AccessOp::Load, 2, general, indexed),
+        access(AccessOp::LoadSigned32, 2, general, offset(0)),
+        access(AccessOp::LoadSigned64, 3, general, offset(0)),
+        access(AccessOp::Load, 3, DataRegisters::Vector(1), offset(0)),
+        access(
+            AccessOp::Load,
+            3,
+            general,
+            AddressMode::PreIndex {
+                base: X2,
+                offset: 8,
+            },
+        ),
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| encode(&insn)).is_err(),
+            "{insn:?}"
+        );
     }
     for register in [SystemRegister::Flags] {
         let value = SystemValue::Register(register);

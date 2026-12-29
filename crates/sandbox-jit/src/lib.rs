@@ -82,17 +82,10 @@ impl Settings {
     pub const NEVER: Self = Self { translate_from: 0 };
 }
 
-/// 利用者の VM でも機械語を使うか。aarch64 では、読み書きを変換するまで (#63)、切り替えが多く、kwemu だけより遅い
-const USED_BY_DEFAULT: bool = cfg!(target_arch = "x86_64");
-
 impl Default for Settings {
-    /// 利用者の VM の設定。機械語を確かめるテストは、CPU で変わらないように [`Settings::REPEATED`] などを選ぶ
+    /// 利用者の VM の設定
     fn default() -> Self {
-        if USED_BY_DEFAULT {
-            Self::REPEATED
-        } else {
-            Self::NEVER
-        }
+        Self::REPEATED
     }
 }
 
@@ -187,7 +180,7 @@ impl Jit {
                 return Ok(false);
             };
             let mut engine = self.engine.borrow_mut();
-            engine.features = features;
+            engine.features = host::usable(features);
             engine.flush(Flush::All);
         }
         Ok(true)

@@ -2,7 +2,7 @@ use super::super::verify::verify;
 use super::*;
 use crate::decode::decode;
 use crate::features::Features;
-use crate::insn::{Access, AccessOp, AddressMode, DataRegisters, ExclusiveOp, LogicOp};
+use crate::insn::LogicOp;
 
 #[cfg(target_arch = "aarch64")]
 mod run;
@@ -31,8 +31,9 @@ impl Rng {
     }
 }
 
-/// 変換する命令の形 (決まったビット、その位置)。go-linux の `verify_test.go` の表から、メモリとベクトルを除いた物
-const FORMS: [(u32, u32); 29] = [
+/// 変換する命令の形 (決まったビット、その位置)。go-linux の `verify_test.go` の表から、浮動小数点とベクトルの計算を除き、
+/// 読み書きを足した物
+const FORMS: [(u32, u32); 45] = [
     (0x1100_0000, 0x1f80_0000), // 足し算 (即値)
     (0x0b00_0000, 0x1f20_0000), // 足し算 (ずらしたレジスタ)
     (0x0b20_0000, 0x1fe0_0000), // 足し算 (拡張したレジスタ)
@@ -62,7 +63,26 @@ const FORMS: [(u32, u32); 29] = [
     (0xd53b_4200, 0xffff_ffe0), // MRS NZCV
     (0xd51b_4200, 0xffff_ffe0), // MSR NZCV
     (0xd53b_e040, 0xffff_ffe0), // MRS CNTVCT_EL0
+    (0x1ac0_4000, 0x7fe0_e000), // CRC32 など
+    (0x3800_0000, 0x3b20_0000), // LDUR、STUR、前後の更新 (ベクトルも)
+    (0x3820_0800, 0x3b20_0c00), // [Xn, Xm]
+    (0x3900_0000, 0x3b00_0000), // [Xn, #即値]
+    (0x2800_0000, 0x3e00_0000), // LDP、STP
+    (0x2c00_0000, 0x3e00_0000), // ベクトルの LDP、STP
+    (0x1800_0000, 0x3b00_0000), // リテラル
+    (0x0800_0000, 0x3fa0_0000), // LDXR、STXR
+    (0x0820_0000, 0x3fa0_0000), // その組と CASP
+    (0x0820_7c00, 0xbfa0_7c00), // CASP
+    (0x089f_fc00, 0x3fbf_fc00), // LDAR、STLR
+    (0x08a0_7c00, 0x3fa0_7c00), // CAS
+    (0x3820_0000, 0x3f20_0c00), // LDADD など
+    (0x3820_8000, 0x3f20_fc00), // SWP
+    (0xd50b_7420, 0xffff_ffe0), // DC ZVA
+    (0xd503_305f, 0xffff_f0ff), // CLREX
 ];
+
+/// ゲストの、変換する拡張
+pub const EXTENSIONS: Features = Features::from_bits(1 << 4 | 1 << 5);
 
 /// ホストのレジスタにない物と、31 番
 const SPILLED: [u32; 10] = [16, 17, 18, 24, 25, 26, 27, 28, 29, 31];
@@ -94,7 +114,7 @@ pub fn random_word(rng: &mut Rng) -> u32 {
 /// 変換できる命令。`last` の他は、ブロックを終えない
 pub fn random_insn(rng: &mut Rng, last: bool) -> Insn {
     loop {
-        let insn = decode(random_word(rng), Features::NONE);
+        let insn = decode(random_word(rng), EXTENSIONS);
         let usable = |insn: &Insn| supports(insn) && (last || !insn.ends_block());
         if let Some(insn) = insn.filter(usable) {
             return insn;
@@ -110,12 +130,17 @@ pub fn random_block(rng: &mut Rng) -> Vec<Insn> {
 }
 
 pub fn decoded(words: &[u32]) -> Vec<Insn> {
-    let decoded = words.iter().map(|word| decode(*word, Features::NONE));
+    let decoded = words.iter().map(|word| decode(*word, EXTENSIONS));
     decoded.map(Option::unwrap).collect()
 }
 
 fn check(pc: u64, translation: &Translation) {
-    let result = verify(pc, translation, translation.metered, 0..0);
+    let result = verify(
+        pc,
+        translation,
+        translation.metered,
+        0..translation.links.len() as u32,
+    );
     assert_eq!(result, Ok(()), "{pc:#x} {translation:x?}");
 }
 
@@ -151,7 +176,9 @@ fn random_blocks_pass_the_verifier() {
     let mut rng = Rng(0x6262);
     for _ in 0..5000 {
         let insns = random_block(&mut rng);
-        let pc = rng.next() >> 16 & !3;
+        // ブロックはページをまたがない
+        let page = rng.next() >> 16 & !0xfff;
+        let pc = page + 4 * rng.below(1025 - insns.len()) as u64;
         for metered in [false, true] {
             check(pc, &translate(pc, &insns, metered));
         }
@@ -212,49 +239,18 @@ pub fn with_side_exit(
 /// kwemu に任せる物は、理由と一緒に [`supports`] にある。
 #[test]
 fn other_instructions_are_left_to_kwemu() {
-    let (x0, base) = (Reg::X(0), Reg::X(1));
-    let data = DataRegisters::General(x0);
-    let others = [
-        Insn::Data(Data::Crc32 {
-            castagnoli: false,
-            size: 0,
-            rd: x0,
-            rn: x0,
-            rm: x0,
-        }),
-        Insn::Access(Access {
-            op: AccessOp::Load,
-            size: 3,
-            data,
-            address: AddressMode::Offset { base, offset: 0 },
-            aligned: false,
-        }),
-        Insn::ZeroBlock { address: x0 },
-        Insn::ClearExclusive,
-        Insn::Exclusive {
-            op: ExclusiveOp::Load,
-            size: 3,
-            data,
-            base,
-        },
-        Insn::CompareSwap {
-            size: 3,
-            expected: data,
-            new: data,
-            base,
-        },
-        Insn::WriteSystem {
-            rt: x0,
-            register: SystemRegister::Fpcr,
-        },
-        Insn::ReadSystem {
-            rt: x0,
-            value: SystemValue::Register(SystemRegister::Fpsr),
-        },
-    ];
+    let rt = Reg::X(0);
+    let registers = [SystemRegister::Fpcr, SystemRegister::Fpsr];
+    let others = registers.into_iter().flat_map(|register| {
+        let value = SystemValue::Register(register);
+        [
+            Insn::WriteSystem { rt, register },
+            Insn::ReadSystem { rt, value },
+        ]
+    });
     // fmov d0, x1、fadd d0, d1, d2、fcvtzs x0, d1、fcmp d1, d2
     let floats = decoded(&[0x9e67_0020, 0x1e62_2820, 0x9e78_0020, 0x1e62_2020]);
-    for insn in others.into_iter().chain(floats) {
+    for insn in others.chain(floats) {
         assert!(!supports(&insn), "{insn:?}");
     }
 }
@@ -269,8 +265,9 @@ fn the_longest_blocks_fit() {
     for insn in insns.chain([far]) {
         for metered in [false, true] {
             // 作れる一番大きい番地
-            let translation = translate(LAST_PAGE | 1 << 63, &[insn; MAX_INSNS], metered);
-            check(PC, &translation);
+            let pc = LAST_PAGE | 1 << 63;
+            let translation = translate(pc, &[insn; MAX_INSNS], metered);
+            check(pc, &translation);
             longest = longest.max(translation.code.len());
         }
     }
@@ -284,9 +281,8 @@ fn instructions_keep_their_words() {
         let translation = translate(PC, &decoded(&[word]), false);
         let words = translation.code.as_chunks::<4>().0.iter();
         let words: Vec<_> = words.map(|word| u32::from_le_bytes(*word)).collect();
-        // 課金の 2 つの後から、次の pc を作る MOVZ X17 の前まで
-        let end = words.iter().position(|word| *word == 0xd282_0091).unwrap();
-        words[2..end].to_vec()
+        // 課金の 2 つの後から、連結の番号の前まで
+        words[2..translation.links[0].at / 4].to_vec()
     };
     for word in [
         0xab02_0c20, // adds x0, x1, x2, lsl #3
@@ -337,7 +333,7 @@ fn logical_immediates_survive() {
     };
     let code = translate(PC, &insns, false).code;
     let word = u32::from_le_bytes(*code[8..].first_chunk().unwrap());
-    let again = decode(word, Features::NONE);
+    let again = decode(word, EXTENSIONS);
     let Some(Insn::Data(Data::Logic { operand: host, .. })) = again else {
         panic!("{again:?}");
     };
