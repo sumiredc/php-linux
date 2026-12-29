@@ -78,7 +78,7 @@ echo Sandbox::run(['id'])->stdout;
 
 - **信頼できないコードの実行。** ワーカーの権限の制限も途中で、seccomp がない。
 - `Config` の `jit`、`sessionTimeoutMs`、`idleTimeoutMs`。既定値から変えると `InvalidArgumentException` になる。既定値のままでも、この 2 つの期限は働かない。
-- PHP-FPM での利用。
+- 致命的エラーで終わった PHP-FPM のリクエストの、VM の後始末 ([PHP-FPM](#php-fpm) を参照)。
 
 ### イメージ
 
@@ -101,11 +101,47 @@ echo Sandbox::run(['id'])->stdout;
 
 イメージの要件は [images/README.md](images/README.md) を参照。
 
+### PHP-FPM
+
+`ffi.enable` の既定値 `preload` では、FPM で FFI を使えるのは、preload したコードだけになる。`ffi.enable` は変えず、次を設定する。
+
+```ini
+; php.ini か conf.d/*.ini。プール設定の php_admin_value では効かない
+opcache.enable=1
+opcache.preload=/srv/app/vendor/sumiredc/php-linux/php/preload.php
+opcache.preload_user=www-data                       ; FPM を root で起動するなら必須
+ffi.preload=/srv/php-linux/php_linux_sandbox.ffi.h  ; install.sh で置いたヘッダー
+```
+
+- **アプリに preload があるとき** (Symfony など): `opcache.preload` は 1 つしか指定できないため、アプリの preload の中で `require '/srv/app/vendor/sumiredc/php-linux/php/preload.php';` とする。Composer のオートローダーと一緒に使え、先に一部のクラスが読み込まれていてもよい。
+- `opcache.preload` は PHP のクラス、`ffi.preload` は `.so` を読み込む。`opcache.preload_user` があると preload の中で `FFI::load()` を使えないため、分けている。
+- `ffi.enable=true` は、全てのスクリプトに FFI を開放するため勧めない。`preload` も誤用を減らすための制限で、同じ FPM で動く信頼できない PHP コードを防ぐ境界ではない (リフレクションで、このライブラリの FFI に届く)。
+- `EngineException` の `FFI API is restricted by "ffi.enable"` は、クラスが preload されていないことを示す。
+- パッケージを更新したときと `install.sh` で置き直したときは、すぐに FPM を reload する。それまでは古いコードと `.so` が残るが、ワーカーは新しい物が起動するため、版が違うと `open()` が失敗する。
+- CLI は FFI の制限を受けず、同じ `php.ini` のままで動く。
+
+**権限。** FPM の実行ユーザーが、`install.sh` で置いたディレクトリの全てのファイルと、登録したイメージを読め、`php-linux-worker` を実行できるようにする。書き込みは許さない。`opcache.preload_user` は、パッケージの `php/` も読めるようにする。
+
+**VM の数。** 1 つの `open()` が 1 つの VM になり、リクエストの間では共有しない。`Session` は、リクエストが終わると閉じる。singleton や static 変数には入れない。Octane や Swoole のようにプロセスが続く環境やキューのワーカーでは、別の利用者やジョブに VM が渡る。clone と serialize、fork した子プロセスからの使用は例外になる。
+
+**致命的エラー。** メモリ不足や `max_execution_time` などの致命的エラーでは、`finally` もデストラクターも動かず、VM は FPM のプロセスが終わるまで残る。自動で閉じる機能ができるまでは、`pm.max_requests` を設定して、残る時間を限る。例外と `exit()` では閉じる。
+
+**メモリ。** VM 1 つで、起動した直後は約 40 MB、最大で `memoryLimitMb` + 約 20 MB を使う (x86_64 での実測)。PHP の `memory_limit` には数えられない。1 リクエストで 1 つを開くなら、`pm.max_children` × (`memoryLimitMb` + 20 MB) を、PHP 自身の分とは別に見込む。既定の 128 MB で 10 プロセスなら、約 1.5 GB。
+
+**期限。** 呼び出しの間、FPM のプロセスは塞がる。
+
+| 設定 | VM を待つ時間 | 過ぎたとき |
+| --- | --- | --- |
+| `max_execution_time` | 数えない (CPU 時間だけを数えるため) | 致命的エラー |
+| `request_terminate_timeout` | 数える (実時間) | FPM がプロセスを止める。VM も終わるが、例外は受け取れない |
+
+`request_terminate_timeout` は、1 リクエストの `bootTimeoutMs`、`timeoutMs`、`ioTimeoutMs` の合計に数秒を足した値より長くする。Web サーバーの期限 (nginx の `fastcgi_read_timeout` など) も同じ。利用者が接続を切っても、実行中のコマンドは終わるか期限が来るまで続く。
+
 ### ライブラリの場所
 
 ヘッダーは次の順で探す。環境変数や設定用の API はない。
 
-1. preload されたスコープ (`FFI::scope()`)。`lib/` 以外に置くときは、`./install.sh <ディレクトリ>` で置き、`php.ini` の `ffi.preload` にヘッダー (`php_linux_sandbox.ffi.h`) の絶対パスを書く。
+1. preload されたスコープ (`FFI::scope()`)。`lib/` 以外に置くときは、`./install.sh <ディレクトリ>` で置き、`php.ini` の `ffi.preload` にヘッダー (`php_linux_sandbox.ffi.h`) の絶対パスを書く。PHP-FPM では、`lib/` に置くときも指定する。
 2. このパッケージの `lib/php_linux_sandbox.ffi.h` (`FFI::load()`)。CLI では設定がいらない。
 
 ヘッダーには `.so` の絶対パスが入るため、ディレクトリを移したら `install.sh` を実行し直す。Composer がパッケージを更新すると `lib/` は消えるため、`vendor/` の下で使うときは 1 を勧める。
