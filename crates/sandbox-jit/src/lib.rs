@@ -2,12 +2,22 @@
 //!
 //! カーネルとはワーカー (`sandbox-worker`) がつなぐ。まだ変換はせず、全ての命令を kwemu に任せる。
 
+#![expect(
+    dead_code,
+    reason = "解読器と共通の型を使う側 (変換器、検証器、実行ループ) がまだない"
+)]
+
+mod block;
+mod decode;
+mod features;
+mod insn;
+mod state;
+
 use std::cell::Cell;
 
 /// VM 1 つの JIT。
 #[derive(Debug, Default)]
 pub struct Jit {
-    #[expect(dead_code, reason = "変換器ができるまで使わない")]
     settings: Settings,
     stats: Cell<Stats>,
 }
