@@ -1196,7 +1196,11 @@ fn other_words_are_refused() {
     ] {
         base.refused(&format!("{word:#x}"), reason, |e| e.words[at] = word);
     }
-    // CRC32 は、ホストにあれば通る
+    // CRC32 は、ホストにあれば通る。なければ、形の時点で断る
+    let crc = [0x9ac3_4c20];
+    assert!(read_words(&crc, &[None], Features::CRC32).is_ok());
+    let refusal = read_words(&crc, &[None], Features::NONE).unwrap_err();
+    assert_eq!(refusal.reason, Reason::Undecodable);
     let mut edit = base.clone();
     edit.words[at] = 0x9ac3_4c20; // crc32x w0, w1, x3
     assert_eq!(edit.check().is_ok(), extensions() != Features::NONE);

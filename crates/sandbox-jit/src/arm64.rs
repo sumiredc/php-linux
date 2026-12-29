@@ -45,7 +45,12 @@ pub fn extensions() -> Features {
 
 /// ゲストで有効な拡張 `guest` のうち、変換してよい物
 pub fn usable(guest: Features) -> Features {
-    if extensions().contains(Features::CRC32) {
+    usable_with(guest, extensions())
+}
+
+/// ホストの拡張が `host` のときの [`usable`]
+pub fn usable_with(guest: Features, host: Features) -> Features {
+    if host.contains(Features::CRC32) {
         guest
     } else {
         guest.without(Features::CRC32)

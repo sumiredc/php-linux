@@ -1287,8 +1287,8 @@ fn compare_from(
     actual.0
 }
 
-/// 読み書きの全ての形を、番地と権限を変えて 1 つずつ動かす。終えた命令は、ページをまたぐ物とコードに書く物の他は、
-/// 機械語で動く。
+/// 読み書きの全ての形を、番地と権限を変えて 1 つずつ動かす。番地と値が同じレジスタの物も試す。終えた命令は、
+/// ページをまたぐ物、コードに書く物、書き戻すレジスタに読み込む物の他は、機械語で動く。
 #[test]
 fn every_memory_form_matches_kwemu() {
     check(|lab| {
@@ -1302,6 +1302,7 @@ fn every_memory_form_matches_kwemu() {
         }
         let (mut native, mut faults, mut runs) = (0, 0, 0);
         let mut exclusives = [0; 2];
+        let mut overlaps = 0;
         for _ in 0..MEMORY_ROUNDS {
             // それぞれの読み書きの後に SVC を置く
             let words: Vec<_> = (0..CODE_PAGES * 512)
@@ -1309,9 +1310,9 @@ fn every_memory_form_matches_kwemu() {
                     // 31 は、番地では SP、データでは XZR。5 は、SP を使えない DC ZVA のため
                     let base = random.pointer();
                     let bases = if base == 31 { [31, 5] } else { [base; 2] };
-                    let data: Vec<u32> = (0..32)
-                        .filter(|reg| *reg == 31 || !bases.contains(reg))
-                        .collect();
+                    // 4 回に 1 回は、番地と同じ物を多くする
+                    let count = if random.below(4) == 0 { 4 } else { 32 };
+                    let data: Vec<u32> = (base..base + count).map(|reg| reg % 32).collect();
                     let registers = Registers {
                         bases: &bases,
                         indexes: &indexes(random, &bases),
@@ -1355,7 +1356,9 @@ fn every_memory_form_matches_kwemu() {
                 let crosses = first % 4096 + word.bytes > 4096;
                 let code = word.store && target < LOW + 8 * 4096;
                 let kwemu = after.kwemu - stats.kwemu;
-                assert!(kwemu == 0 || crosses || code, "{}", name());
+                let allowed = crosses || code || word.overlaps;
+                assert!(kwemu == 0 || allowed, "{}", name());
+                overlaps += u64::from(word.overlaps && seen.kind == KIND_SYSCALL);
                 native += u64::from(kwemu == 0 && seen.kind == KIND_SYSCALL);
                 if word.conditional && seen.kind == KIND_SYSCALL {
                     exclusives[usize::from(monitor == (target, size))] += 1;
@@ -1372,6 +1375,7 @@ fn every_memory_form_matches_kwemu() {
         assert!(faults > runs / 10);
         assert!(exclusives.iter().all(|count| *count > runs / 200));
         assert!(native > runs / 3);
+        assert!(overlaps > 0);
         lab.finish();
     });
 }
@@ -2147,7 +2151,19 @@ fn sequences_of_accesses_match_kwemu() {
                                 let rd = registers.data[random.below(8) as usize];
                                 integer_word(random, if rd == 31 { registers.data[9] } else { rd })
                             }
-                            _ => memory_word(random, &registers, true).word,
+                            _ => {
+                                // 番地と値が同じ物も混ぜる。31 は番地では SP になる
+                                let base = registers.bases[random.below(8) as usize];
+                                let other = registers.bases[usize::from(registers.bases[0] == 31)];
+                                let bases = if base == 31 { [31, other] } else { [base; 2] };
+                                let data = [registers.data, &[base]].concat();
+                                let registers = Registers {
+                                    bases: &bases,
+                                    data: &data,
+                                    ..registers
+                                };
+                                memory_word(random, &registers, true).word
+                            }
                         })
                         .chain([SVC])
                         .collect();

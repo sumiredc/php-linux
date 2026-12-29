@@ -348,6 +348,26 @@ fn a_full_code_area_starts_over() {
     assert!(machine.engine.area.next() - empty < 1024);
 }
 
+/// ホストに CRC32 の命令がなければ、その命令だけを kwemu に任せる。LSE は、ホストになくても変換する。
+#[test]
+fn missing_host_extensions_are_left_to_kwemu() {
+    use crate::arm64::usable_with;
+    const CRC32X: u32 = 0x9ac3_4c41; // crc32x w1, w2, x3
+    let guest = Features::from_bits(u64::MAX);
+    assert_eq!(usable_with(guest, Features::CRC32), guest);
+    let without = guest.without(Features::CRC32);
+    assert_eq!(usable_with(guest, Features::NONE), without);
+    assert!(without.contains(Features::LSE) && !without.contains(Features::CRC32));
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    machine.engine.features = without;
+    machine.code(0, &[NOP, CRC32X, NOP, SVC]);
+    for _ in 0..3 {
+        let (actual, stats) = machine.counted(PC0, 9);
+        assert_eq!(actual, end(KIND_SYSCALL, PC0 + 16, 5, 4));
+        assert_eq!((stats.translated, stats.kwemu, stats.refused), (3, 1, 0));
+    }
+}
+
 /// 通らなかったブロックは kwemu で動き、同じ内容なら 1 度しか変換しない。
 #[test]
 fn refused_blocks_run_in_kwemu() {

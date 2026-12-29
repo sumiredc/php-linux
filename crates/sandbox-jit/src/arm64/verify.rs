@@ -440,7 +440,7 @@ impl<'a> Verifier<'a> {
         let code: Vec<_> = code.iter().map(|word| u32::from_le_bytes(*word)).collect();
         let count = code.len();
         let stubs = read_stubs(translation, &code)?;
-        let words = read_words(&code, &stubs)?;
+        let words = read_words(&code, &stubs, extensions())?;
         let mut verifier = Self {
             pc,
             translation,
@@ -1099,8 +1099,12 @@ fn read_stubs(translation: &Translation, code: &[u32]) -> Result<Vec<Option<Stub
     Ok(stubs)
 }
 
-fn read_words(code: &[u32], stubs: &[Option<Stub>]) -> Result<Vec<Word>, Refusal> {
-    let enabled = extensions();
+/// `enabled` は、ホストの拡張
+fn read_words(
+    code: &[u32],
+    stubs: &[Option<Stub>],
+    enabled: Features,
+) -> Result<Vec<Word>, Refusal> {
     let mut words = Vec::with_capacity(code.len());
     for (index, word) in code.iter().enumerate() {
         words.push(if let Some(stub) = stubs[index] {

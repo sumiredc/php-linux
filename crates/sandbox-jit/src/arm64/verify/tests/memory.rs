@@ -251,6 +251,24 @@ fn broken_checks_are_refused() {
         ("ページ番号でない物と比べる", HostValue, |c| {
             c[COMPARE] = xor(TAG, OFFSET, Shift::LogicalRight, 11);
         }),
+        ("反転して比べる", HostValue, |c| {
+            let Insn::Data(Data::Logic { invert, .. }) = &mut c[COMPARE] else {
+                panic!("比較ではない")
+            };
+            *invert = true;
+        }),
+        ("下位の 32 ビットを比べる", HostValue, |c| {
+            let Insn::Data(Data::Logic { sf, .. }) = &mut c[COMPARE] else {
+                panic!("比較ではない")
+            };
+            *sf = false;
+        }),
+        ("最後のバイトの 32 ビット", TlbCheck, |c| {
+            let Insn::Data(Data::AddSub { sf, .. }) = &mut c[LAST] else {
+                panic!("足し算ではない")
+            };
+            *sf = false;
+        }),
         ("左にずらして比べる", HostValue, |c| {
             c[COMPARE] = xor(TAG, OFFSET, Shift::Left, 12);
         }),
@@ -603,5 +621,35 @@ fn vector_registers_are_reached_only_at_fixed_places() {
     ];
     for (name, reason, insns) in cases {
         assert_eq!(with(insns), Err(reason), "{name}");
+    }
+}
+
+/// 割り込みのワードは、4 バイトを、その番地のまま読むことしかできない。
+#[test]
+fn only_the_interrupt_word_is_read_through_its_pointer() {
+    let first = SCRATCH[0];
+    let with = |insn| body(&[load(first, state::INTERRUPT_WORD), insn]);
+    assert_eq!(with(access(LOAD, 2, first, first, 0)), Ok(()));
+    let others = [
+        indexed(LOAD, 2, first, (first, X0), 0),
+        pair(LOAD, 2, (first, TAG), first, 0),
+    ];
+    for insn in others {
+        assert_eq!(with(insn), Err(Reason::Access), "{insn:?}");
+    }
+}
+
+/// 合流した値を同じ物と見なすのは、どちらの道でも同じ値だったときだけ。
+#[test]
+fn joined_versions_are_equal_only_if_both_paths_agree() {
+    let mut versions = 9;
+    let mut merge = Merge {
+        pairs: Vec::new(),
+        versions: &mut versions,
+    };
+    let first = merge.version(1, 2);
+    assert_eq!(merge.version(1, 2), first);
+    for (a, b) in [(1, 3), (4, 2), (2, 1)] {
+        assert_ne!(merge.version(a, b), first, "{a} {b}");
     }
 }
