@@ -359,6 +359,7 @@ mod tests {
     use std::ptr;
 
     use super::*;
+    use crate::worker::seccomp::tests::{alone, confined};
 
     fn vm() -> Vm {
         let config = Config {
@@ -411,8 +412,16 @@ mod tests {
             // SAFETY: 範囲外アクセスは trap になる
             unsafe { w2c_kernel_ret_from_fork(kernel, 0xfff0_0000, 0xfff0_0000) };
         }
-        let exit = vm().run_from(entry).unwrap();
-        assert_eq!(exit, Exit::Trap(Trap::OutOfBounds));
+        let run = |vm: Vm| {
+            let exit = vm.run_from(entry).unwrap();
+            assert_eq!(exit, Exit::Trap(Trap::OutOfBounds));
+        };
+        run(vm());
+        // ワーカーと同じく、seccomp をかけても、シグナルから戻って理由を伝えられる
+        if alone("vm::tests::trap_ends_the_vm") {
+            let status = confined(vm, run);
+            assert!(status.success(), "{status}");
+        }
     }
 
     /// `RawKernel` の先頭は `Host` を指す

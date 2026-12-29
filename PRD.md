@@ -102,10 +102,6 @@ go-linux v0.4.0 とネイティブの比較（同じ PC の x86_64 コンテナ�
 - **wasmtime**: 52.0.1 でカーネルのコンパイルは 2.5 s、AOT 済みの読み込みは 5 ms で通る。しかし stack-switching は Tier 3 で x86_64 Linux 限定のため、aarch64 要件を満たせない。
 - **wasm2c（採用）**: 変換後は普通の C 関数なので、スタック切替を自前で持てる。検証では `ucontext` を使い、切替 370〜770 回、スタック最大 30 本で正常に動いた。
 
-### 未検証
-
-PHP からの呼び出し。Phase 1〜2 で確認する。
-
 ### 実装で確認できたこと
 
 Rust に組み込んだカーネルで、x86_64 と aarch64 のカーネル CI（GitHub の標準ランナー）が次を確認する。
@@ -115,6 +111,8 @@ Rust に組み込んだカーネルで、x86_64 と aarch64 のカーネル CI�
 - ワーカーの実行ファイル: 起動、連続実行、終了。通信路が切れると、起動中、待機中、計算中、入出力が詰まっているときのどれでも、手元の測定では 40 ms 以内に終了する。大きさは strip 後で 17.6 MB（initramfs 1.6 MB を含む）、プロセスの起動から `open` の完了まで約 66 ms、最大 RSS は約 35 MB（基本シェル、x86_64、最適化ビルド、ゲストメモリ 128 MiB）
 - erofs イメージからの起動: Alpine を `user` (uid 1000) で使え、変更はゲストの RAM だけに入る。`open` の完了までは、基本シェルの約 65 ms に対して約 120 ms、最大 RSS は約 38 MB（x86_64、最適化ビルド、ゲストメモリ 128 MiB）。うち約 10 ms は、起動したイメージの確認と `/work` の用意にかかる
 - ファイルの読み書き: 8 MiB で書き込みが約 30〜70 ms、読み込みが約 20〜45 ms。1 バイトでも、ゲストでシェルを動かすため、書き込みに約 25 ms、読み込みに約 10 ms かかる（x86_64、最適化ビルド、ゲストメモリ 128 MiB）
+- PHP-FPM: `ffi.enable=preload` のまま、バイナリの入出力とファイルが一致し、同時の 2 つのリクエストの VM は互いのファイルとプロセスが見えない。同じ FPM プロセスで 200 回続けても、PHP の RSS と fd は増えない（x86_64 の手元の測定）
+- ワーカーの最大 RSS: ゲストの RAM を使い切ると、`memory_limit_mb` が 64、128、256 のときに 77、140、269 MB（x86_64）
 
 ## 4. アーキテクチャ
 
@@ -142,7 +140,7 @@ PHP アプリケーション
    - 空の環境変数で起動し、標準入出力は `/dev/null` にして、通信路とイメージ以外の fd を全て閉じる（PHP や拡張が開いた DB 接続などを渡さない）。`.so` とワーカーの両方で行い、ワーカーは環境変数が渡されたら起動しない。
    - PHP とは別のセッションで動かし、作業ディレクトリは `/` にする。端末の Ctrl-C などプロセスグループ宛てのシグナルは PHP だけに届き、PHP が終われば、ワーカーは通信路の切断で終わる。
    - スレッドを作る前に `PR_SET_NO_NEW_PRIVS` と `PR_SET_DUMPABLE=0` を設定し、ケーパビリティを全て捨てる。
-   - その後は「ゲストのメモリと JIT のコード領域の確保 → rlimit → 全スレッドへの seccomp → カーネルの実行」の順にする。rlimit の後は、スレッドを増やせず、memfd の大きさも変えられない。seccomp の後は、実行可能メモリの新たな確保と、実行権限への変更を拒否する。タスクのスタックは実行中に増減するため、読み書き用のメモリの確保は、上限の中で許す。許可するシステムコールの一覧は x86_64 と aarch64 で別に作る。
+   - その後は「ゲストのメモリと JIT のコード領域の確保 → rlimit → 全スレッドへの seccomp → カーネルの実行」の順にする。rlimit の後は、スレッドを増やせず、memfd の大きさも変えられない。seccomp の後は、実行可能メモリの新たな確保と、実行権限への変更を拒否する。タスクのスタックは実行中に増減するため、読み書き用のメモリの確保は、上限の中で許す。許可するシステムコールは「seccomp の許可リスト」にある。
    - どれかを適用できなければ、VM を動かさずに `engine_error` にする。
 4. **ワーカーを信頼しない**: `.so` もフレーム長、出力の累計、JSON の大きさと型を検査し、違反があればワーカーを SIGKILL する。
 
@@ -151,6 +149,24 @@ PHP アプリケーション
 基本イメージの `user` (uid 1000) は、パスワードなしの `sudo` / `doas` で root になれる。ゲストの root は元から攻撃者とみなしているため隔離には影響しないが、uid 1000 はセキュリティ境界ではない。
 
 wasm2c のメモリ検査を無効にするビルド設定は使わない。
+
+### seccomp の許可リスト
+
+下の物以外は、番号が何であっても、ワーカーのプロセス全体を終わらせる（`KILL_PROCESS`。`.so` は `engine_error` にする）。別の CPU の呼び出し（x86_64 の `int 0x80`）と x32 ABI も同じ。フィルターは、外部の crate を使わず、小さな BPF を自作する。
+
+| 用途 | システムコール（引数の条件） |
+| --- | --- |
+| 待機、スレッド間 | `poll`（x86_64 だけ）、`ppoll`、`futex`（待つ、起こすだけ）、`sched_yield`、`restart_syscall`、`eventfd2`、`read`、`write`、`close` |
+| 通信路 | `recvfrom`、`sendto`（fd 3 だけ、宛先なし、`MSG_DONTWAIT` と `MSG_NOSIGNAL` だけ） |
+| イメージ | `pread64`（fd 4 だけ） |
+| メモリ | `mmap`（非共有で、ファイルなし、場所の指定なし）と `mprotect`（どちらも読み書きの権限だけ）、`munmap`、`mremap`（場所の指定なし）、`madvise`（`DONTNEED`、`HUGEPAGE`）、`brk` |
+| 時計、乱数 | `clock_gettime`（実時間と単調時計）、`getrandom` |
+| trap、異常終了 | `rt_sigreturn`、`rt_sigaction`、`rt_sigprocmask`、`sigaltstack`、`getpid`、`gettid`、`tgkill`（自分だけ）、`writev`（stderr だけ）、`exit_group` |
+| その他 | `fcntl`（`F_GETFD` だけ。最適化しないビルドの標準ライブラリが使う） |
+| 断って続ける | `openat` は `EACCES` を返す。glibc の malloc が、無くてもよい設定を動作中に読みに行くため |
+
+- 新しいスレッドは、適用の前に動き始めていること。適用の後は、スレッドを作ることも、1 つだけ終わらせることもできない。
+- seccomp を使えない環境（カーネルやコンテナの設定で禁止されている場合）では、VM を動かさずに `engine_error` にする。無効にする設定は設けない。
 
 ### コマンド実行の流れ
 
@@ -345,8 +361,9 @@ Session::close(): void   // 何度呼んでもよい。以後の操作は Sessio
 - **版の照合**: 起動時に ABI の版と、`.so`・ワーカー間のプロトコルの版を照合し、違えば `engine_error` にする。
 - 結果は PHP の文字列へコピーし、`finally` で直ちに `sandbox_result_free` を呼ぶ。`CData` は利用者に渡さない。
 - **FFI の有効化**: `ffi.enable` の既定値は `preload` で、SAPI が `cli` の場合を除き、FFI は preload したコードからしか使えない。
-  - FFI を呼ぶ PHP クラスを全て preload の対象にし、束縛は `FFI::scope()` で取得する。
-  - `opcache.preload` は 1 ファイルしか指定できないため、アプリの preload から `require` できるファイルを同梱する。`opcache.preload_user` を使う構成では `ffi.preload` を使う。
+  - FFI を呼ぶ PHP クラスを全て preload の対象にし、束縛は `FFI::scope()` で取得する。クラスは `opcache.preload`、`.so` は `ffi.preload` で読み込み、両方を設定する。FPM を root で起動すると `opcache.preload_user` が必須になり、その構成では preload の中で `FFI::load()` を使えないため。
+  - `opcache.preload` は 1 ファイルしか指定できないため、アプリの preload からも `require` できる `php/preload.php` を同梱する。先に読み込まれていたクラスは、読み直さない。
+  - どちらも `php.ini` で指定する。プール設定の `php_admin_value` は、preload の後に働くため効かない。
   - `ffi.enable=true` は全スクリプトに FFI を開放するため推奨しない。
 - **セッションの分離**: `Sandbox::open()` は毎回、新しいワーカープロセスと VM を作る。VM の共有プールや、ID で既存の VM を探す機能は設けない。
   - `Session` の clone と serialize は禁止する。
@@ -354,7 +371,7 @@ Session::close(): void   // 何度呼んでもよい。以後の操作は Sessio
   - 利用者やジョブごとに `open()` し、singleton や static 変数に入れないことを文書に明記する（Octane、Swoole、キューのワーカー）。
 - **長いセッション**: エージェントでの利用は数分以上続くため、CLI やキューのワーカーを基本とする。セッションはリクエストをまたげない。
 - **呼び出し中の占有**: 呼び出しは同期で、実行中は PHP-FPM のワーカー、FrankenPHP のスレッド、Swoole のプロセス全体が塞がる。非同期 API は v0.1.0 に含めない。同時実行数の上限は、利用側の設定とキューで管理する。
-- **PHP 側の期限**: `max_execution_time` は VM の待ち時間を数えないことがあるため、当てにしない。FPM の `request_terminate_timeout` は VM の期限より長くする。`.so` は `EINTR` で再試行する。
+- **PHP 側の期限**: `max_execution_time` は、NTS の Linux では CPU 時間だけを数え、VM の待ち時間を含まない。ほかの構成では異なりうるため、当てにしない。FPM の `request_terminate_timeout` は VM の期限より長くする。`.so` は `EINTR` で再試行する。
 - 対象は PHP 8.3 以上、NTS / ZTS 両対応。
 
 ### 5.3 リソース制限
@@ -377,7 +394,7 @@ Session::close(): void   // 何度呼んでもよい。以後の操作は Sessio
 
 1. **明示的な破棄**: `close()`。
 2. **オブジェクトの破棄**: `__destruct`。
-3. **リクエスト終了時**: `register_shutdown_function` で、開いたままのセッションを全て閉じる。致命的エラーでは `finally` と `__destruct` が実行されないため必要。一覧は、`__destruct` を妨げないよう `WeakMap` で持つ。Swoole、RoadRunner、キューのワーカーではリクエストごとには動かないため、1、2、5 に頼る。FrankenPHP の worker モードでの動作は Phase 2 で確認する。
+3. **リクエスト終了時**: `register_shutdown_function` で、開いたままのセッションを全て閉じる。致命的エラーでは `finally` と `__destruct` が実行されず、FPM ではプロセスが次のリクエストに使われて 4 も働かないため必要（ワーカーが残ることを実測した）。一覧は、`__destruct` を妨げないよう `WeakMap` で持つ。Swoole、RoadRunner、キューのワーカーではリクエストごとには動かないため、1、2、5 に頼る。FrankenPHP の worker モードでの動作は Phase 2 で確認する。
 4. **PHP プロセスの終了**: ワーカーが通信路の切断を検知して終了する。`PR_SET_PDEATHSIG` は、親プロセスではなく起動したスレッドの終了で届き、ZTS や FrankenPHP で誤って働くため使わない。他のワーカーが通信路を引き継いで切断が伝わらなくなるのを防ぐため、`.so` が開く fd には全て close-on-exec を付ける。fork した子プロセスが通信路を持ち続ける場合は、5 で止まる。
 5. **期限**: `idle_timeout_ms` と `session_timeout_ms` はワーカー自身が、カーネルとは別のスレッドで監視して終了する。PHP 側の状態にも、ゲストの状態にも依存しない。
 
@@ -418,6 +435,7 @@ kernel/
   pins.toml         unkernel の版と SHA-256
   build.sh          取得 → 検証 → wasm2c → C
 php/src/            PHP ラッパー
+php/preload.php     opcache.preload 用。php/src を全て読み込む
 php/tests/          PHPUnit
 images/
   fetch.sh          基本イメージの版と SHA-256、取得
