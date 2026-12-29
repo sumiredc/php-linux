@@ -24,9 +24,13 @@ mod engine;
 mod features;
 mod guest;
 mod insn;
+#[cfg(target_arch = "x86_64")]
+mod lend;
 mod state;
 #[cfg(target_arch = "x86_64")]
 mod tlb;
+#[cfg(target_arch = "x86_64")]
+mod versions;
 mod x86;
 
 use std::cell::Cell;
@@ -100,6 +104,10 @@ pub struct Stats {
     pub kwemu: u64,
     /// 検証器が通さなかったブロックの数。0 でなければ変換器の不具合
     pub refused: u64,
+    /// 機械語に入った回数
+    pub entered: u64,
+    /// ブロックをつないだ回数。外してつなぎ直した分も入る
+    pub linked: u64,
 }
 
 impl Jit {
@@ -178,7 +186,7 @@ impl Jit {
 
     /// kwemu のフラッシュが済んだ後に呼ぶ。
     ///
-    /// 機械語は、動かす前に毎回、今のページテーブルとコードに照らすため、捨てるのは TLB だけになる (`tlb.rs`)。
+    /// 機械語は残るが、次に使う前に、今のページテーブルとコードに照らし直す (`engine.rs`)。
     pub fn flush(&self, flush: Flush) {
         #[cfg(target_arch = "x86_64")]
         self.engine.borrow_mut().flush(flush);

@@ -7,6 +7,8 @@ use crate::block::MAX_INSNS;
 use crate::contract::*;
 
 const PAGE: u64 = 4096;
+/// 1 ページの命令の数
+pub(crate) const PAGE_WORDS: usize = PAGE as usize / 4;
 
 /// `kw_run` の 1 回の呼び出しで使うメモリと、その引数。
 ///
@@ -58,6 +60,16 @@ impl Page {
 }
 
 impl Words {
+    /// `bytes` の始めの、多くて [`MAX_INSNS`] 個
+    pub(crate) fn new(bytes: &[[u8; 4]]) -> Self {
+        let mut words = [0; MAX_INSNS];
+        let len = bytes.len().min(MAX_INSNS);
+        for (word, bytes) in words.iter_mut().zip(bytes) {
+            *word = u32::from_le_bytes(*bytes);
+        }
+        Self { words, len }
+    }
+
     pub(crate) fn as_slice(&self) -> &[u32] {
         &self.words[..self.len]
     }
@@ -197,17 +209,17 @@ impl Guest {
         if !pc.is_multiple_of(4) {
             return None;
         }
-        let page = self.code_page(pc)?;
-        let offset = pc % PAGE;
-        let len = MAX_INSNS.min(((PAGE - offset) / 4) as usize);
-        let mut words = [0; MAX_INSNS];
-        let source = self.locate(page + offset, 4 * len)?;
-        for (index, word) in words[..len].iter_mut().enumerate() {
-            // SAFETY: 範囲は確かめた
-            let bytes = unsafe { source.cast::<[u8; 4]>().add(index).read_unaligned() };
-            *word = u32::from_le_bytes(bytes);
-        }
-        Some(Words { words, len })
+        let page = self.contents(self.code_page(pc)?)?;
+        Some(Words::new(&page[(pc % PAGE / 4) as usize..]))
+    }
+
+    /// 線形アドレス `page` から 1 ページの中身。
+    ///
+    /// [`Guest::new`] の条件により、ゲストを動かすか、この型で書くまで変わらない。それまでに手放す。
+    pub(crate) fn contents(&self, page: u64) -> Option<&[[u8; 4]; PAGE_WORDS]> {
+        let source = self.locate(page, PAGE as usize)?;
+        // SAFETY: 範囲は確かめた。バイトの配列なので、境界に揃っていなくてよい
+        Some(unsafe { &*source.cast() })
     }
 
     /// kwemu が `pc` の命令を読めるページの線形アドレス

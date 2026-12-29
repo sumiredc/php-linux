@@ -75,6 +75,8 @@ mod linked {
             kwemu_per_round: || common_kwemu(1, 6),
             ..Case::new("rewrite")
         },
+        // カーネルが書いた後の動き方は、機械語の割合では決まらない
+        Case::new("read"),
         Case {
             // 有効な拡張か kwemu の版で値が変わる ID レジスタ 3 つと、FPCR と FPSR の読み書き 14 個
             kwemu_per_round: || common_kwemu(4, 3 + 14),
@@ -205,6 +207,8 @@ mod linked {
             translated: after.translated - before.translated,
             kwemu: after.kwemu - before.kwemu,
             refused: after.refused - before.refused,
+            entered: after.entered - before.entered,
+            linked: after.linked - before.linked,
         };
         (result, stats)
     }
@@ -224,6 +228,8 @@ mod linked {
             translated: each(short.translated, long.translated),
             kwemu: each(short.kwemu, long.kwemu),
             refused: long.refused,
+            entered: each(short.entered, long.entered),
+            linked: each(short.linked, long.linked),
         }
     }
 
@@ -246,6 +252,17 @@ mod linked {
             return Err(format!(
                 "機械語で動いた命令が {translated_percent}% に届かない: {stats:?}"
             ));
+        }
+        Ok(())
+    }
+
+    /// 機械語に 1 度入って進む命令の数の、下限。ブロックは平均 6 命令ほどで、つながなければ届かない。
+    /// 測った値は 100 以上
+    const CHAINED_INSNS: u64 = 50;
+
+    fn check_chained(stats: JitStats) -> Result<(), String> {
+        if stats.linked == 0 || stats.translated < CHAINED_INSNS * stats.entered {
+            return Err(format!("機械語のまま進んでいない: {stats:?}"));
         }
         Ok(())
     }
@@ -424,7 +441,7 @@ mod linked {
             }
             report(&format!("{}: {stats:?}", program.name));
             if let Some(percent) = (program.translated_percent)() {
-                let result = check_percent(stats, percent);
+                let result = check_percent(stats, percent).and_then(|()| check_chained(stats));
                 problems.extend(result.err().map(|e| format!("{}: {e}", program.name)));
             }
         }
@@ -501,7 +518,7 @@ mod linked {
         let stats = |translated, kwemu| JitStats {
             translated,
             kwemu,
-            refused: 0,
+            ..JitStats::default()
         };
         assert!(check_rounds(stats(100, 0), 0).is_ok());
         assert!(check_rounds(stats(100, 3), 3).is_ok());
@@ -514,5 +531,14 @@ mod linked {
         assert!(check_percent(stats(90, 10), 90).is_ok());
         assert!(check_percent(stats(89, 11), 90).is_err());
         assert!(check_percent(stats(0, 0), 0).is_err());
+        let chained = |translated, linked| JitStats {
+            translated,
+            entered: 10,
+            linked,
+            ..JitStats::default()
+        };
+        assert!(check_chained(chained(500, 1)).is_ok());
+        assert!(check_chained(chained(499, 1)).is_err());
+        assert!(check_chained(chained(500, 0)).is_err());
     }
 }
