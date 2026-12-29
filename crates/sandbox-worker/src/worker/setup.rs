@@ -9,7 +9,10 @@
 //! # プロセス数の上限
 //!
 //! 要求されたコマンドは、セッションサービスが fork して動かす。サービスを、プロセス数に上限のある cgroup に移して
-//! おくと、後で動かすコマンドは全てその中に入る。上限を超えると、カーネルが fork を断ってコンソールに書き、VM の
+//! おくと、後で動かすコマンドは全てその中に入る。init と、その子も移す。コンソールのログインシェルは `user` で動き、
+//! `~/.profile` を読む。シェルやサービスが終わると、init が作り直す。どれかを残すと、そこから上限の外で増やせる。
+//!
+//! 上限を超えると、カーネルが fork を断ってコンソールに書き、VM の
 //! スレッドがそれを見つけて VM を止める (`wasi.rs`)。cgroup はカーネルの initramfs が `/sys/fs/cgroup` に用意する。
 //!
 //! # メモリの枯渇
@@ -51,10 +54,25 @@ done
 # 上の「プロセス数の上限」。親 (kwtty) はこのコマンドだけを受け持つプロセスで、その親がサービス
 read -r _pid _name _state service _rest <"/proc/$PPID/stat"
 cgroups=/sys/fs/cgroup
-echo +pids >"$cgroups/cgroup.subtree_control"
+if ! echo +pids >"$cgroups/cgroup.subtree_control"; then
+    echo "no pids controller in $cgroups" >&2
+    exit 1
+fi
 mkdir "$cgroups/commands"
 echo "$1" >"$cgroups/commands/pids.max"
-echo "$service" >"$cgroups/commands/cgroup.procs"
+# 後から作られる子は、init と同じ所に入る。そのため、init を移してから、既にある子を調べる
+echo 1 >"$cgroups/commands/cgroup.procs"
+# 改行で終わらないため、読めても失敗になる
+read -r children </proc/1/task/1/children || :
+for pid in "$service" $children; do
+    # もう終わっていれば失敗する
+    echo "$pid" 2>/dev/null >"$cgroups/commands/cgroup.procs" || :
+done
+read -r group <"/proc/$service/cgroup"
+if [ "$group" != 0::/commands ]; then
+    echo "the session service is in $group" >&2
+    exit 1
+fi
 exec install -d -o user -m 755 /work"#;
 
 /// 指定したイメージがルートになっていれば、全て含まれる
@@ -79,7 +97,7 @@ pub(super) fn check(stdout: &[u8], stderr: &[u8], status: ExitStatus) -> Result<
     }
     if status != ExitStatus::Code(0) {
         return Err(format!(
-            "イメージが要件を満たさないか、/work を用意できない ({status:?}): {}",
+            "イメージが要件を満たさないか、/work かプロセス数の上限を用意できない ({status:?}): {}",
             String::from_utf8_lossy(stderr).trim_end()
         ));
     }

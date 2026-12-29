@@ -32,6 +32,7 @@ bench/run.sh check       # PRD のコード例を、このイメージで動か�
 - 次のコマンド (BusyBox か coreutils) がある
   - `cat`、`id`、`install`: VM の起動時に、root で `/work` を作り、持ち主を `user` にするため
   - `cat`、`chmod`、`mkdir`、`mktemp`、`mv` (`-T` が使える物)、`rm`、`stat` (`-c` が使える物): ファイルの読み書きのため
+- カーネルの initramfs が `/sys/fs/cgroup` に用意する cgroup v2 を、外したり、別の物で隠したりしない。プロセス数の上限に使う。使えなければ `open` は `engine_error` になる
 - `/work` はなくてよい。あるなら、シンボリックリンクではない
 
 満たさないイメージの `open` は `engine_error` になる。ただし、セッションサービスが起動しないイメージや、`cat` などが終わらないイメージでは、起動の期限 (`boot_timeout_ms`) まで待って `timeout` になる。イメージに `/work` があれば、中身はそのまま残り、持ち主と権限 (755) だけが変わる。

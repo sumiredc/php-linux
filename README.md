@@ -72,7 +72,7 @@ echo Sandbox::run(['id'])->stdout;
 - 止まらない出力も、上限に達する前に期限が来れば `TimeoutException` になる。JIT のないゲストでは、`yes` が 8 MiB を書くのに 5 秒を超えることがある。
 - 出力は `.so` から PHP の文字列に写すため、最大で `outputLimitBytes` の 2 倍ほどのメモリを使う。その半分は PHP の `memory_limit` に数えられる。
 
-- プロセスとスレッドは、合わせて `memoryLimitMb` × 2 個、最大で 512 個まで (既定の 128 MB で 256 個)。超えると VM ごと破棄し、`EngineException` になる。コマンドが終わった後に背景のプロセスが超えた場合は、次の呼び出しが `SessionClosedException` になる。
+- プロセスとスレッドは、合わせて `memoryLimitMb` × 2 個、最大で 512 個まで (既定の 128 MB で 256 個)。うち 5 個は VM 自身が使う。超えると VM ごと破棄し、`EngineException` になる。コマンドが終わった後に背景のプロセスが超えた場合は、次の呼び出しが `SessionClosedException` になる。
 - ゲストのメモリが尽きると、ゲストのカーネルが大きなプロセスを SIGKILL で止める。コマンド自体なら `signal` が 9 の結果になり、VM は使い続けられる。止めても空かなければ `EngineException` になる。止まるまでに数秒かかることがあり、先に期限が来れば `TimeoutException` になる。
 
 例外は全て `PhpLinux\Exception\SandboxException` で、途中までの出力 (`getStdout()`、`getStderr()`)、種類 (`getErrorCode()`)、VM がまだ使えるか (`isSessionAlive()`) を持つ。

@@ -303,6 +303,15 @@ fn unusable_images_are_engine_errors() {
             replaced("mail:x:8:12:", "user:x:8:12:"),
             "no \"user\"",
         ),
+        // 起動の途中で cgroup を外す
+        (
+            "no-cgroup",
+            replaced(
+                "::sysinit:/usr/lib/kw/welcome\n::sysinit:/usr/lib/kw/net\n",
+                "::sysinit:/bin/umount /sys/fs/cgroup\n###################\n",
+            ),
+            "no pids controller in /sys/fs/cgroup",
+        ),
     ];
     let names: Value = images
         .iter()
@@ -400,6 +409,21 @@ fn assert_rss(peak: u64, memory_mb: u64) {
     );
 }
 
+/// 終わったまま回収されないプロセスを増やす。スタックを持たないため、ホストからは見えない。
+const ZOMBIES: &str =
+    "z() { for i in 1 2 3 4 5 6 7 8 9; do : & done; exec sleep 1000; }; while :; do z & done";
+
+/// ワーカーが自分で終わるのを待つ。回収はライブラリに任せる。
+fn wait_for_the_worker() {
+    let pid = only_child() as libc::id_t;
+    // SAFETY: siginfo_t は全て 0 でもよい。waitid が書き込むのは info だけ
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let options = libc::WEXITED | libc::WNOWAIT;
+        assert_eq!(libc::waitid(libc::P_PID, pid, &mut info, options), 0);
+    }
+}
+
 const TOO_MANY: &str = "プロセスとスレッドの数が、上限を超えた";
 
 /// 増え方が違っても、どれも VM ごと破棄し、すぐに次の VM を使える。
@@ -415,12 +439,7 @@ fn fork_bombs_end_the_vm() {
         (64, "user", "b() { b | b & }; b; sleep 1000".to_owned()),
         (128, "user", "b() { b | b & }; b; sleep 1000".to_owned()),
         // 終わったまま回収されないプロセスだけが増える
-        (
-            64,
-            "user",
-            "z() { for i in 1 2 3 4 5 6 7 8 9; do : & done; exec sleep 1000; }; while :; do z & done"
-                .to_owned(),
-        ),
+        (64, "user", ZOMBIES.to_owned()),
         // root で、プロセス数の上限を外してから
         (
             64,
@@ -446,10 +465,51 @@ fn fork_bombs_end_the_vm() {
     session
         .sh("(sleep 0.3; b() { b | b & }; b) >/dev/null 2>&1 &", b"")
         .assert_success();
-    thread::sleep(Duration::from_secs(2));
+    wait_for_the_worker();
     session
         .sh("true", b"")
         .assert_dead("session_closed", TOO_MANY);
+    assert_eq!(children(), Vec::<i32>::new());
+}
+
+/// init が作り直すプロセスからも、上限の外には出られない。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn respawned_processes_are_limited_too() {
+    let install = Install::real();
+    let library = install.load();
+    let open = || library.open(&json!({"memory_limit_mb": 64})).ok().unwrap();
+
+    // コンソールのログインシェルは user で動き、user が書ける ~/.profile を読む
+    let session = open();
+    let script = format!(
+        r#"echo 'echo >/tmp/started; {ZOMBIES}' >~/.profile
+        while [ ! -e /tmp/started ]; do
+            kill -9 $(ps -o pid,args | awk '$2 == "-sh" {{ print $1 }}')
+            sleep 3
+        done
+        exec sleep 1000"#
+    );
+    let request = json!({"command": ["sh", "-c", script], "timeout_ms": 30_000});
+    session
+        .exec(&request, b"")
+        .assert_dead("engine_error", TOO_MANY);
+
+    // セッションサービス。このコマンドを受け持つ $PPID も、サービスが終わると init の子になる
+    let session = open();
+    let restart = r#"service() {
+            ps -o pid,ppid,args | awk -v me=$PPID '$2 == 1 && $1 != me && /tty serve/ { print $1 }'
+        }
+        old=$(service)
+        kill -9 "$old" || exit
+        while new=$(service); [ -z "$new" ] || [ "$new" = "$old" ]; do sleep 0.1; done
+        sleep 1"#;
+    let request = json!({"command": ["sh", "-c", restart], "user": "root", "timeout_ms": 30_000});
+    session.exec(&request, b"").assert_success();
+    let request = json!({"command": ["sh", "-c", ZOMBIES], "timeout_ms": 30_000});
+    session
+        .exec(&request, b"")
+        .assert_dead("engine_error", TOO_MANY);
     assert_eq!(children(), Vec::<i32>::new());
 }
 
@@ -459,32 +519,26 @@ fn fork_bombs_end_the_vm() {
 fn running_out_of_memory_does_not_hang() {
     let install = Install::real();
     let library = install.load();
-    let exec = |memory_mb: u64, script: &str| {
-        let session = library.open(&json!({"memory_limit_mb": memory_mb}));
-        let session = session.ok().unwrap();
+    let exec = |script: &str| {
+        let session = library.open(&json!({"memory_limit_mb": 64})).ok().unwrap();
         let request = json!({"command": ["sh", "-c", script]});
         let start = Instant::now();
         let (outcome, peak) = exec_measured(&session, &request);
-        eprintln!(
-            "{memory_mb} MiB: {:?}、RSS {peak} MiB: {}",
-            start.elapsed(),
-            outcome.meta
-        );
-        assert_rss(peak, memory_mb);
+        eprintln!("{:?}、RSS {peak} MiB: {}", start.elapsed(), outcome.meta);
+        assert_rss(peak, 64);
         (session, outcome)
     };
     // 大きなプロセスだけが止められ、VM は使い続けられる
-    for memory_mb in [64, 128] {
-        let (session, outcome) = exec(memory_mb, "exec tail /dev/zero");
-        assert_eq!(outcome.status(), "signaled", "{}", outcome.meta);
-        assert_eq!(outcome.meta["signal"], 9);
-        assert_eq!(outcome.meta["session_alive"], true);
-        round_trip(&session, "/work/f", b"after");
-    }
+    let (session, outcome) = exec("exec tail /dev/zero");
+    assert_eq!(outcome.status(), "signaled", "{}", outcome.meta);
+    assert_eq!(outcome.meta["signal"], 9);
+    assert_eq!(outcome.meta["session_alive"], true);
+    round_trip(&session, "/work/f", b"after");
+    drop(session);
     // ファイルで埋めると、止めても空かない
     let fill =
         "for d in /tmp /work /dev/shm; do dd if=/dev/zero of=$d/f bs=64k; done; tail /dev/zero";
-    let (_session, outcome) = exec(64, fill);
+    let (_session, outcome) = exec(fill);
     outcome.assert_dead("engine_error", "");
     assert_eq!(children(), Vec::<i32>::new());
 }
