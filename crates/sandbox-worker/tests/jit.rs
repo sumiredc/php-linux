@@ -55,8 +55,8 @@ mod linked {
             ..Case::new("integer")
         },
         Case {
-            // ベクトルの即値と複写が 8 つ、ページをまたぐ読み書きが 3 つ
-            kwemu_per_round: || common_kwemu(5, 8 + 3),
+            // ページをまたぐ読み書きが 3 つ。aarch64 では、ベクトルの即値と複写の 8 つも
+            kwemu_per_round: || vector_kwemu(5, 3, 8 + 3),
             ..Case::new("memory")
         },
         Case {
@@ -85,14 +85,19 @@ mod linked {
             ..Case::new("atomic")
         },
         Case {
-            // ベクトルの演算、FZ が 1 の 1 周分、NaN と範囲の外の値
-            kwemu_per_round: || float_kwemu(128),
+            // ベクトルの計算、FZ が 1 の 1 周分、NaN と範囲の外の値
+            kwemu_per_round: || float_kwemu(92),
             ..Case::new("float")
         },
         Case {
-            // 読み書きの他の、ベクトルの命令
-            kwemu_per_round: || common_kwemu(2, if TRANSLATES_FLOATS { 42 } else { 55 }),
+            // SDOT と UDOT。aarch64 では、読み書きの他のベクトルの命令も
+            kwemu_per_round: || vector_kwemu(2, 8, 55),
             ..Case::new("vector")
+        },
+        Case {
+            // ページをまたぐ読み書き。aarch64 では、構造体の読み書き 36 個と、ベクトルの命令 10 個の全て
+            kwemu_per_round: || vector_kwemu(4, 4, 36 + 10),
+            ..Case::new("structure")
         },
         Case {
             source: |_| random::integer(24),
@@ -105,6 +110,12 @@ mod linked {
             // NaN、範囲の外の値、FZ
             kwemu_per_round: || float_kwemu(45),
             ..Case::new("random-float")
+        },
+        Case {
+            source: |_| random::vector(16),
+            // 始めの値の読み込みの、ページをまたぐ LDP。aarch64 では、16 組の 10 個ずつと、FPCR への 2 回ずつの書き込みも
+            kwemu_per_round: || vector_kwemu(16, 1, 1 + 16 * (10 + 2)),
+            ..Case::new("random-vector")
         },
     ];
 
@@ -130,6 +141,17 @@ mod linked {
             && is_x86_feature_detected!("f16c");
         #[cfg(not(target_arch = "x86_64"))]
         false
+    }
+
+    /// ベクトルの命令があるケースの、[`common_kwemu`]。`others` に、x86_64 の数か、まだ変換しない aarch64 (#64) の数を渡す。
+    ///
+    /// x86_64 では、SSSE3 のないホストなら確かめない
+    fn vector_kwemu(checks: u64, x86_64: u64, aarch64: u64) -> Option<u64> {
+        #[cfg(target_arch = "x86_64")]
+        if !is_x86_feature_detected!("ssse3") {
+            return None;
+        }
+        common_kwemu(checks, if TRANSLATES_FLOATS { x86_64 } else { aarch64 })
     }
 
     /// FPCR と FPSR の読み書きと、FMOV などを変換するホストか (#64)

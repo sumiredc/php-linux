@@ -2056,7 +2056,7 @@ fn holes_of_the_model_in_floats() {
     use Reason::{HostValue, ReservedRegister, StateAccess};
     type Body = fn(&mut Block);
     const DOUBLE: Precision = Precision::Double;
-    let cases: [(&str, Reason, Body); 26] = [
+    let cases: [(&str, Reason, Body); 29] = [
         ("書いていない XMM を読む", HostValue, |b| {
             b.read_xmm(Rax, Xmm2)
         }),
@@ -2130,6 +2130,15 @@ fn holes_of_the_model_in_floats() {
                 src: Xmm2,
             });
         }),
+        ("並べ替えの元", HostValue, |b| {
+            b.shuffle(ShuffleOp::JoinLow, Xmm0, Xmm2)
+        }),
+        ("並べ替えの先", HostValue, |b| {
+            b.shuffle(ShuffleOp::InterleaveBytes, Xmm2, Xmm0);
+        }),
+        ("引く番号の表", HostValue, |b| {
+            b.shuffle(ShuffleOp::Bytes, Xmm2, Xmm0);
+        }),
         ("片方の道だけで書いた XMM", HostValue, |b| {
             let over = b.label();
             b.test(W64, Rbx);
@@ -2202,7 +2211,7 @@ fn holes_of_the_model_in_floats() {
 #[test]
 fn instructions_the_processor_lacks_are_refused() {
     type Body = fn(&mut Block);
-    let cases: [(Processor, Body); 4] = [
+    let cases: [(Processor, Body); 5] = [
         (
             Processor {
                 sse4_1: false,
@@ -2217,6 +2226,13 @@ fn instructions_the_processor_lacks_are_refused() {
                     src: Xmm0,
                 });
             },
+        ),
+        (
+            Processor {
+                ssse3: false,
+                ..Processor::ALL
+            },
+            |b| b.shuffle(ShuffleOp::Bytes, Xmm0, Xmm0),
         ),
         (
             Processor {

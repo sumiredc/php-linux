@@ -521,6 +521,10 @@ impl Block {
         });
     }
 
+    pub fn shuffle(&mut self, op: ShuffleOp, dst: Xmm, src: Xmm) {
+        self.emit(Inst::Shuffle { op, dst, src });
+    }
+
     pub fn multiply_add(&mut self, dst: Xmm, a: Xmm, b: Xmm) {
         self.emit(Inst::MultiplyAdd {
             precision: Precision::Double,

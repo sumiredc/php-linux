@@ -73,6 +73,10 @@ pub enum Insn {
     },
     /// スカラーの浮動小数点
     Float(Float),
+    /// ベクトルの移動、並べ替え、論理演算
+    Vector(Vector),
+    /// LD1〜LD4、ST1〜ST4、LD1R〜LD4R
+    Structure(Structure),
     /// CLREX。排他モニタを閉じる
     ClearExclusive,
     /// LSE の LDADD など。元の値を 64 ビットにゼロ拡張して `rt` に、演算の結果をメモリに書く。
@@ -562,6 +566,187 @@ pub enum Rounding {
 pub enum IntegerRegister {
     General(Reg),
     Vector(u8),
+}
+
+/// ベクトルの移動、並べ替え、論理演算。FPCR にも FPSR にも触らない。
+///
+/// `q` なら 128 ビット、違えば下位の 64 ビットを計算し、上位を 0 にする。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vector {
+    /// MOVI、MVNI、FMOV (即値)。どちらの 64 ビットも `value`
+    Constant { q: bool, rd: u8, value: u64 },
+    /// ORR と、`clear` なら BIC の即値
+    ChangeBits {
+        q: bool,
+        clear: bool,
+        rd: u8,
+        value: u64,
+    },
+    /// DUP。`1 << size` バイトの同じ値を並べる
+    Duplicate {
+        q: bool,
+        size: u8,
+        rd: u8,
+        from: ElementSource,
+    },
+    /// スカラーの DUP。残りの上位は 0 になる
+    Scalar { rd: u8, from: Element },
+    /// INS。他の要素は残る
+    Insert { to: Element, from: ElementSource },
+    /// UMOV と、`signed` なら SMOV。SMOV は `sf` の幅に符号拡張し、上位は 0 になる
+    ToGeneral {
+        signed: bool,
+        sf: bool,
+        rd: Reg,
+        from: Element,
+    },
+    /// AND、BSL など
+    Logic {
+        q: bool,
+        op: VectorLogic,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// NOT
+    Not { q: bool, rd: u8, rn: u8 },
+    /// REV16、REV32、REV64。`1 << container` バイトごとに、`1 << size` バイトの要素の順を逆にする
+    Reverse {
+        q: bool,
+        size: u8,
+        container: u8,
+        rd: u8,
+        rn: u8,
+    },
+    /// RBIT。バイトごとに、ビットの順を逆にする
+    ReverseBits { q: bool, rd: u8, rn: u8 },
+    /// EXT。`rm:rn` の、`start` バイト目から
+    Extract {
+        q: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        start: u8,
+    },
+    /// ZIP1、UZP1、TRN1 と、`second` なら ZIP2 など
+    Permute {
+        q: bool,
+        op: PermuteOp,
+        second: bool,
+        size: u8,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// TBL と、`keep` なら TBX。`rn` から `count` 本 (V31 の次は V0) の表を、`rm` のバイトで引く。
+    /// 表の外は、TBL では 0 になり、TBX では元の値が残る
+    Lookup {
+        q: bool,
+        keep: bool,
+        count: u8,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+}
+
+/// V レジスタの、`1 << size` バイトの要素の `index` 番目
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Element {
+    pub register: u8,
+    pub size: u8,
+    pub index: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElementSource {
+    /// 下位だけを使う
+    General(Reg),
+    Element(Element),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorLogic {
+    And,
+    /// BIC: rn & !rm
+    AndNot,
+    Or,
+    /// ORN: rn | !rm
+    OrNot,
+    Xor,
+    /// BSL: rd が 1 のビットは rn、0 なら rm
+    Select,
+    /// BIT: rm が 1 のビットだけを rn に替える
+    InsertTrue,
+    /// BIF: rm が 0 のビットだけを rn に替える
+    InsertFalse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermuteOp {
+    /// 2 つの前半 (`second` なら後半) の要素を、交互に並べる
+    Zip,
+    /// 2 つをつないだ物の、偶数番 (`second` なら奇数番) の要素
+    Unzip,
+    /// 偶数番 (`second` なら奇数番) の要素の組
+    Transpose,
+}
+
+/// 構造体の読み書き。フォールトした命令は何も変えない。番地は揃っていなくてよい
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Structure {
+    pub load: bool,
+    pub shape: Shape,
+    /// 要素のバイト数の log2
+    pub size: u8,
+    /// 使うレジスタは、`first` から `count` 本。V31 の次は V0
+    pub first: u8,
+    pub count: u8,
+    /// 最初のバイトの番地
+    pub base: Reg,
+    /// 成功したら `base` に足す
+    pub advance: Option<Advance>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// LD1、ST1 の複数。レジスタの中身が、順に並ぶ。`q` が違えば、読むときに上位を 0 にする
+    Whole { q: bool },
+    /// LD2〜LD4、ST2〜ST4 の複数。全てのレジスタの 1 つ目の要素、2 つ目の要素、と並ぶ
+    Interleaved { q: bool },
+    /// 1 要素。他の要素は残る
+    One { index: u8 },
+    /// LD1R など。1 つの要素を、レジスタの全体に並べる
+    Replicate { q: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Advance {
+    /// 読み書きした大きさ ([`Structure::bytes`])
+    Bytes,
+    Register(Reg),
+}
+
+impl Structure {
+    /// 読み書きする大きさ。64 以下
+    pub fn bytes(&self) -> u8 {
+        self.count
+            * match self.shape {
+                Shape::Whole { q } | Shape::Interleaved { q } => {
+                    if q {
+                        16
+                    } else {
+                        8
+                    }
+                }
+                Shape::One { .. } | Shape::Replicate { .. } => 1 << self.size,
+            }
+    }
+
+    /// `number` 本目のレジスタ
+    pub fn register(&self, number: u8) -> u8 {
+        (self.first + number) % 32
+    }
 }
 
 impl Insn {

@@ -75,7 +75,7 @@ pub fn supports(insn: &Insn) -> bool {
             !matches!(register, SystemRegister::Fpcr | SystemRegister::Fpsr)
         }
         // #64 で足す
-        Insn::Float(_) => false,
+        Insn::Float(_) | Insn::Vector(_) | Insn::Structure(_) => false,
     }
 }
 
@@ -187,7 +187,9 @@ impl Builder {
         match *insn {
             Insn::Nop => {}
             Insn::Data(data) => self.data(data),
-            Insn::Float(_) => panic!("変換できない命令: {insn:?}"),
+            Insn::Float(_) | Insn::Vector(_) | Insn::Structure(_) => {
+                panic!("変換できない命令: {insn:?}")
+            }
             Insn::Address { rd, page, offset } => {
                 let from = if page { pc & !0xfff } else { pc };
                 self.constant(rd, from.wrapping_add_signed(offset));
