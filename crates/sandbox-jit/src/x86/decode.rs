@@ -27,6 +27,8 @@ pub enum Flow {
     Branch(i64),
     /// レジスタかメモリにある番地。次の命令には進まない
     Indirect,
+    /// どこへも進まない
+    Stop,
 }
 
 impl Decoded {
@@ -35,6 +37,7 @@ impl Decoded {
             Inst::Jump { relative } => Flow::Jump(self.position(relative)),
             Inst::JumpIf { relative, .. } => Flow::Branch(self.position(relative)),
             Inst::JumpRegister { .. } | Inst::JumpMemory { .. } | Inst::Return => Flow::Indirect,
+            Inst::Breakpoint => Flow::Stop,
             Inst::Move { .. }
             | Inst::MoveImmediate { .. }
             | Inst::Load { .. }
@@ -427,6 +430,7 @@ impl Decoder<'_> {
                         relative: self.imm32()?,
                     },
                     0xc3 => Inst::Return,
+                    0xcc => Inst::Breakpoint,
                     _ => return None,
                 }
             }

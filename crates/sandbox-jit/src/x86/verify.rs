@@ -14,13 +14,15 @@
 //! - RSP、RBP、状態のレジスタを書かない。残りは、課金と払い戻しだけで変わる。
 //! - 先頭で必ず課金し、足りなければ何もせずに戻る。どの繰り返しも先頭を通り、1 回につき 1 以上減る。
 //! - 除算の例外が起きない。
+//! - 無条件の分岐の直後は INT3 か機械語の終わりで、投機実行がそのまま先へ進んでも止まる。INT3 には届かない。
 //! - 次のブロックへ進む所では、[`PINS`] のレジスタが、状態の欄と同じゲストの値を持つ。
 //!
 //! 次は確かめない。
 //!
 //! - ゲストの命令の意味どおりに計算しているか、`sites` と `links` の pc が合っているか。差分テストの役目になる。
 //!   間違っていても、ゲストが自分の状態を壊すだけで、外には出ない
-//! - 間接分岐の予測が外れた先と、JMP の後ろのバイトへ進む投機実行
+//! - 間接分岐 (連結と、共通コードの中の分岐) の予測が外れた先の投機実行。CPU は他のブロックの途中など、
+//!   ここで確かめた流れにない所へも進みうる
 //! - 飛ばした命令の数。[`Translation`] からは分からず、払い戻しの上限だけを確かめる
 //!
 //! # 前提
@@ -31,8 +33,11 @@
 //!   メモリだけを指す。機械語が動く間は変えない
 //! - [`state::INTERRUPT_WORD`] は、読める 4 バイトを指す。[`state::COUNTER`] に番地を入れない
 //! - ブロックに入るとき、[`STATE`] と [`BUDGET`] を置き、[`PINS`] を状態の欄から読む
-//! - [`Stub::Miss`] と [`Stub::Step`] で戻るたびに、命令を進めるか、同じ所で続けて戻ったことを見つける。この
-//!   2 つは課金を全て戻しうるため、検証器だけでは、進むことを保証できない
+//! - 入るときの残りは 0 以上。負の数から引くと、あふれて正になり、残りがあると見なされうる
+//! - [`Stub::Miss`] と [`Stub::Step`] で戻した後に、進んだ命令の数が 0 の戻りが続いたら、場所によらず kwemu で
+//!   1 命令進める。この 2 つは課金を全て戻しうるため、検証器だけでは、進むことを保証できない。同じ場所かどうかで
+//!   判断すると、2 つの [`crate::block::Site`] を交互に使って、いつまでも繰り返せる
+//! - 機械語を置く側は、その後ろに続く物との間を INT3 で区切る
 //!
 //! # 仕組み
 //!
@@ -74,6 +79,8 @@ pub enum Reason {
     Target,
     /// 決まった形でない間接分岐
     IndirectBranch,
+    /// 無条件の分岐の直後が INT3 でないか、INT3 に届く
+    Breakpoint,
     /// 先頭を通らない輪
     UnchargedLoop,
     /// 課金の形か量が違う
@@ -621,8 +628,16 @@ impl<'a> Verifier<'a> {
                 Flow::Next => (None, true),
                 Flow::Jump(target) => (Some(target), false),
                 Flow::Branch(target) => (Some(target), true),
-                Flow::Indirect => (None, false),
+                Flow::Indirect | Flow::Stop => (None, false),
             };
+            // 分岐と分かる前に、直後のバイトが投機実行されることがある
+            let leaves = matches!(decoded.flow(), Flow::Jump(_) | Flow::Indirect);
+            if leaves
+                && let Some(after) = self.insts.get(index + 1)
+                && after.inst != Inst::Breakpoint
+            {
+                return refuse(after.start, Reason::Breakpoint);
+            }
             if let Some(target) = target {
                 let Some(target) = self.landing(target) else {
                     return refuse(decoded.start, Reason::Target);
@@ -634,6 +649,11 @@ impl<'a> Verifier<'a> {
                     return refuse(decoded.start, Reason::Target);
                 };
                 *waiting += 1;
+            }
+        }
+        for (decoded, waiting) in self.insts.iter().zip(&self.waiting) {
+            if decoded.inst == Inst::Breakpoint && *waiting != 0 {
+                return refuse(decoded.start, Reason::Breakpoint);
             }
         }
         // 先頭へ戻る所では、ブロックの入口の条件を確かめ、何も引き継がない
@@ -862,6 +882,8 @@ impl<'a> Verifier<'a> {
             Inst::JumpRegister { .. } | Inst::Return => {
                 return refuse(at, Reason::IndirectBranch);
             }
+            // どこからも届かないことは count_edges で確かめた
+            Inst::Breakpoint => return Ok(Next::Stop),
             _ => {}
         }
         for operand in decoded.inst.writes() {
@@ -928,7 +950,7 @@ impl<'a> Verifier<'a> {
     fn target(&self, decoded: &Decoded) -> Result<usize, Refusal> {
         let target = match decoded.flow() {
             Flow::Jump(target) | Flow::Branch(target) => self.landing(target),
-            Flow::Next | Flow::Indirect => None,
+            Flow::Next | Flow::Indirect | Flow::Stop => None,
         };
         target.ok_or(Refusal {
             at: decoded.start,

@@ -986,7 +986,7 @@ fn our_own_holes_in_charging() {
     b.store(slot(5), Rax);
     b.put(Item::Jump(out));
     let mut program = b.finish();
-    let exit = program.items.len() - 2;
+    let exit = program.items.len() - 3;
     program.items.insert(exit, Item::Label(out));
     refused("書いてから Budget へ合流", &program, Reason::BudgetExit);
 
@@ -994,7 +994,7 @@ fn our_own_holes_in_charging() {
     let mut b = Block::new(1, false);
     b.dispatch();
     let mut program = b.finish();
-    let exit = program.items.len() - 2;
+    let exit = program.items.len() - 3;
     let store = Inst::Store {
         size: Size::B8,
         mem: slot(5),
@@ -1026,7 +1026,7 @@ fn our_own_holes_in_charging() {
     };
     refused("足りなくても同じ所へ進む", &program, Reason::BudgetExit);
     let mut program = block(1, |_| {});
-    let last = program.items.len() - 2;
+    let last = program.items.len() - 3;
     program.items.truncate(last);
     program.items.extend([
         Item::Inst(Inst::Move {
@@ -1214,8 +1214,8 @@ fn our_own_holes_in_metadata() {
     }
     assert_eq!(changed(&|t| t.stubs[0].at = 0), Reason::StubRef);
     assert_eq!(changed(&|t| t.stubs.push(t.stubs[0])), Reason::StubRef);
-    // 共通コードへ飛ぶと言わなければ、次の命令へ進む
-    assert_eq!(changed(&|t| t.stubs.clear()), Reason::Target);
+    // 共通コードへ飛ぶと言わなければ、直後の INT3 へ進む
+    assert_eq!(changed(&|t| t.stubs.clear()), Reason::Breakpoint);
 
     assert_eq!(changed(&|t| t.sites[0].at += 1), Reason::Site);
     assert_eq!(changed(&|t| t.sites[0].at = usize::MAX), Reason::Site);
@@ -1723,6 +1723,309 @@ fn exits_pass_what_the_run_loop_expects() {
         b.emit(inst);
         refused(name, &b.finish(), Reason::IndirectBranch);
     }
+}
+
+/// 検証器の検査を 1 か所ずつ外したときに、他のテストでは気づけなかった形。
+#[test]
+fn each_check_is_needed() {
+    use Reason::{Charge, Division, GuestAccess, HostValue, TlbCheck};
+    type Body = fn(&mut Block);
+    let cases: Vec<(&str, Reason, Body)> = vec![
+        (
+            "1 番目で一致し、2 番目のページを読む",
+            GuestAccess,
+            |b| {
+                b.emit(Inst::Address {
+                    dst: Rcx,
+                    mem: at(Rbx, 7),
+                });
+                b.shift(W64, ShiftOp::LogicalRight, Rcx, 12);
+                b.mov(Rsi, Rbx);
+                b.shift(W64, ShiftOp::LogicalRight, Rsi, 12);
+                b.alu_imm(W32, And, Rsi, 1023);
+                b.shift(W32, ShiftOp::Left, Rsi, 6);
+                b.emit(Inst::CompareMemory {
+                    reg: Rcx,
+                    mem: indexed(STATE, Rsi, state::TLB),
+                });
+                b.step_if(Cond::NotEqual);
+                b.load(Rdi, indexed(STATE, Rsi, state::TLB + 40));
+                b.mov32(R8, Rbx);
+                b.alu_imm(W32, And, R8, 0xfff);
+                b.load(Rdx, indexed(Rdi, R8, 0));
+            },
+        ),
+        (
+            "ページ番号でない物をタグと比べる",
+            TlbCheck,
+            |b| {
+                b.emit(Inst::Address {
+                    dst: Rcx,
+                    mem: at(Rbx, 7),
+                });
+                b.shift(W64, ShiftOp::LogicalRight, Rcx, 11);
+                b.mov(Rsi, Rbx);
+                b.shift(W64, ShiftOp::LogicalRight, Rsi, 12);
+                b.alu_imm(W32, And, Rsi, 1023);
+                b.shift(W32, ShiftOp::Left, Rsi, 6);
+                b.emit(Inst::CompareMemory {
+                    reg: Rcx,
+                    mem: indexed(STATE, Rsi, state::TLB),
+                });
+                b.step_if(Cond::NotEqual);
+                b.load(Rdi, indexed(STATE, Rsi, state::TLB + 8));
+                b.mov32(R8, Rbx);
+                b.alu_imm(W32, And, R8, 0xfff);
+                b.load(Rdx, indexed(Rdi, R8, 0));
+            },
+        ),
+        ("組を番地の下位から選ぶ", TlbCheck, |b| {
+            b.emit(Inst::Address {
+                dst: Rcx,
+                mem: at(Rbx, 7),
+            });
+            b.shift(W64, ShiftOp::LogicalRight, Rcx, 12);
+            b.mov(Rsi, Rbx);
+            b.mov32(Rsi, Rsi);
+            b.alu_imm(W32, And, Rsi, 1023);
+            b.shift(W32, ShiftOp::Left, Rsi, 6);
+            b.emit(Inst::CompareMemory {
+                reg: Rcx,
+                mem: indexed(STATE, Rsi, state::TLB),
+            });
+            b.step_if(Cond::NotEqual);
+            b.load(Rdi, indexed(STATE, Rsi, state::TLB + 8));
+            b.mov32(R8, Rbx);
+            b.alu_imm(W32, And, R8, 0xfff);
+            b.load(Rdx, indexed(Rdi, R8, 0));
+        }),
+        (
+            "照合と分岐の間で、フラグを別の計算の物にする",
+            GuestAccess,
+            |b| {
+                b.emit(Inst::Address {
+                    dst: Rcx,
+                    mem: at(Rbx, 7),
+                });
+                b.shift(W64, ShiftOp::LogicalRight, Rcx, 12);
+                b.mov(Rsi, Rbx);
+                b.shift(W64, ShiftOp::LogicalRight, Rsi, 12);
+                b.alu_imm(W32, And, Rsi, 1023);
+                b.shift(W32, ShiftOp::Left, Rsi, 6);
+                b.emit(Inst::CompareMemory {
+                    reg: Rcx,
+                    mem: indexed(STATE, Rsi, state::TLB),
+                });
+                b.alu_imm(W64, Add, Rcx, 1);
+                b.step_if(Cond::NotEqual);
+                b.load(Rdi, indexed(STATE, Rsi, state::TLB + 8));
+                b.mov32(R8, Rbx);
+                b.alu_imm(W32, And, R8, 0xfff);
+                b.load(Rdx, indexed(Rdi, R8, 0));
+            },
+        ),
+        ("ページとゲストの値の XOR", HostValue, |b| {
+            tlb_of(b, false, 8, Rbx, Rbx, Rdi, R8);
+            b.mov(Rax, Rbx);
+            b.alu(W64, Xor, Rax, Rdi);
+            b.store(slot(9), Rax);
+        }),
+        (
+            "別の番地の組から読んでおいたページ",
+            GuestAccess,
+            |b| {
+                b.emit(Inst::Address {
+                    dst: Rcx,
+                    mem: at(R13, 7),
+                });
+                b.shift(W64, ShiftOp::LogicalRight, Rcx, 12);
+                b.mov(R9, R13);
+                b.shift(W64, ShiftOp::LogicalRight, R9, 12);
+                b.alu_imm(W32, And, R9, 1023);
+                b.shift(W32, ShiftOp::Left, R9, 6);
+                b.load(Rdi, indexed(STATE, R9, state::TLB + 8));
+                b.emit(Inst::Address {
+                    dst: Rcx,
+                    mem: at(Rbx, 7),
+                });
+                b.shift(W64, ShiftOp::LogicalRight, Rcx, 12);
+                b.mov(Rsi, Rbx);
+                b.shift(W64, ShiftOp::LogicalRight, Rsi, 12);
+                b.alu_imm(W32, And, Rsi, 1023);
+                b.shift(W32, ShiftOp::Left, Rsi, 6);
+                b.emit(Inst::CompareMemory {
+                    reg: Rcx,
+                    mem: indexed(STATE, Rsi, state::TLB),
+                });
+                b.step_if(Cond::NotEqual);
+                b.mov32(R8, Rbx);
+                b.alu_imm(W32, And, R8, 0xfff);
+                b.load(Rdx, indexed(Rdi, R8, 0));
+            },
+        ),
+        (
+            "片方の道だけ位置を 12 ビットにする",
+            GuestAccess,
+            |b| {
+                tlb_of(b, false, 8, Rbx, Rbx, Rdi, R8);
+                let over = b.label();
+                b.test(W64, Rbx);
+                b.put(Item::JumpIf(Cond::Equal, over));
+                b.mov(R8, R13);
+                b.put(Item::Label(over));
+                b.load(Rdx, indexed(Rdi, R8, 0));
+            },
+        ),
+        ("逆の順", GuestAccess, |b| {
+            tlb_of(b, false, 8, Rbx, Rbx, Rdi, R9);
+            let over = b.label();
+            b.mov(R8, R13);
+            b.test(W64, Rbx);
+            b.put(Item::JumpIf(Cond::Equal, over));
+            b.mov(R8, R9);
+            b.put(Item::Label(over));
+            b.load(Rdx, indexed(Rdi, R8, 0));
+        }),
+        ("片方の道だけ上位を 0 にする", Division, |b| {
+            let (over, zero) = (b.label(), b.label());
+            b.test(W64, R13);
+            b.put(Item::JumpIf(Cond::Equal, zero));
+            b.imm(Rdx, 0);
+            b.test(W64, Rbx);
+            b.put(Item::JumpIf(Cond::Equal, over));
+            b.mov(Rdx, R12);
+            b.put(Item::Label(over));
+            b.mov(Rax, Rbx);
+            b.wide(W64, WideOp::Div, R13);
+            b.put(Item::Label(zero));
+        }),
+        ("逆の順", Division, |b| {
+            let (over, zero) = (b.label(), b.label());
+            b.test(W64, R13);
+            b.put(Item::JumpIf(Cond::Equal, zero));
+            b.mov(Rdx, R12);
+            b.test(W64, Rbx);
+            b.put(Item::JumpIf(Cond::Equal, over));
+            b.imm(Rdx, 0);
+            b.put(Item::Label(over));
+            b.mov(Rax, Rbx);
+            b.wide(W64, WideOp::Div, R13);
+            b.put(Item::Label(zero));
+        }),
+        (
+            "組の番号を 64 倍せずにページを読む",
+            TlbCheck,
+            |b| {
+                tlb_of(b, false, 8, Rbx, Rbx, Rdi, R8);
+                b.mov(Rsi, Rbx);
+                b.shift(W64, ShiftOp::LogicalRight, Rsi, 12);
+                b.alu_imm(W32, And, Rsi, 1023);
+                b.load(Rdi, indexed(STATE, Rsi, state::TLB + 8));
+                b.load(Rdx, indexed(Rdi, R8, 0));
+            },
+        ),
+    ];
+    for (name, reason, body) in cases {
+        refused(name, &block(3, body), reason);
+    }
+    // 照合の前に、別の候補か、別の向きのページを読んでおく
+    for page in [24, 40, 56] {
+        let program = block(3, |b| {
+            b.emit(Inst::Address {
+                dst: Rcx,
+                mem: at(Rbx, 7),
+            });
+            b.shift(W64, ShiftOp::LogicalRight, Rcx, 12);
+            b.mov(Rsi, Rbx);
+            b.shift(W64, ShiftOp::LogicalRight, Rsi, 12);
+            b.alu_imm(W32, And, Rsi, 1023);
+            b.shift(W32, ShiftOp::Left, Rsi, 6);
+            b.load(Rdi, indexed(STATE, Rsi, state::TLB + page));
+            b.emit(Inst::CompareMemory {
+                reg: Rcx,
+                mem: indexed(STATE, Rsi, state::TLB),
+            });
+            b.step_if(Cond::NotEqual);
+            b.mov32(R8, Rbx);
+            b.alu_imm(W32, And, R8, 0xfff);
+            b.load(Rdx, indexed(Rdi, R8, 0));
+        });
+        refused("先に読んだ別のページ", &program, GuestAccess);
+    }
+    // 課金しないブロック
+    for metered in [false, true] {
+        let mut b = Block::default();
+        b.imm(Rax, 1);
+        b.dispatch();
+        let mut program = b.finish();
+        (program.insns, program.metered) = (1, metered);
+        refused("課金しない", &program, Charge);
+    }
+}
+
+/// 無条件の分岐の直後は INT3 か終わりで、INT3 には届かない。
+#[test]
+fn speculation_past_a_jump_is_stopped() {
+    let is_breakpoint = |item: &Item| *item == Item::Inst(Inst::Breakpoint);
+    for (name, program) in good() {
+        let count = program
+            .items
+            .iter()
+            .filter(|item| is_breakpoint(item))
+            .count();
+        assert!(count > 0);
+        for nth in 0..count {
+            let mut changed = program.clone();
+            let places = changed.items.iter().enumerate();
+            let mut places = places.filter(|(_, item)| is_breakpoint(item));
+            let at = places.nth(nth).unwrap().0;
+            changed.items.remove(at);
+            if at == changed.items.len() {
+                // 後ろは、置く側が区切る
+                assert_eq!(changed.verify(), Ok(()), "{name}");
+            } else {
+                refused(name, &changed, Reason::Breakpoint);
+            }
+        }
+    }
+
+    let stop = || Item::Inst(Inst::Breakpoint);
+    let program = block(1, |b| b.put(stop()));
+    refused("前の命令から届く", &program, Reason::Breakpoint);
+    let program = block(1, |b| {
+        let there = b.label();
+        b.put(Item::Jump(there));
+        b.put(Item::Label(there));
+        b.put(stop());
+    });
+    refused("JMP で届く", &program, Reason::Breakpoint);
+    let program = block(1, |b| {
+        b.test(W64, Rbx);
+        let (over, there) = (b.label(), b.label());
+        b.put(Item::JumpIf(Cond::Equal, there));
+        b.put(Item::Jump(over));
+        b.put(Item::Label(there));
+        b.put(stop());
+        b.put(Item::Label(over));
+    });
+    refused("条件分岐で届く", &program, Reason::Breakpoint);
+    let mut b = Block::new(1, false);
+    b.dispatch();
+    let mut program = b.finish();
+    let end = program.items.pop();
+    assert_eq!(end, Some(stop()));
+    program.items.pop();
+    program.items.push(stop());
+    refused("残りが足りないときに届く", &program, Reason::Breakpoint);
+    // 続けて置くことと、動かない命令を挟むことは構わない
+    let program = block(1, |b| {
+        let over = b.label();
+        b.put(Item::Jump(over));
+        b.put(stop());
+        b.imm(Rax, 1);
+        b.put(Item::Label(over));
+    });
+    assert_eq!(program.verify(), Ok(()));
 }
 
 // ---- 量 ----

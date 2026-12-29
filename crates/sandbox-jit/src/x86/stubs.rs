@@ -7,8 +7,8 @@
 //!
 //! | レジスタ | 中身 |
 //! | --- | --- |
-//! | R15 | 基準 ([`crate::state::BASE`])。書かない |
-//! | R14 | 命令数の残り (符号付き) |
+//! | [`STATE`] (R15) | 基準 ([`crate::state::BASE`])。書かない |
+//! | [`BUDGET`] (R14) | 命令数の残り (符号付き)。入るときは 0 以上 |
 //! | [`PINS`] のレジスタ | ゲストのレジスタの写し。ブロックの始まりと終わりでは、必ず正しい |
 //! | RSP、RBP | Rust の物。触らない |
 //! | 他 | 作業用。ブロックの始まりでは不定と見なす |
@@ -16,8 +16,10 @@
 //! ゲストのレジスタを書くときは、[`crate::state::State`] にも必ず書く。そのため、どこで戻っても `State` は正しく、
 //! 戻るときに写す物はない。
 //!
-//! ブロックは、[`Stub`] に飛ぶ前に、渡す値を RCX に入れる。[`Stub::Exit`] だけは、理由も RAX に入れる。
-//! 共通コードは、作業用のレジスタとフラグを壊す。
+//! ブロックは、[`Stub`] に飛ぶ前に、渡す値を [`ARGUMENT`] に入れる。[`Stub::Exit`] だけは、理由も [`REASON`] に
+//! 入れる。共通コードは、作業用のレジスタとフラグを壊す。
+//!
+//! 無条件の分岐の後には、ブロックと同じく INT3 を置き、直後への投機実行を止める。
 //!
 //! # Rust との出入り
 //!
@@ -35,25 +37,13 @@
 use std::mem::offset_of;
 
 use super::asm::Assembler;
+use super::registers::{ARGUMENT, BUDGET, PINS, REASON, STATE};
 use super::*;
 use crate::block::{ExitReason, Stub, StubRef, Translation};
-use crate::insn::Reg;
 use crate::state::{self, JumpEntry, LinkSlot};
 
 #[cfg(test)]
 mod tests;
-
-const STATE: Gpr = Gpr::R15;
-const BUDGET: Gpr = Gpr::R14;
-
-/// 実行中ずっとホストのレジスタにも置く、ゲストのレジスタ。手本が選んだ、よく使われる物
-pub const PINS: [(Reg, Gpr); 5] = [
-    (Reg::X(0), Gpr::Rbx),
-    (Reg::Sp, Gpr::R12),
-    (Reg::X(1), Gpr::R13),
-    (Reg::X(2), Gpr::R10),
-    (Reg::X(3), Gpr::R11),
-];
 
 /// 共通コードの機械語。位置によらず、どこに置いても動く
 pub struct Common {
@@ -167,7 +157,7 @@ impl Assembler {
 
 /// 共通コードを作る。
 pub fn common() -> Common {
-    use Gpr::{Rax, Rcx, Rdx};
+    use Gpr::{Rax, Rdx};
     let mut asm = Assembler::default();
     let mut offsets = [usize::MAX; 7];
 
@@ -178,13 +168,13 @@ pub fn common() -> Common {
         asm.load(host, field(at));
     }
     asm.set(Rdx, 0);
-    asm.emit(Inst::JumpRegister { reg: Rax });
+    asm.jump_indirect(Inst::JumpRegister { reg: Rax });
 
     let exit = asm.position();
     offsets[Stub::Exit as usize] = exit;
-    asm.store(field(state::EXIT_REASON), Rax);
-    asm.store(field(state::EXIT_PC), Rcx);
-    asm.emit(Inst::Return);
+    asm.store(field(state::EXIT_REASON), REASON);
+    asm.store(field(state::EXIT_PC), ARGUMENT);
+    asm.jump_indirect(Inst::Return);
 
     for (stub, reason) in [
         (Stub::Budget, ExitReason::Budget),
@@ -202,10 +192,10 @@ pub fn common() -> Common {
     offsets[Stub::Unlinked as usize] = asm.position();
     asm.emit(Inst::Address {
         dst: Rdx,
-        mem: indexed(Rcx, Scale::Eight, 0),
+        mem: indexed(ARGUMENT, Scale::Eight, 0),
     });
     asm.store(field(state::LINK_SLOT), Rdx);
-    asm.load(Rcx, pointed(Rdx, offset_of!(LinkSlot, pc) as i32));
+    asm.load(ARGUMENT, pointed(Rdx, offset_of!(LinkSlot, pc) as i32));
     dispatch(&mut asm, exit, true);
 
     Common {
@@ -217,14 +207,14 @@ pub fn common() -> Common {
 
 /// `reason` で戻る。
 fn leave(asm: &mut Assembler, reason: ExitReason, exit: usize) {
-    asm.set(Gpr::Rax, reason as u64);
+    asm.set(REASON, reason as u64);
     let at = asm.jump();
     asm.patch(at, exit);
 }
 
 /// [`Stub::Dispatch`]。`link` なら、見つけた機械語を [`state::LINK_SLOT`] の指す所につなぐ。
 fn dispatch(asm: &mut Assembler, exit: usize, link: bool) {
-    use Gpr::{Rax, Rcx, Rdx, Rsi};
+    use Gpr::{Rax, Rdx, Rsi};
     // 1. 割り込み
     asm.load(Rax, field(state::INTERRUPT_WORD));
     asm.emit(Inst::Load {
@@ -242,17 +232,17 @@ fn dispatch(asm: &mut Assembler, exit: usize, link: bool) {
 
     // 2. RDX = タグ (`state::jump_tag`)、RSI = 組の中の位置 (`state::jump_entry` × 16)
     let lookup = asm.position();
-    asm.copy(Rax, Rcx);
+    asm.copy(Rax, ARGUMENT);
     asm.shift(ShiftOp::LogicalRight, Rax, 48);
     let high = asm.jump_if(Cond::NotEqual);
-    asm.copy(Rdx, Rcx);
+    asm.copy(Rdx, ARGUMENT);
     asm.shift(ShiftOp::LogicalRight, Rdx, 12);
     asm.alu_immediate(AluOp::And, Rdx, state::EPOCH_ENTRIES - 1);
     asm.load(Rdx, indexed(Rdx, Scale::Eight, state::EPOCHS));
-    asm.alu(AluOp::Xor, Rdx, Rcx);
-    asm.copy(Rsi, Rcx);
+    asm.alu(AluOp::Xor, Rdx, ARGUMENT);
+    asm.copy(Rsi, ARGUMENT);
     asm.shift(ShiftOp::LogicalRight, Rsi, state::JUMP_ENTRIES.ilog2());
-    asm.alu(AluOp::Xor, Rsi, Rcx);
+    asm.alu(AluOp::Xor, Rsi, ARGUMENT);
     asm.shift(ShiftOp::LogicalRight, Rsi, 2);
     asm.alu_immediate(AluOp::And, Rsi, state::JUMP_ENTRIES - 1);
     asm.shift(ShiftOp::Left, Rsi, size_of::<JumpEntry>().ilog2());
@@ -285,14 +275,14 @@ fn dispatch(asm: &mut Assembler, exit: usize, link: bool) {
         asm.store(field(state::LINKED_COUNT), Rsi);
         asm.patch_here(full);
     }
-    asm.emit(Inst::JumpRegister { reg: Rax });
+    asm.jump_indirect(Inst::JumpRegister { reg: Rax });
 
     // 3. 上位 8 ビットを外す。外した値は 2^48 未満か、これ以上変わらないため、やり直すのは 1 度だけ
     asm.patch_here(high);
-    asm.untag(Rax, Rcx);
-    asm.alu(AluOp::Cmp, Rax, Rcx);
+    asm.untag(Rax, ARGUMENT);
+    asm.alu(AluOp::Cmp, Rax, ARGUMENT);
     let same = asm.jump_if(Cond::Equal);
-    asm.copy(Rcx, Rax);
+    asm.copy(ARGUMENT, Rax);
     let again = asm.jump();
     asm.patch(again, lookup);
 
@@ -301,22 +291,28 @@ fn dispatch(asm: &mut Assembler, exit: usize, link: bool) {
     leave(asm, ExitReason::Lookup, exit);
 
     asm.patch_here(interrupted);
-    asm.untag(Rax, Rcx);
-    asm.copy(Rcx, Rax);
+    asm.untag(Rax, ARGUMENT);
+    asm.copy(ARGUMENT, Rax);
     leave(asm, ExitReason::Interrupt, exit);
 }
 
-/// `pc` へ [`Stub::Dispatch`] で飛ぶだけのブロック。共通コードが動くことを確かめるのに使う
+/// `pc` へ [`Stub::Dispatch`] で飛ぶだけの、1 命令のブロック。共通コードが動くことを確かめるのに使う。
+/// 他のブロックと同じく検証器を通る
 pub fn jump_to(pc: u64) -> Translation {
     let mut asm = Assembler::default();
-    asm.set(Gpr::Rcx, pc);
-    let stubs = vec![StubRef {
-        at: asm.jump(),
-        stub: Stub::Dispatch,
-    }];
+    asm.alu_immediate(AluOp::Sub, BUDGET, 1);
+    let short = asm.jump_if(Cond::Sign);
+    asm.set(ARGUMENT, pc);
+    let dispatch = asm.jump();
+    asm.patch_here(short);
+    let start = asm.code_address(ARGUMENT);
+    asm.patch(start, 0);
+    let budget = asm.jump();
+    let stub = |at, stub| StubRef { at, stub };
     Translation {
         code: asm.finish(),
-        stubs,
+        insns: 1,
+        stubs: vec![stub(dispatch, Stub::Dispatch), stub(budget, Stub::Budget)],
         ..Translation::default()
     }
 }

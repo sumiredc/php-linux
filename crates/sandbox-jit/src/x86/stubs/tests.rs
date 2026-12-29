@@ -6,6 +6,7 @@ use std::ptr;
 use super::*;
 use crate::block::LinkRef;
 use crate::code::{CodeArea, LINKS};
+use crate::insn::Reg;
 use crate::state::{EPOCH_ENTRIES, LINKED_ENTRIES};
 
 const BUDGET_GIVEN: i64 = 1000;
@@ -35,7 +36,9 @@ impl Machine {
 
     fn place(&mut self, block: Block) -> u64 {
         // SAFETY: 検証器の代わりに、このファイルで正しく書く
-        unsafe { self.area.place(&block.finish()) }.unwrap().code
+        unsafe { self.area.place_unverified(&block.finish()) }
+            .unwrap()
+            .code
     }
 
     fn run(&mut self, code: u64) -> End {
@@ -59,7 +62,7 @@ impl Machine {
 
     fn dispatch(&mut self, pc: u64) -> End {
         let mut block = Block::default();
-        block.asm.set(Gpr::Rcx, pc);
+        block.asm.set(ARGUMENT, pc);
         block.jump(Stub::Dispatch);
         let code = self.place(block);
         self.run(code)
@@ -82,11 +85,11 @@ impl Block {
 
     /// 変換器が作る連結と同じ形: MOV ECX, 番号; JMP [R15 + RCX * 8]
     fn link(&mut self, pc: u64) {
-        self.asm.set(Gpr::Rcx, u64::from(u32::MAX));
+        self.asm.set(ARGUMENT, u64::from(u32::MAX));
         let at = self.asm.position() - 4;
         self.links.push(LinkRef { at, pc });
-        self.asm.emit(Inst::JumpMemory {
-            mem: indexed(Gpr::Rcx, Scale::Eight, 0),
+        self.asm.jump_indirect(Inst::JumpMemory {
+            mem: indexed(ARGUMENT, Scale::Eight, 0),
         });
     }
 
@@ -97,8 +100,8 @@ impl Block {
     }
 
     fn leave(&mut self, reason: ExitReason, pc: u64) {
-        self.asm.set(Gpr::Rax, reason as u64);
-        self.asm.set(Gpr::Rcx, pc);
+        self.asm.set(REASON, reason as u64);
+        self.asm.set(ARGUMENT, pc);
         self.jump(Stub::Exit);
     }
 
@@ -118,6 +121,23 @@ const ARRIVED: u64 = 0xabcd;
 
 fn arrived() -> End {
     end(ExitReason::Syscall, ARRIVED)
+}
+
+/// 無条件の分岐と RET の直後は INT3。
+#[test]
+fn speculation_stops_after_jumps() {
+    use crate::x86::decode::{Flow, decode};
+    let code = common().code;
+    let (mut at, mut left) = (0, 0);
+    while at < code.len() {
+        let decoded = decode(&code, at).unwrap();
+        at = decoded.end;
+        if matches!(decoded.flow(), Flow::Jump(_) | Flow::Indirect) {
+            left += 1;
+            assert_eq!(decode(&code, at).unwrap().inst, Inst::Breakpoint, "{at}");
+        }
+    }
+    assert!(left > 10, "{left}");
 }
 
 #[test]
@@ -151,7 +171,7 @@ fn simple_stubs_pass_on_their_argument() {
         (Stub::Step, ExitReason::Step),
     ] {
         let mut block = Block::default();
-        let at = block.asm.code_address(Gpr::Rcx);
+        let at = block.asm.code_address(ARGUMENT);
         block.asm.patch(at, 0);
         block.jump(stub);
         let code = machine.place(block);
@@ -185,8 +205,8 @@ fn a_block_starts_with_known_registers() {
             (_, Some((Reg::X(n), _))) => guest(usize::from(*n)),
             (_, Some(_)) => guest(31),
             (Rax, _) => code,
-            (R14, _) => BUDGET_GIVEN as u64,
-            (R15, _) => base,
+            (BUDGET, _) => BUDGET_GIVEN as u64,
+            (STATE, _) => base,
             _ => 0,
         };
         assert_eq!(state.registers[index + 8], expected, "{reg:?}");
@@ -405,7 +425,7 @@ fn a_link_is_made_once_and_noted() {
     let mut block = Block::default();
     block.link(TARGET);
     // SAFETY: 正しいブロック
-    let placed = unsafe { machine.area.place(&block.finish()) }.unwrap();
+    let placed = unsafe { machine.area.place_unverified(&block.finish()) }.unwrap();
     let slot = machine.area.link_address(placed.links.start as usize);
 
     // 見つからない間はつながない

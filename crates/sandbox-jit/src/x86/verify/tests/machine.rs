@@ -559,7 +559,8 @@ impl Cpu {
             | Inst::JumpIf { .. }
             | Inst::JumpRegister { .. }
             | Inst::JumpMemory { .. }
-            | Inst::Return => panic!("{inst:?}"),
+            | Inst::Return
+            | Inst::Breakpoint => panic!("{inst:?}"),
         }
         Some(())
     }
@@ -667,7 +668,14 @@ impl<'a> Machine<'a> {
             let inst = decoded.inst;
             let target = |relative: i32| decoded.end as i64 + i64::from(relative);
             let mut next = decoded.end as i64;
+            let after = self.translation.code.get(decoded.end);
+            if matches!(inst, Inst::Jump { .. } | Inst::JumpMemory { .. })
+                && !matches!(after, None | Some(0xcc))
+            {
+                return Err(format!("{at}: 分岐の直後へ投機実行が進む"));
+            }
             match inst {
+                Inst::Breakpoint => return self.broken(at, "INT3 に届いた"),
                 Inst::Jump { relative } => {
                     let stub = self
                         .translation

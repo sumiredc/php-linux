@@ -156,7 +156,7 @@ fn all_forms(mut visit: impl FnMut(Inst)) {
     for width in WIDTHS {
         visit(SignOfRax { width });
     }
-    for inst in [ComplementCarry, FlagsToAh, AhToFlags, Return] {
+    for inst in [ComplementCarry, FlagsToAh, AhToFlags, Return, Breakpoint] {
         visit(inst);
     }
     for imm in [0, 1, 127, -128] {
@@ -745,6 +745,8 @@ fn encodings_match_another_assembler() {
         ),
         // ret
         (Return, "c3"),
+        // int3
+        (Breakpoint, "cc"),
     ];
     for (inst, hex) in expected {
         assert_eq!(bytes(inst), from_hex(hex), "{inst:?}");
@@ -779,17 +781,21 @@ fn branches_reach_their_targets() {
     asm.patch(forward, asm.position());
     let address = asm.code_address(Rax);
     asm.patch(address, 0);
-    assert_eq!((back, forward, address), (2, 8, 15));
+    assert_eq!((back, forward, address), (2, 8, 16));
     let code = asm.finish();
-    assert_eq!(code, from_hex("0f85faffffff f5 e900000000 488d05 edffffff"));
+    assert_eq!(
+        code,
+        from_hex("0f85faffffff f5 e901000000 cc 488d05 ecffffff")
+    );
 
     let at = |start| decode(&code, start).unwrap();
     assert_eq!(at(0).flow(), Flow::Branch(0));
     assert_eq!(at(6).flow(), Flow::Next);
-    assert_eq!(at(7).flow(), Flow::Jump(12));
+    assert_eq!(at(7).flow(), Flow::Jump(13));
+    assert_eq!(at(12).flow(), Flow::Stop);
     // 番地を作るだけの命令は、分岐ではない
-    assert_eq!(at(12).flow(), Flow::Next);
-    assert_eq!(at(12).code_address(), Some(0));
+    assert_eq!(at(13).flow(), Flow::Next);
+    assert_eq!(at(13).code_address(), Some(0));
     assert_eq!([0, 6, 7].map(|start| at(start).code_address()), [None; 3]);
 
     // 32 ビットを超えても負に変わらない
@@ -893,7 +899,8 @@ fn other_encodings_are_refused() {
         ("e800000000", "call"),
         ("50", "push"),
         ("0f05", "syscall"),
-        ("cc", "int3"),
+        ("40cc", "int3 の REX"),
+        ("cd03", "int 3"),
         ("0f0b", "ud2"),
         ("90", "nop"),
         ("0f8a00000000", "jp"),
@@ -1211,6 +1218,7 @@ fn effects_match_the_processor() {
         (AhToFlags, "ah", "", None, "", "-DDDDD"),
         (AddAl { imm: 1 }, "al", "al", None, "", "DDDDDD"),
         (Jump { relative: 0 }, "", "", None, "", "------"),
+        (Breakpoint, "", "", None, "", "------"),
         (JumpRegister { reg: Rbx }, "rbx", "", None, "", "------"),
         (JumpMemory { mem: at }, "", "", Some((Read, B8)), "", "------"),
     ];
@@ -1317,6 +1325,7 @@ fn only_known_instructions_leave_or_divide() {
             Jump { relative } => Flow::Jump(end + i64::from(relative)),
             JumpIf { relative, .. } => Flow::Branch(end + i64::from(relative)),
             JumpRegister { .. } | JumpMemory { .. } | Return => Flow::Indirect,
+            Breakpoint => Flow::Stop,
             _ => Flow::Next,
         };
         assert_eq!(flow, expected, "{inst:?}");

@@ -85,13 +85,19 @@ impl Program {
                 Item::Label(label) => {
                     labels.insert(*label, asm.position());
                 }
-                Item::Jump(label) => patches.push((asm.jump(), *label)),
+                Item::Jump(label) => {
+                    asm.emit(Inst::Jump { relative: 0 });
+                    patches.push((asm.position() - 4, *label));
+                }
                 Item::JumpIf(cond, label) => patches.push((asm.jump_if(*cond), *label)),
                 Item::CodeAddress(dst, label) => patches.push((asm.code_address(*dst), *label)),
-                Item::Stub(stub) => stubs.push(StubRef {
-                    at: asm.jump(),
-                    stub: *stub,
-                }),
+                Item::Stub(stub) => {
+                    asm.emit(Inst::Jump { relative: 0 });
+                    stubs.push(StubRef {
+                        at: asm.position() - 4,
+                        stub: *stub,
+                    });
+                }
                 Item::Site(insn) => sites.push(Site {
                     at: asm.position(),
                     insn: *insn,
@@ -172,8 +178,20 @@ impl Block {
         self.labels - 1
     }
 
+    /// 無条件の分岐の後には、INT3 も置く
     pub fn put(&mut self, item: Item) {
+        let leaves = match &item {
+            Item::Jump(_) | Item::Stub(_) => true,
+            Item::Inst(inst) => matches!(
+                inst,
+                Inst::JumpMemory { .. } | Inst::JumpRegister { .. } | Inst::Return
+            ),
+            _ => false,
+        };
         self.program.items.push(item);
+        if leaves {
+            self.program.items.push(Item::Inst(Inst::Breakpoint));
+        }
     }
 
     pub fn place(&mut self) -> Label {
