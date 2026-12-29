@@ -322,3 +322,54 @@ fn targets_are_computed_from_the_registers() {
         assert_eq!(target(word), expected, "{word:#x}");
     }
 }
+
+/// 項目が RAM の外を指すページは、どの向きにも入れない。検証器はこれを前提にし、自分では確かめない。
+#[test]
+fn pages_outside_the_memory_are_not_filled() {
+    let end = SIZE >> 12;
+    for (page, inside) in [
+        (end - 1, true),
+        (end, false),
+        (end + 1, false),
+        (1 << 20, false),
+        ((1 << 44) - 1, false),
+    ] {
+        for write in [false, true] {
+            let mut lab = Lab::new();
+            lab.put(TABLES + 3 * 4096 + 8, page << 10 | RW);
+            assert_eq!(lab.fill(LOW + 4096, 8, write), inside, "{page:#x}");
+            assert_eq!(lab.found(LOW + 4096), [inside; 2], "{page:#x}");
+        }
+    }
+}
+
+/// 外した書き込み用の項目は、投機実行でも元のページに届かない。
+#[test]
+fn dropped_writes_leave_no_page() {
+    let mut lab = Lab::new();
+    assert!(lab.fill(LOW, 8, true));
+    lab.tlb.execute(lab.state, PAGES);
+    let mut entries = lab.state.tlb.iter().flatten();
+    assert!(entries.all(|entry| entry.write_page == 0));
+}
+
+/// 組の 2 つ目に移った物も、フラッシュと実行で外れる。
+#[test]
+fn second_ways_are_dropped_too() {
+    let range = Flush::Range {
+        start: LOW,
+        end: LOW + 4096,
+    };
+    for flush in [Some(range), None] {
+        let mut lab = Lab::new();
+        for address in [LOW, LOW + NEXT] {
+            assert!(lab.fill(address, 8, true));
+        }
+        let executed = flush.is_none();
+        match flush {
+            Some(flush) => lab.tlb.flush(lab.state, flush),
+            None => lab.tlb.execute(lab.state, PAGES),
+        }
+        assert_eq!(lab.found(LOW), [executed, false], "実行: {executed}");
+    }
+}

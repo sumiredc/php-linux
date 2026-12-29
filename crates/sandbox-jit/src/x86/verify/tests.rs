@@ -2252,3 +2252,18 @@ fn the_largest_blocks_fit_in_the_host_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn the_interrupt_word_is_not_written() {
+    for (size, displacement) in [(Size::B4, 0), (Size::B8, 0), (Size::B1, 0), (Size::B8, 8)] {
+        let program = block(3, |b| {
+            b.load(R9, at(STATE, state::INTERRUPT_WORD));
+            b.store_part(size, at(R9, displacement), Rbx);
+        });
+        refused(
+            "割り込みのワードへの書き込み",
+            &program,
+            Reason::GuestAccess,
+        );
+    }
+}
