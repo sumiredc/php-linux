@@ -26,6 +26,7 @@ mod guest;
 mod insn;
 #[cfg(target_arch = "x86_64")]
 mod lend;
+mod probe;
 mod state;
 #[cfg(target_arch = "x86_64")]
 mod tlb;
@@ -169,6 +170,33 @@ impl Jit {
             }
         }
         self.pass(guest, kwemu)
+    }
+
+    /// ゲストで有効な拡張を調べる。[`Jit::run`] は、true が返るまで呼ばない。false なら、次の `kw_run` でやり直す。
+    ///
+    /// `kwemu` の条件は [`Jit::run`] と同じ。`flush` は、同じカーネルの、元の `kw_flush_tlb_all` を呼ぶ。
+    ///
+    /// # Safety
+    ///
+    /// [`Jit::run`] と同じ。
+    pub unsafe fn prepare(
+        &self,
+        guest: &Guest,
+        kwemu: impl Fn() -> u32,
+        flush: impl Fn(),
+    ) -> Result<bool, &'static str> {
+        #[cfg(target_arch = "x86_64")]
+        if self.settings != Settings::NEVER {
+            let Some(features) = probe::probe(guest, kwemu, flush)? else {
+                return Ok(false);
+            };
+            let mut engine = self.engine.borrow_mut();
+            engine.features = features;
+            engine.flush(Flush::All);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (guest, kwemu, flush);
+        Ok(true)
     }
 
     /// 全て `kwemu` に任せ、命令の数だけを数える。条件は [`Jit::run`] と同じ。

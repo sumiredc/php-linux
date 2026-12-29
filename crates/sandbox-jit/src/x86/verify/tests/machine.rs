@@ -992,7 +992,9 @@ impl<'a> Machine<'a> {
             if self.speculative {
                 return Ok(self.cpu.noise.next() & mask(size.bytes()));
             }
-            if !self.matched.contains(&(number, store.is_some())) {
+            // 書けるページは読める
+            let matched = |write| self.matched.contains(&(number, write));
+            if !matched(true) && (store.is_some() || !matched(false)) {
                 return Err(format!("{at}: 照合していないページ"));
             }
             let memory = &mut self.input.pages[page][offset..offset + bytes];

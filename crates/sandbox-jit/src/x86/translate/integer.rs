@@ -6,7 +6,9 @@
 //! 固定したレジスタで直接計算するときは、他のオペランドと重ならないことを確かめる。
 
 use super::*;
-use crate::insn::{BitfieldOp, Extend as GuestExtend, LogicOp, Operand, Shift, UnaryOp as Bits};
+use crate::insn::{
+    BitfieldOp, Data, Extend as GuestExtend, LogicOp, Operand, Shift, UnaryOp as Bits,
+};
 use Gpr::{Rax, Rcx, Rdi, Rdx, Rsi};
 
 pub(super) fn width(sf: bool) -> Width {
@@ -59,7 +61,7 @@ impl Assembler {
         }
     }
 
-    fn alu_width(&mut self, width: Width, op: AluOp, dst: Gpr, src: Gpr) {
+    pub(super) fn alu_width(&mut self, width: Width, op: AluOp, dst: Gpr, src: Gpr) {
         self.emit(Inst::Alu {
             width,
             op,
@@ -77,7 +79,7 @@ impl Assembler {
         });
     }
 
-    fn unary(&mut self, width: Width, op: UnaryOp, reg: Gpr) {
+    pub(super) fn unary(&mut self, width: Width, op: UnaryOp, reg: Gpr) {
         self.emit(Inst::Unary { width, op, reg });
     }
 
@@ -350,7 +352,33 @@ impl Builder {
                 });
                 self.write(rd, Rdx);
             }
-            Data::Crc32 { .. } => panic!("変換できない命令: {data:?}"),
+            Data::Crc32 {
+                castagnoli,
+                size,
+                rd,
+                rn,
+                rm,
+            } => {
+                self.read(Rax, rn);
+                self.asm.extend(
+                    Rax,
+                    GuestExtend {
+                        signed: false,
+                        size: 2,
+                    },
+                );
+                self.read(Rcx, rm);
+                self.asm.extend(
+                    Rcx,
+                    GuestExtend {
+                        signed: false,
+                        size,
+                    },
+                );
+                self.asm.alu(AluOp::Xor, Rax, Rcx);
+                self.crc32(castagnoli, 8 << size);
+                self.write(rd, Rsi);
+            }
         }
     }
 
@@ -588,5 +616,38 @@ impl Builder {
         let op = if sub { AluOp::Sub } else { AluOp::Add };
         self.asm.alu_width(width, op, Rcx, Rax);
         self.write_width(width, rd, Rcx);
+    }
+
+    /// RAX の下位 `bits` ビットを 1 ビットずつ割った余りと、残りの上位を足して、RSI に入れる。RCX、RDX、RDI も使う。
+    ///
+    /// 余りは、立っているビットごとに決まる値の XOR になる。値を先に求めておくと、1 ビットごとの計算が前の結果を待たない。
+    fn crc32(&mut self, castagnoli: bool, bits: u32) {
+        let polynomial: u32 = if castagnoli { 0x82f6_3b78 } else { 0xedb8_8320 };
+        // 一番下のビットから順に並べる。後のビットほど、割られる回数が少ない
+        let mut remainders: Vec<u32> = std::iter::successors(Some(polynomial), |last| {
+            Some(last >> 1 ^ if last & 1 == 1 { polynomial } else { 0 })
+        })
+        .take(bits as usize)
+        .collect();
+        remainders.reverse();
+        let width = width(bits == 64);
+        // 前の値を待たせないように、順に使う
+        let masks = [Rcx, Rdx, Rdi];
+        for mask in masks {
+            self.asm.set(mask, 0);
+        }
+        self.asm.set(Rsi, 0);
+        if bits < 32 {
+            self.asm.copy(Rsi, Rax);
+            self.asm
+                .shift_by(Width::W32, ShiftOp::LogicalRight, Rsi, bits as u8);
+        }
+        for (remainder, mask) in remainders.into_iter().zip(masks.into_iter().cycle()) {
+            self.asm.shift_by(width, ShiftOp::LogicalRight, Rax, 1);
+            self.asm.alu_width(Width::W32, AluOp::Sbb, mask, mask);
+            self.asm
+                .alu_width_immediate(Width::W32, AluOp::And, mask, remainder as i32);
+            self.asm.alu_width(Width::W32, AluOp::Xor, Rsi, mask);
+        }
     }
 }

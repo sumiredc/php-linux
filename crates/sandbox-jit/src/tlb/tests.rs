@@ -315,7 +315,7 @@ fn targets_are_computed_from_the_registers() {
     lab.state.registers[2] = 0xffff_ffff_8000_0001;
     lab.state.registers[31] = 0x2000;
     let target = |word| {
-        let insn = crate::decode::decode(word, crate::features::Features::NONE).unwrap();
+        let insn = crate::decode::decode(word, crate::features::Features::LSE).unwrap();
         super::target(&lab.state.registers, 0x40_0000, &insn)
     };
     let at = |address, bytes, write| {
@@ -335,6 +335,14 @@ fn targets_are_computed_from_the_registers() {
         (0x3ca2_7820, at(0xffff_fff8_0000_1010, 16, true)), // str q0, [x1, x2, lsl #4]
         (0x5800_0040, at(0x40_0008, 8, false)),   // ldr x0, .+8
         (0xd50b_7422, at(0xffff_ffff_8000_0000, 64, true)), // dc zva, x2
+        (0xc85f_7c22, at(0x1000, 8, false)),      // ldxr x2, [x1]
+        (0x887f_0fe2, at(0x2000, 8, false)),      // ldxp w2, w3, [sp]
+        (0x0805_7c22, at(0x1000, 1, true)),       // stxrb w5, w2, [x1]
+        (0xc825_0c22, at(0x1000, 16, true)),      // stxp w5, x2, x3, [x1]
+        (0x7825_0022, at(0x1000, 2, true)),       // ldaddh w5, w2, [x1]
+        (0x88a5_7c22, at(0x1000, 4, true)),       // cas w5, w2, [x1]
+        (0x4826_7c22, at(0x1000, 16, true)),      // casp x6, x7, x2, x3, [x1]
+        (0xd503_3f5f, None),                      // clrex
         (0xd503_201f, None),                      // nop
     ] {
         assert_eq!(target(word), expected, "{word:#x}");

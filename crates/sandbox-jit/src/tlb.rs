@@ -21,7 +21,7 @@
 
 use crate::Flush;
 use crate::guest::{Guest, Permission};
-use crate::insn::{Access, AccessOp, AddressMode, DataRegisters, Extend, Insn, Reg};
+use crate::insn::{Access, AccessOp, AddressMode, DataRegisters, ExclusiveOp, Extend, Insn, Reg};
 use crate::state::{self, State, TLB_SETS, TlbEntry};
 
 const PAGE_BITS: u32 = 12;
@@ -242,6 +242,15 @@ fn extended(value: u64, extend: Extend) -> u64 {
     }
 }
 
+/// `size` は、レジスタ 1 つ分のバイト数の log2
+fn total_bytes(size: u8, data: DataRegisters) -> u64 {
+    let count = match data {
+        DataRegisters::General(_) | DataRegisters::Vector(_) => 1,
+        DataRegisters::GeneralPair(..) | DataRegisters::VectorPair(..) => 2,
+    };
+    count << size
+}
+
 /// `pc` の `insn` が、X0〜X30 と SP の値 `registers` で触る範囲。変換できる読み書きでなければ None
 pub fn target(registers: &[u64; 32], pc: u64, insn: &Insn) -> Option<Target> {
     match *insn {
@@ -257,10 +266,6 @@ pub fn target(registers: &[u64; 32], pc: u64, insn: &Insn) -> Option<Target> {
             address,
             ..
         }) => {
-            let count = match data {
-                DataRegisters::General(_) | DataRegisters::Vector(_) => 1,
-                DataRegisters::GeneralPair(..) | DataRegisters::VectorPair(..) => 2,
-            };
             let address = match address {
                 AddressMode::Offset { base, offset } | AddressMode::PreIndex { base, offset } => {
                     register(registers, base).wrapping_add_signed(offset)
@@ -279,10 +284,35 @@ pub fn target(registers: &[u64; 32], pc: u64, insn: &Insn) -> Option<Target> {
             };
             Some(Target {
                 address,
-                bytes: count << size,
+                bytes: total_bytes(size, data),
                 write: op == AccessOp::Store,
             })
         }
+        Insn::Exclusive {
+            op,
+            size,
+            data,
+            base,
+        } => Some(Target {
+            address: register(registers, base),
+            bytes: total_bytes(size, data),
+            write: op != ExclusiveOp::Load,
+        }),
+        Insn::Atomic { size, base, .. } => Some(Target {
+            address: register(registers, base),
+            bytes: 1 << size,
+            write: true,
+        }),
+        Insn::CompareSwap {
+            size,
+            expected,
+            base,
+            ..
+        } => Some(Target {
+            address: register(registers, base),
+            bytes: total_bytes(size, expected),
+            write: true,
+        }),
         _ => None,
     }
 }

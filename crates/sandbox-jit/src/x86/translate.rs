@@ -16,9 +16,10 @@ use super::registers::{ARGUMENT, BUDGET, REASON, STATE};
 use super::stubs::{field, indexed, pointed};
 use super::*;
 use crate::block::{ExitReason, LinkRef, MAX_INSNS, Site, Stub, StubRef, Translation};
-use crate::insn::{Data, Insn, Reg, SystemRegister, SystemValue};
+use crate::insn::{Insn, Reg, SystemRegister, SystemValue};
 use crate::state;
 
+mod atomic;
 mod flags;
 mod integer;
 mod memory;
@@ -31,15 +32,11 @@ use flags::{Kind, Test};
 )]
 pub use flags::{pack_flags, unpack_flags};
 
-/// この命令を変換できるか。できなければ、kwemu に任せる
+/// この命令を変換できるか。できなければ、kwemu に任せる。拡張が有効かは、解読のときに決まっている
 pub fn supports(insn: &Insn) -> bool {
     match insn {
-        Insn::Data(data) => match data {
-            // 有効な拡張をまだ調べていないため、解読の時点でも通していない (`crate::engine` の FEATURES)
-            Data::Crc32 { .. } => false,
-            _ => true,
-        },
-        Insn::Address { .. }
+        Insn::Data(_)
+        | Insn::Address { .. }
         | Insn::Branch { .. }
         | Insn::BranchIf { .. }
         | Insn::CompareBranch { .. }
@@ -48,7 +45,11 @@ pub fn supports(insn: &Insn) -> bool {
         | Insn::Syscall
         | Insn::Nop
         | Insn::Access(_)
-        | Insn::ZeroBlock { .. } => true,
+        | Insn::ZeroBlock { .. }
+        | Insn::Exclusive { .. }
+        | Insn::ClearExclusive
+        | Insn::Atomic { .. }
+        | Insn::CompareSwap { .. } => true,
         // FPCR と FPSR は、MXCSR と合わせて扱う必要があるため、浮動小数点の演算と一緒に足す
         Insn::ReadSystem { value, .. } => !matches!(
             value,
@@ -57,11 +58,6 @@ pub fn supports(insn: &Insn) -> bool {
         Insn::WriteSystem { register, .. } => {
             !matches!(register, SystemRegister::Fpcr | SystemRegister::Fpsr)
         }
-        // CLREX を含む排他アクセスは、kwemu のモニタを使う
-        Insn::Exclusive { .. }
-        | Insn::ClearExclusive
-        | Insn::Atomic { .. }
-        | Insn::CompareSwap { .. } => false,
     }
 }
 
@@ -269,7 +265,26 @@ impl Builder {
                     }
                 }
             }
-            _ => panic!("変換できない命令: {insn:?}"),
+            Insn::Exclusive {
+                op,
+                size,
+                data,
+                base,
+            } => self.exclusive(op, size, data, base),
+            Insn::ClearExclusive => self.close_monitor(),
+            Insn::Atomic {
+                op,
+                size,
+                rs,
+                rt,
+                base,
+            } => self.atomic(op, size, (rs, rt), base),
+            Insn::CompareSwap {
+                size,
+                expected,
+                new,
+                base,
+            } => self.compare_swap(size, (expected, new), base),
         }
     }
 

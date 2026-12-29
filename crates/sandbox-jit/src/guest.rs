@@ -27,6 +27,15 @@ pub(crate) struct Words {
     len: usize,
 }
 
+/// [`Guest::save`] で控えた物
+pub(crate) struct Saved {
+    regs: [u8; REGS_SIZE as usize],
+    /// `budget`、`icount`、`ev`
+    cpu: [u8; (EVENT_INSN + 8 - BUDGET) as usize],
+    monitor: (u64, u32),
+    code: [u8; 16],
+}
+
 /// ページテーブルの最後の段が指すページ
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Page {
@@ -188,6 +197,16 @@ impl Guest {
         self.write(self.regs + NZCV, value.to_le_bytes());
     }
 
+    pub(crate) fn monitor_size(&self) -> u32 {
+        self.read(self.cpu + MONITOR_SIZE)
+            .map(u32::from_le_bytes)
+            .expect("範囲を確かめてある")
+    }
+
+    pub(crate) fn set_monitor_size(&self, value: u32) {
+        self.write(self.cpu + MONITOR_SIZE, value.to_le_bytes());
+    }
+
     /// V0 のホストの番地
     pub(crate) fn vectors(&self) -> u64 {
         let len = (REGS_SIZE - VECTORS) as usize;
@@ -255,6 +274,30 @@ impl Guest {
             host,
             entry,
         })
+    }
+
+    /// [`crate::probe`] が変える物を控える。`code` は線形アドレス
+    pub(crate) fn save(&self, code: u64) -> Saved {
+        Saved {
+            regs: self.read(self.regs).expect("範囲を確かめてある"),
+            cpu: self.read(self.cpu + BUDGET).expect("範囲を確かめてある"),
+            monitor: (self.cpu(MONITOR_ADDRESS), self.monitor_size()),
+            code: self.read(code).expect("範囲を確かめてある"),
+        }
+    }
+
+    pub(crate) fn restore(&self, code: u64, saved: &Saved) {
+        self.write(self.regs, saved.regs);
+        self.write(self.cpu + BUDGET, saved.cpu);
+        self.set_cpu(MONITOR_ADDRESS, saved.monitor.0);
+        self.set_monitor_size(saved.monitor.1);
+        self.write(code, saved.code);
+    }
+
+    pub(crate) fn write_code(&self, address: u64, words: &[u32; 4]) {
+        for (at, word) in (address..).step_by(4).zip(words) {
+            self.write(at, word.to_le_bytes());
+        }
     }
 
     /// どのメモリの、どの `kw_cpu` か

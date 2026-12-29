@@ -56,6 +56,10 @@ const DIRTY: u64 = 1 << 7;
 const ALL: u64 = PTE_VALID | PTE_READ | PTE_WRITE | PTE_EXECUTE | PTE_USER | PTE_ACCESSED | DIRTY;
 const INTERRUPTED: u32 = 6;
 
+const ILLEGAL: u32 = 3;
+/// 閉じた排他モニタ
+const CLOSED: (u64, u32) = (u64::MAX, 0);
+
 const NOP: u32 = 0xd503_201f;
 const SVC: u32 = 0xd400_0001;
 const BRK: u32 = 0xd420_0000;
@@ -75,6 +79,8 @@ struct Seen {
     /// `budget`、`icount`、`ev`
     cpu: Vec<u64>,
     regs: Vec<u64>,
+    /// 排他モニタの番地と大きさ。カーネルからは見えないが、JIT も同じ物を使う
+    monitor: (u64, u32),
 }
 
 struct Rng(u64); // xorshift64*
@@ -210,7 +216,19 @@ impl<'a> Lab<'a> {
             kind,
             cpu: words(self.cpu + BUDGET, self.cpu + EVENT_INSN + 8),
             regs: words(self.regs(task), self.regs(task) + REGS_SIZE),
+            monitor: self.monitor(),
         }
+    }
+
+    fn monitor(&self) -> (u64, u32) {
+        let size = self.host.memory.read_u32(self.cpu + MONITOR_SIZE).unwrap();
+        (self.word(self.cpu + MONITOR_ADDRESS), size)
+    }
+
+    fn set_monitor(&self, (address, size): (u64, u32)) {
+        self.put(self.cpu + MONITOR_ADDRESS, address);
+        let at = self.cpu + MONITOR_SIZE;
+        self.host.memory.write_u32(at, size).unwrap();
     }
 
     fn stats(&self) -> JitStats {
@@ -221,6 +239,7 @@ impl<'a> Lab<'a> {
     fn compare(&self, name: &str, steps: impl Fn(&Self, bool) -> Vec<Seen>) -> u64 {
         let [expected, actual] = [false, true].map(|jit| {
             self.put(self.cpu + ICOUNT, 1000);
+            self.set_monitor(CLOSED);
             self.reset();
             let before = self.stats();
             let seen = steps(self, jit);
@@ -244,13 +263,18 @@ impl<'a> Lab<'a> {
 }
 
 fn boot(settings: JitSettings, test: fn(&Lab)) -> Exit {
+    boot_with(settings, "", test)
+}
+
+/// `options` は、カーネルのコマンドラインに足す物
+fn boot_with(settings: JitSettings, options: &str, test: fn(&Lab)) -> Exit {
     let read = |name: &str| {
         let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernel/out");
         fs::read(out.join(name)).unwrap()
     };
     let config = Config {
         memory_mb: 64,
-        cmdline: read("cmdline"),
+        cmdline: [read("cmdline").trim_ascii_end(), options.as_bytes()].concat(),
         initrd: read("initrd"),
         image: None,
         jit: Some(settings),
@@ -351,6 +375,299 @@ fn an_interrupt_stops_an_endless_loop() {
 const TRANSLATES: bool = cfg!(target_arch = "x86_64");
 
 const ROUNDS: u64 = if cfg!(debug_assertions) { 2000 } else { 20_000 };
+
+/// LDXR から STXR までの間に起こることを、全ての順に並べる。別々の `kw_run` でも、1 つの続いた列でも、どこで切っても、
+/// モニタの中身まで同じになる。
+#[test]
+fn exclusive_sequences_match_kwemu() {
+    check(exclusive_sequences);
+}
+
+/// 既定の設定では、始めの数回は kwemu が動かす。LDXR と STXR の片方だけが機械語になっても、結果は変わらない。
+#[test]
+fn exclusive_sequences_match_kwemu_by_default() {
+    let exit = boot(JitSettings::default(), exclusive_sequences);
+    assert_eq!(exit, Exit::Halt(Halt::Halt));
+}
+
+fn exclusive_sequences(lab: &Lab) {
+    const PAGE: u64 = LOW + 8 * 4096;
+    // 1 命令ずつ。X4 はデータ、X5 はその 16 バイト先、X8 は触れない所
+    const WORDS: [u32; 15] = [
+        0xc85f_7c86, // ldxr x6, [x4]
+        0x885f_fc86, // ldaxr w6, [x4]
+        0xc87f_2486, // ldxp x6, x9, [x4]
+        0xc85f_7ca6, // ldxr x6, [x5]
+        0xc85f_7d06, // ldxr x6, [x8]。フォールト
+        0xc807_7c83, // stxr w7, x3, [x4]
+        0x8807_fc83, // stlxr w7, w3, [x4]
+        0xc827_2883, // stxp w7, x3, x10, [x4]
+        0x8827_2883, // stxp w7, w3, w10, [x4]
+        0xc807_7d03, // stxr w7, x3, [x8]。モニタが合わないため、フォールトしない
+        0xd503_3f5f, // clrex
+        0xf900_0083, // str x3, [x4]
+        0xf823_0086, // ldadd x3, x6, [x4]
+        0xc8a6_7c83, // cas x6, x3, [x4]
+        UNTRANSLATED,
+    ];
+    let start = |lab: &Lab| {
+        lab.map(0, 8, lab.entry(DATA, RW));
+        lab.map(1, 8, lab.entry(DATA, RW));
+        for task in 0..2 {
+            for (register, value) in [
+                (3, 0x1234_5678_9abc_def0 + task as u64),
+                (4, PAGE + 64),
+                (5, PAGE + 80),
+                (8, LOW + 9 * 4096),
+                (10, 7),
+            ] {
+                lab.put(lab.regs(task) + 8 * register, value);
+            }
+        }
+    };
+    let steps = WORDS.len() + 3;
+    let random = &mut Random(0x56);
+    let mut translated = 0;
+    // 別々の kw_run。間に、カーネルのすることも挟む
+    for sequence in sequences(steps, STEPS) {
+        // JIT の側でも、いくつかは kwemu だけで動かし、どちらがどの命令を受け持っても同じになることを見る
+        let left = random.below(1 << STEPS);
+        translated += lab.compare(&format!("別々 {sequence:?} {left:b}"), |lab, jit| {
+            start(lab);
+            for (index, word) in (0..).zip(WORDS) {
+                lab.code(0, 2 * index, &[word, SVC]);
+            }
+            lab.flush();
+            let mut task = 0;
+            let mut all = Vec::new();
+            for (index, step) in sequence.iter().enumerate() {
+                let jit = jit && left >> index & 1 == 0;
+                match step.checked_sub(WORDS.len()) {
+                    None => {
+                        lab.set_pc(task, LOW + 8 * *step as u64);
+                        all.push(lab.run(jit, task, 1));
+                    }
+                    // 例外からの復帰と、タスクの切り替え。kw_clear_reservation と同じ
+                    Some(0) => {
+                        lab.set_monitor((u64::MAX, lab.monitor().1));
+                        task ^= 1;
+                    }
+                    Some(1) => {
+                        lab.put(lab.irq, 1);
+                        all.push(lab.run(jit, task, 100));
+                        lab.put(lab.irq, 0);
+                    }
+                    _ => lab.enter(1),
+                }
+            }
+            all
+        });
+    }
+    // 続いた列。何度か動かし、途中で機械語に変わるようにする
+    for sequence in sequences(WORDS.len(), 2).chain(sequences(WORDS.len(), 3)) {
+        let budgets = [1, 2, 1 + u64::from(random.below(4)), 100];
+        translated += lab.compare(&format!("続き {sequence:?} {budgets:?}"), |lab, jit| {
+            start(lab);
+            let words: Vec<_> = sequence.iter().map(|step| WORDS[*step]).collect();
+            lab.code(0, 0, &words);
+            lab.code(0, words.len() as u64, &[SVC]);
+            lab.flush();
+            let mut all = Vec::new();
+            for budget in budgets.into_iter().chain([100, 1, 2, 100]) {
+                lab.set_pc(0, LOW);
+                for _ in 0..=words.len() {
+                    let seen = lab.run(jit, 0, budget);
+                    let more = seen.kind == KIND_BUDGET;
+                    all.push(seen);
+                    if !more {
+                        break;
+                    }
+                }
+            }
+            all
+        });
+    }
+    println!("機械語の命令 {translated}");
+    assert!(!TRANSLATES || translated > 10_000);
+    lab.finish();
+}
+
+/// LDXR と STXR の間で別の所に書いても、モニタは閉じない。間のストアが同じ番地でも、kwemu と同じく書ける。
+#[test]
+fn an_exclusive_loop_runs_only_in_machine_code() {
+    check(|lab| {
+        let translated = lab.compare("加算", |lab, jit| {
+            // 1: ldxr x6, [x4]; add x6, x6, #1; stxr w7, x6, [x4]; cbnz w7, 1b
+            // subs x1, x1, #1; b.ne 1b; svc
+            lab.code(
+                0,
+                0,
+                &[
+                    0xc85f_7c86,
+                    0x9100_04c6,
+                    0xc807_7c86,
+                    0x35ff_ffa7,
+                    0xf100_0421,
+                    0x54ff_ff61,
+                    SVC,
+                ],
+            );
+            lab.map(0, 8, lab.entry(DATA, RW));
+            lab.put(lab.regs(0) + 8, 1000);
+            lab.put(lab.regs(0) + 8 * 4, LOW + 8 * 4096);
+            lab.flush();
+            lab.set_pc(0, LOW);
+            let before = lab.stats();
+            let seen = lab.run(jit, 0, 100_000);
+            assert_eq!(seen.kind, KIND_SYSCALL);
+            assert_eq!(lab.word(lab.page(DATA)), 1000);
+            assert!(!TRANSLATES || lab.stats().kwemu == before.kwemu);
+            vec![seen]
+        });
+        assert!(!TRANSLATES || translated == 6001);
+        lab.finish();
+    });
+}
+
+/// 有効でない拡張の命令は変換せず、kwemu が違法な命令にする。他の排他アクセスは、機械語で動く。
+#[test]
+fn disabled_extensions_are_illegal() {
+    const WORDS: [u32; 7] = [
+        0x9ac3_4c41, // crc32x w1, w2, x3
+        0x1ac3_5041, // crc32cb w1, w2, w3
+        0xf823_0086, // ldadd x3, x6, [x4]
+        0xb823_8086, // swp w3, w6, [x4]
+        0xc8a6_7c83, // cas x6, x3, [x4]
+        0x4826_7c82, // casp x6, x7, x2, x3, [x4]
+        0xc85f_7c86, // ldxr x6, [x4]
+    ];
+    for (options, enabled) in [("", true), (" kw.isa=armv8", false)] {
+        ENABLED.set(enabled);
+        let exit = boot_with(JitSettings::FIRST_RUN, options, |lab| {
+            for (index, word) in WORDS.into_iter().enumerate() {
+                let translated = lab.compare(&format!("{word:#x}"), |lab, jit| {
+                    lab.map(0, 8, lab.entry(DATA, RW));
+                    lab.put(lab.regs(0) + 8 * 4, LOW + 8 * 4096);
+                    lab.code(0, 0, &[NOP, word, SVC]);
+                    lab.flush();
+                    let mut all = Vec::new();
+                    for _ in 0..3 {
+                        lab.set_pc(0, LOW);
+                        all.push(lab.run(jit, 0, 100));
+                    }
+                    all
+                });
+                let runs = ENABLED.get() || index == 6;
+                let kind = lab.word(lab.cpu + EVENT_KIND) as u32;
+                assert_eq!(kind, if runs { KIND_SYSCALL } else { ILLEGAL }, "{word:#x}");
+                let expected = if runs { 9 } else { 3 };
+                assert!(
+                    !TRANSLATES || translated == expected,
+                    "{word:#x} {translated}"
+                );
+            }
+            lab.finish();
+        });
+        assert_eq!(exit, Exit::Halt(Halt::Halt));
+    }
+}
+
+thread_local! {
+    /// [`disabled_extensions_are_illegal`] の、拡張を有効にした VM か
+    static ENABLED: Cell<bool> = const { Cell::new(true) };
+}
+
+/// 有効な拡張を調べても、レジスタ、`kw_cpu`、モニタ、メモリは変わらず、kwemu は元のコードを動かす。
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn reading_the_features_leaves_no_trace() {
+    check(|lab| {
+        lab.reset();
+        lab.code(0, 0, &[0xd280_0020, SVC, NOP, b(-3), NOP]); // movz x0, #1
+        lab.map(
+            0,
+            1,
+            lab.entry(CODE + 1, ALL ^ PTE_READ ^ PTE_WRITE ^ DIRTY),
+        );
+        for at in (0..REGS_SIZE).step_by(8) {
+            lab.put(lab.regs(0) + at, 0x1111 * at);
+        }
+        lab.flush();
+        let jit = &lab.host.jit.as_ref().unwrap().jit;
+        // SAFETY: 線形メモリは、動く間変わらない
+        let guest = unsafe {
+            let memory = &*lab.host.memory.as_ptr();
+            Guest::new(memory.data, memory.size, lab.cpu, lab.regs(0))
+        };
+        let state = || {
+            let cpu: Vec<_> = (lab.cpu..lab.cpu + EVENT_INSN + 8)
+                .step_by(8)
+                .map(|at| lab.word(at))
+                .collect();
+            let mut memory = vec![0; SCRATCH as usize];
+            lab.host.memory.read(lab.base, &mut memory).unwrap();
+            (cpu, memory, lab.monitor())
+        };
+        // SAFETY: タスクの中で呼ばれる。線形メモリは同じ
+        let prepare = |kwemu: &dyn Fn() -> u32| unsafe {
+            jit.prepare(&guest, kwemu, || {
+                call_c(|| kwemu_kw_flush_tlb_all(lab.kernel));
+            })
+        };
+        // SAFETY: 同上
+        let kwemu = || unsafe { call_c(|| kwemu_kw_run(lab.kernel, lab.cpu, lab.regs(0))) };
+        for (pc, interrupted, expected) in [
+            (LOW, 0, true),
+            (LOW + 12, 0, true),
+            (LOW + 4094, 0, true), // 揃っていない番地でも、ページは分かる
+            (LOW, 1, false),
+            (LOW + 4096, 0, false), // 読めない
+            (LOW + 9 * 4096, 0, false),
+            (1 << 60, 0, false),
+        ] {
+            for jit in [false, true] {
+                // kwemu に、今のコードを覚えさせておく
+                lab.set_pc(0, LOW);
+                assert_eq!(lab.run(jit, 0, 100).kind, KIND_SYSCALL);
+                lab.set_pc(0, pc);
+                lab.set_monitor((0x1234, 2));
+                lab.put(lab.irq, interrupted);
+                lab.put(lab.cpu + BUDGET, 77);
+                let (before, stats) = (state(), lab.stats());
+                assert_eq!(prepare(&kwemu), Ok(expected), "{pc:#x}");
+                assert!(state() == before, "{pc:#x}");
+                assert_eq!(lab.stats(), stats);
+                lab.put(lab.irq, 0);
+                lab.set_pc(0, LOW);
+                let seen = lab.run(jit, 0, 100);
+                assert_eq!((seen.kind, seen.regs[0]), (KIND_SYSCALL, 1));
+            }
+        }
+        lab.set_pc(0, LOW);
+        lab.put(lab.cpu + BUDGET, 77);
+        let before = state();
+        // 途中の割り込みでは、後でやり直す
+        assert_eq!(prepare(&|| INTERRUPTED), Ok(false));
+        assert!(state() == before);
+        // ID レジスタを読めない版と、モニタの場所が違う版は、使わない
+        assert!(prepare(&|| ILLEGAL).is_err());
+        assert!(state() == before);
+        for (moved, monitor) in [(1, (LOW + 8, 16)), (2, (0, 16)), (2, (u64::MAX, 8))] {
+            let calls = Cell::new(0);
+            let kwemu = || {
+                let kind = kwemu();
+                calls.set(calls.get() + 1);
+                if calls.get() == moved {
+                    lab.set_monitor(monitor);
+                }
+                kind
+            };
+            assert!(prepare(&kwemu).is_err(), "{moved} {monitor:?}");
+            assert!(state() == before);
+        }
+        lab.finish();
+    });
+}
 
 /// 命令、レジスタ、ページテーブル、割り込み、カーネルの書き込みを乱数で選び、最後まで一致するか。
 #[test]
@@ -506,7 +823,15 @@ fn instruction(rng: &mut Rng) -> u32 {
             let offset = near(rng) as u32 & 0x7_ffff;
             rng.pick(&[0xb500_0001, 0x5400_0001]) | offset << 5 // CBNZ X1、B.NE
         }
-        23 | 24 => 0xf100_0421,                      // SUBS X1, X1, #1
+        23 | 24 => 0xf100_0421, // SUBS X1, X1, #1
+        // LDXR と STXR (X6、X8)、CLREX
+        25 | 26 if rng.below(3) == 0 => rng.pick(&[
+            0xc85f_7d06,
+            0xc85f_7d06,
+            0xc806_7d00,
+            0xc806_7d00,
+            0xd503_3f5f,
+        ]),
         25 => rng.pick(&[0xd61f_0040, 0xd63f_0040]), // BR X2、BLR X2
         26 => rng.pick(&[0xb900_0083, 0xb900_00a3]), // STR W3, [X4] か [X5]
         29 | 31 if rng.below(4) != 0 => {
@@ -565,6 +890,7 @@ fn every_translated_form_matches_kwemu() {
                     let [expected, actual] = [false, true].map(|jit| {
                         lab.host.memory.write(lab.regs(0), &regs).unwrap();
                         lab.put(lab.cpu + ICOUNT, 1000);
+                        lab.set_monitor(CLOSED);
                         lab.run(jit, 0, budget)
                     });
                     if expected != actual {
@@ -713,6 +1039,7 @@ impl Contents {
 fn compare_from(
     lab: &Lab,
     regs: &[u8],
+    monitor: (u64, u32),
     budget: u64,
     before: &Contents,
     name: &dyn Fn() -> String,
@@ -720,6 +1047,7 @@ fn compare_from(
     let [expected, actual] = [false, true].map(|jit| {
         lab.host.memory.write(lab.regs(0), regs).unwrap();
         lab.put(lab.cpu + ICOUNT, 1000);
+        lab.set_monitor(monitor);
         let seen = lab.run(jit, 0, budget);
         let after = Contents::read(lab);
         if before.write(lab, &after) {
@@ -754,6 +1082,7 @@ fn every_memory_form_matches_kwemu() {
             lab.host.memory.write(lab.page(page), &filled).unwrap();
         }
         let (mut native, mut faults, mut runs) = (0, 0, 0);
+        let mut exclusives = [0; 2];
         for _ in 0..MEMORY_ROUNDS {
             // それぞれの読み書きの後に SVC を置く
             let words: Vec<_> = (0..CODE_PAGES * 512)
@@ -782,14 +1111,26 @@ fn every_memory_form_matches_kwemu() {
                 let pc = LOW + 8 * number;
                 let mut regs = random_registers(random, pc);
                 fill_vectors(random, &mut regs);
-                let target = match word.base {
+                let mut target = match word.base {
                     Some(_) => data_address(random),
                     None => pc.wrapping_add_signed(word.offset),
+                };
+                if word.aligned && random.below(6) != 0 {
+                    target &= !(word.bytes - 1);
+                }
+                // 合う物を多くする
+                let size = word.bytes as u32;
+                let monitor = match random.below(8) {
+                    0 => CLOSED,
+                    1 => (target, size * 2),
+                    2 => (target, size / 2),
+                    3 => (target ^ word.bytes, size),
+                    _ => (target, size),
                 };
                 aim(random, &mut regs, word, target);
                 let stats = lab.stats();
                 let name = || format!("{:08x} {target:#x}", word.word);
-                let seen = compare_from(lab, &regs, 100, &before, &name);
+                let seen = compare_from(lab, &regs, monitor, 100, &before, &name);
                 let after = lab.stats();
                 let first = if word.zero { target & !63 } else { target };
                 let crosses = first % 4096 + word.bytes > 4096;
@@ -797,16 +1138,20 @@ fn every_memory_form_matches_kwemu() {
                 let kwemu = after.kwemu - stats.kwemu;
                 assert!(!TRANSLATES || kwemu == 0 || crosses || code, "{}", name());
                 native += u64::from(kwemu == 0 && seen.kind == KIND_SYSCALL);
+                if word.conditional && seen.kind == KIND_SYSCALL {
+                    exclusives[usize::from(monitor == (target, size))] += 1;
+                }
                 faults += u64::from(seen.kind == KIND_FAULT);
                 runs += 1;
             }
         }
         println!(
-            "{runs} 回、機械語で終えた {native}、フォールト {faults}、{:?}",
+            "{runs} 回、機械語で終えた {native}、フォールト {faults}、書けなかった排他と書けた排他 {exclusives:?}、{:?}",
             lab.stats()
         );
         assert_eq!(lab.stats().refused, 0);
         assert!(faults > runs / 10);
+        assert!(exclusives.iter().all(|count| *count > runs / 200));
         assert!(!TRANSLATES || native > runs / 3);
         lab.finish();
     });
@@ -1569,6 +1914,12 @@ fn sequences_of_accesses_match_kwemu() {
                         let page = [8, 9, 16, 17][random.below(4) as usize];
                         let region = REGIONS[random.below(3) as usize];
                         let offset = u64::from(256 + random.below(3500));
+                        // 排他と LSE のために、揃った番地も作る
+                        let offset = if random.below(4) == 0 {
+                            offset
+                        } else {
+                            offset & !15
+                        };
                         set_register(&mut regs, *base, region + 4096 * page + offset);
                     }
                     let words: Vec<_> = (0..LENGTH)
@@ -1592,7 +1943,7 @@ fn sequences_of_accesses_match_kwemu() {
                 regs[PC as usize..PC as usize + 8].copy_from_slice(&pc.to_le_bytes());
                 for budget in [100, 1 + u64::from(random.below(LENGTH as u32))] {
                     let stats = lab.stats();
-                    compare_from(lab, &regs, budget, &before, &|| {
+                    compare_from(lab, &regs, CLOSED, budget, &before, &|| {
                         format!("{words:08x?} {budget}")
                     });
                     native += lab.stats().translated - stats.translated;

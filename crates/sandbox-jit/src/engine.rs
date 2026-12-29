@@ -31,6 +31,13 @@
 //! 決まっておらず (`kw_emu.h`)、JIT の有無で変わりうる。まだ変換していない所は、今のメモリと比べてから動かすため、
 //! 書いたとおりに動く ([`Engine::read`])。
 //!
+//! # 排他モニタ
+//!
+//! モニタは 1 つだけで、`kw_cpu` の中の kwemu の物を使う ([`crate::contract::MONITOR_ADDRESS`])。レジスタと同じく、
+//! 機械語に入る前に読み、出た後に書き戻す。そのため、LDXR から STXR までの間に、どの命令を kwemu に任せても、
+//! フォールト、割り込み、命令数の上限で戻っても、タスクを切り替えても、kwemu だけで動かしたときと同じ状態が続く。
+//! 例外からの復帰と `kw_set_pgd` でカーネルが閉じたことも、そのまま見える。
+//!
 //! # 出来事
 //!
 //! SVC の他の出来事 (命令数の上限、割り込み、フォールトなど) は、どれも kwemu に作らせる。命令数の上限と割り込みでは、
@@ -43,6 +50,7 @@ use crate::block::{ExitReason, MAX_INSNS, Translation};
 use crate::blocks::{Block, Blocks, Code, Limits, Metered};
 use crate::code::{CodeArea, Unplaced};
 use crate::contract::*;
+use crate::features::Features;
 use crate::guest::{Guest, Words, untag};
 use crate::insn::Insn;
 use crate::lend::{Extent, stretch, translatable};
@@ -59,6 +67,8 @@ pub struct Engine {
     tlb: Tlb,
     /// 何回目の実行から変換するか。1 以上
     translate_from: u32,
+    /// ゲストで有効な拡張。最初に動かす前に決め、その後は変えない
+    pub features: Features,
     /// 変換した結果を、検証器に渡す前に壊す
     #[cfg(test)]
     pub(crate) sabotage: Option<fn(&mut Translation)>,
@@ -150,6 +160,7 @@ impl Engine {
             versions: Versions::new(limits.versions),
             tlb: Tlb::default(),
             translate_from: settings.translate_from.clamp(1, u16::MAX.into()),
+            features: Features::NONE,
             #[cfg(test)]
             sabotage: None,
         })
@@ -294,7 +305,14 @@ impl Engine {
                 let reaches_code = |target| self.tlb.reaches_code(guest, target);
                 let registers = guest.registers();
                 let words = words.as_slice();
-                let stretch = stretch(run.pc, words, extent, &registers, reaches_code);
+                let stretch = stretch(
+                    run.pc,
+                    words,
+                    self.features,
+                    extent,
+                    &registers,
+                    reaches_code,
+                );
                 if stretch.changes_code {
                     // kwemu が動く間はここに戻らないため、先に戻しておく
                     self.doubt();
@@ -313,7 +331,7 @@ impl Engine {
             return false;
         };
         let state = self.area.state();
-        let insn = translatable(words.as_slice()[0]);
+        let insn = translatable(words.as_slice()[0], self.features);
         let target = insn.and_then(|insn| target(&state.registers, run.pc, &insn));
         target.is_some_and(|target| self.tlb.fill(state, guest, target))
     }
@@ -341,6 +359,8 @@ impl Engine {
         guest.set_regs(PC, run.pc);
         guest.set_nzcv(host::unpack_flags(state.flags));
         guest.set_regs(THREAD_POINTER, state.thread_pointer);
+        guest.set_cpu(MONITOR_ADDRESS, state.monitor_address);
+        guest.set_monitor_size(state.monitor_size as u32);
     }
 
     fn load(&mut self, guest: &Guest, run: &mut Run) {
@@ -352,6 +372,9 @@ impl Engine {
         state.registers = guest.registers();
         state.flags = host::pack_flags(guest.nzcv());
         state.thread_pointer = guest.regs(THREAD_POINTER);
+        // 前に戻った後に、カーネルか kwemu が変えているかもしれない
+        state.monitor_address = guest.cpu(MONITOR_ADDRESS);
+        state.monitor_size = guest.monitor_size().into();
     }
 
     fn plan(&mut self, guest: &Guest, run: &Run) -> Plan {
@@ -369,7 +392,7 @@ impl Engine {
         let Some(words) = words else {
             return Plan::Kwemu(None, Extent::Cold);
         };
-        if translatable(words.as_slice()[0]).is_none() {
+        if translatable(words.as_slice()[0], self.features).is_none() {
             return Plan::Kwemu(Some(words), Extent::Untranslated);
         }
         if self.blocks.count(run.pc) < self.translate_from {
@@ -416,7 +439,7 @@ impl Engine {
     fn translate(&mut self, words: &[u32], version: u16, run: &Run) -> Plan {
         let mut insns = Vec::with_capacity(MAX_INSNS);
         for word in words {
-            let Some(insn) = translatable(*word) else {
+            let Some(insn) = translatable(*word, self.features) else {
                 break;
             };
             insns.push(insn);
@@ -451,7 +474,10 @@ impl Engine {
 
     /// `whole` のブロックの、1 命令ごとに引く版を作る。`words` は、そのブロックの命令。
     fn translate_metered(&mut self, whole: u32, words: &[u32], run: &Run) -> Plan {
-        let insns: Vec<_> = words.iter().map_while(|word| translatable(*word)).collect();
+        let insns: Vec<_> = words
+            .iter()
+            .map_while(|word| translatable(*word, self.features))
+            .collect();
         let translation = self.make(run.pc, &insns, true);
         if !self.blocks.has_room(translation.sites.len()) {
             return self.reset();

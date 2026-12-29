@@ -73,7 +73,10 @@ enum Use {
 
 fn flags_use(insn: &Insn) -> Use {
     match insn {
-        Insn::Nop | Insn::Address { .. } | Insn::ReadSystem { rt: Reg::Zr, .. } => Use::Kept,
+        Insn::Nop
+        | Insn::Address { .. }
+        | Insn::ClearExclusive
+        | Insn::ReadSystem { rt: Reg::Zr, .. } => Use::Kept,
         Insn::BranchIf { .. } => Use::Read,
         Insn::ReadSystem { value, .. } => match value {
             SystemValue::Register(SystemRegister::Flags) => Use::Read,
