@@ -355,23 +355,32 @@ const ROUNDS: u64 = if cfg!(debug_assertions) { 2000 } else { 20_000 };
 /// 命令、レジスタ、ページテーブル、割り込み、カーネルの書き込みを乱数で選び、最後まで一致するか。
 #[test]
 fn random_kernels_and_guests_match_kwemu() {
-    check(|lab| {
-        let mut translated = 0;
-        let kinds = Cell::new([0_u64; 7]);
-        for seed in 1..=ROUNDS {
-            translated += lab.compare(&format!("種 {seed}"), |lab, jit| {
-                let all = random(lab, jit, seed);
-                let mut counts = kinds.get();
-                all.iter().for_each(|seen| counts[seen.kind as usize] += 1);
-                kinds.set(counts);
-                all
-            });
-        }
-        println!("機械語の命令 {translated}、出来事 {:?}", kinds.get());
-        assert!(!TRANSLATES || translated > 20 * ROUNDS);
-        assert!(kinds.get().iter().all(|count| *count > 100));
-        lab.finish();
-    });
+    check(random_kernels_and_guests);
+}
+
+/// 既定の設定では、変換できる命令も、始めの数回は kwemu がまとめて動かす。
+#[test]
+fn random_kernels_and_guests_match_kwemu_by_default() {
+    let exit = boot(JitSettings::default(), random_kernels_and_guests);
+    assert_eq!(exit, Exit::Halt(Halt::Halt));
+}
+
+fn random_kernels_and_guests(lab: &Lab) {
+    let mut translated = 0;
+    let kinds = Cell::new([0_u64; 7]);
+    for seed in 1..=ROUNDS {
+        translated += lab.compare(&format!("種 {seed}"), |lab, jit| {
+            let all = random(lab, jit, seed);
+            let mut counts = kinds.get();
+            all.iter().for_each(|seen| counts[seen.kind as usize] += 1);
+            kinds.set(counts);
+            all
+        });
+    }
+    println!("機械語の命令 {translated}、出来事 {:?}", kinds.get());
+    assert!(!TRANSLATES || translated > 20 * ROUNDS);
+    assert!(kinds.get().iter().all(|count| *count > 100));
+    lab.finish();
 }
 
 fn random(lab: &Lab, jit: bool, seed: u64) -> Vec<Seen> {
@@ -912,34 +921,340 @@ fn rewritten_code_matches_kwemu() {
     });
 }
 
+/// 別のページのブロックに、連結とジャンプキャッシュで進めるようにしてから、行き先を変える。変え方を 2 つずつ続け、
+/// つなぎ直した物も外れるかを見る。
+#[test]
+fn links_follow_every_change() {
+    const TARGET: u64 = LOW + 4096;
+    const ALIAS: u64 = LOW + 5 * 4096;
+    const VALUE: u64 = 0xd280_0000; // movz x0, #0
+    /// 値と、変えた後に x0 に入る値を受け取り、その値で動くか、フォールトするようにする
+    type Change = fn(&Lab, bool, u64);
+    fn written(lab: &Lab, value: u64) {
+        lab.code(1, 0, &[(VALUE | value << 5) as u32]);
+    }
+    /// ゲストが `address` に書くか、IC IVAU をする
+    fn guest(lab: &Lab, jit: bool, entry: u64, address: u64, value: u64) {
+        lab.set_pc(0, LOW + 4 * entry);
+        lab.put(lab.regs(0) + 8 * 3, VALUE | value << 5);
+        lab.put(lab.regs(0) + 8 * 4, address);
+        assert_eq!(lab.run(jit, 0, 100).kind, KIND_SYSCALL);
+    }
+    fn moved(lab: &Lab, value: u64, flags: u64) {
+        // 2 ページの間を行き来する
+        let page = CODE + 1 + value % 2;
+        lab.code(1 + value % 2, 0, &[(VALUE | value << 5) as u32]);
+        lab.map(0, 1, lab.entry(page, flags));
+        lab.map(1, 1, lab.entry(page, flags));
+    }
+    fn range(lab: &Lab, start: u64, end: u64) {
+        // SAFETY: タスクの中で呼ばれる
+        unsafe { w2c_kernel_kw_flush_tlb_range(lab.kernel, lab.cpu, start, end) };
+    }
+    const CHANGES: [(&str, Change); 16] = [
+        ("書いて全体", |lab, _, value| {
+            moved(lab, value, ALL);
+            lab.flush();
+        }),
+        ("書いて範囲", |lab, _, value| {
+            moved(lab, value, ALL);
+            lab.flush_page(TARGET);
+        }),
+        ("広い範囲", |lab, _, value| {
+            moved(lab, value, ALL);
+            range(lab, 0, u64::MAX);
+        }),
+        ("ページの一部の範囲", |lab, _, value| {
+            moved(lab, value, ALL);
+            range(lab, TARGET + 4095, TARGET + 4096);
+        }),
+        ("同じ根に入る", |lab, _, value| {
+            moved(lab, value, ALL);
+            lab.enter(0);
+        }),
+        ("別の根に入る", |lab, _, value| {
+            moved(lab, value, ALL);
+            lab.enter(1);
+        }),
+        ("実行の権限を外す", |lab, _, value| {
+            moved(lab, value, ALL ^ PTE_EXECUTE);
+            lab.flush_page(TARGET);
+        }),
+        ("アクセス済みを外す", |lab, _, value| {
+            moved(lab, value, ALL ^ PTE_ACCESSED);
+            lab.flush();
+        }),
+        ("項目を消す", |lab, _, value| {
+            moved(lab, value, 0);
+            lab.flush_page(TARGET);
+        }),
+        ("ゲストが書く", |lab, jit, value| {
+            moved(lab, value + 1, ALL);
+            lab.flush();
+            guest(lab, jit, 32, TARGET, value);
+        }),
+        ("ゲストが別名から書く", |lab, jit, value| {
+            moved(lab, 0, ALL);
+            lab.flush();
+            guest(lab, jit, 32, ALIAS, value);
+        }),
+        (
+            "ゲストが、つないだ後に書く",
+            |lab, jit, value| {
+                moved(lab, value + 1, ALL);
+                lab.flush();
+                for _ in 0..3 {
+                    through(lab, jit, 0);
+                }
+                guest(lab, jit, 32, TARGET, value);
+            },
+        ),
+        ("IC IVAU", |lab, jit, value| {
+            moved(lab, 0, ALL);
+            lab.flush();
+            for _ in 0..3 {
+                through(lab, jit, 16);
+            }
+            written(lab, value);
+            guest(lab, jit, 48, TARGET, 0);
+        }),
+        ("別名の IC IVAU", |lab, jit, value| {
+            moved(lab, 0, ALL);
+            lab.flush();
+            for _ in 0..3 {
+                through(lab, jit, 0);
+            }
+            written(lab, value);
+            guest(lab, jit, 48, ALIAS, 0);
+        }),
+        ("分岐の側を書き換える", |lab, _, value| {
+            moved(lab, 0, ALL);
+            lab.code(3, 0, &[(VALUE | value << 5) as u32, SVC]);
+            lab.code(0, 1, &[b(3 * 1024 - 1)]);
+            lab.put(lab.regs(0) + 8 * 2, LOW + 3 * 4096);
+            range(lab, LOW, LOW + 4 * 4096);
+        }),
+        ("何もしない", |_, _, _| {}),
+    ];
+    /// `entry` から、別のページを通って動かす。0 は直接の、16 は間接の分岐
+    fn through(lab: &Lab, jit: bool, entry: u64) -> Seen {
+        lab.set_pc(0, LOW + 4 * entry);
+        lab.run(jit, 0, 100)
+    }
+    check(|lab| {
+        for steps in sequences(CHANGES.len(), 2) {
+            let names: Vec<_> = steps.iter().map(|step| CHANGES[*step].0).collect();
+            let entered = Cell::new(0);
+            lab.compare(&format!("{names:?}"), |lab, jit| {
+                lab.code(0, 0, &[NOP, b(1023)]);
+                lab.code(0, 16, &[NOP, 0xd61f_0040]); // br x2
+                lab.code(0, 32, &[0xb900_0083, SVC]); // str w3, [x4]
+                lab.code(0, 48, &[0xd50b_7524, SVC]); // ic ivau, x4
+                for page in 1..3 {
+                    lab.code(page, 0, &[(VALUE | 7 << 5) as u32, SVC]);
+                }
+                lab.put(lab.regs(0) + 8 * 2, TARGET);
+                lab.flush();
+                let mut all = Vec::new();
+                let mut check = |expected: Option<u64>| {
+                    for round in 0..3 {
+                        for entry in [0, 16] {
+                            let before = lab.stats();
+                            let seen = through(lab, jit, entry);
+                            let after = lab.stats();
+                            if let Some(value) = expected {
+                                let ran = seen.kind == KIND_SYSCALL && seen.regs[0] == value;
+                                assert!(ran || seen.kind == KIND_FAULT, "{names:?}: {seen:x?}");
+                            }
+                            if jit && TRANSLATES && seen.kind == KIND_SYSCALL && round == 2 {
+                                // 別のページまで、1 度入るだけで進む
+                                assert_eq!(after.entered - before.entered, 1, "{names:?}");
+                                assert_eq!(after.kwemu, before.kwemu);
+                                entered.set(entered.get() + 1);
+                            }
+                            all.push(seen);
+                        }
+                    }
+                };
+                check(Some(7));
+                // 分岐を書き換えた後は、変えたページを通らない
+                let mut branched = None;
+                for (value, step) in (100..).zip(&steps) {
+                    CHANGES[*step].1(lab, jit, value);
+                    let nothing = *step == CHANGES.len() - 1;
+                    if CHANGES[*step].0 == "分岐の側を書き換える" {
+                        branched = Some(value);
+                    }
+                    check((!nothing).then_some(branched.unwrap_or(value)));
+                }
+                all
+            });
+            assert!(!TRANSLATES || entered.get() >= 2, "{names:?}");
+        }
+        assert!(!TRANSLATES || lab.stats().linked > 500);
+        lab.finish();
+    });
+}
+
+/// どの種類の書き込みも、変換したコードに届けば、古い機械語を残さない。
+#[test]
+fn every_store_replaces_translated_code() {
+    const TARGET: u64 = LOW + 4096;
+    const PAIR: u64 = 0xd400_0001_d280_00e0; // movz x0, #7; svc
+    let stores: [(&str, i64, &[u32]); 26] = [
+        ("str w3, [x4]", 0, &[0xb900_0083]),
+        ("str x3, [x4]", 0, &[0xf900_0083]),
+        ("strb w3, [x4]", 0, &[0x3900_0083]),
+        ("strh w3, [x4, #2]!", -2, &[0x7800_2c83]),
+        ("str x3, [x4], #8", 0, &[0xf800_8483]),
+        ("sttr x3, [x4]", 0, &[0xf800_0883]),
+        ("str x3, [x4, x5]", -16, &[0xf825_6883]),
+        ("stp x3, x10, [x4]", 0, &[0xa900_2883]),
+        ("stp x10, x3, [x4]", -8, &[0xa900_0c8a]),
+        ("stnp x3, x10, [x4]", 0, &[0xa800_2883]),
+        ("str q0, [x4]", 0, &[0x3d80_0080]),
+        ("stp q0, q1, [x4]", -16, &[0xad00_0480]),
+        ("stlr x3, [x4]", 0, &[0xc89f_fc83]),
+        ("dc zva, x4", 32, &[0xd50b_7424]),
+        // ページをまたぐ。前のページは分岐の側
+        ("str x3, [x4] (またぐ)", -4, &[0xf900_0083]),
+        ("stp q0, q1, [x4] (またぐ)", -20, &[0xad00_0480]),
+        ("ldxr, stxr", 0, &[0xc85f_7c8c, 0xc80e_7c83]),
+        ("ldxp, stlxp", 0, &[0xc87f_348c, 0xc82e_a883]),
+        ("st1 {v0.16b}, [x4]", 0, &[0x4c00_7080]),
+        ("st1 {v0.16b-v3.16b}, [x4], #64", -48, &[0x4c9f_2080]),
+        ("st4 {v0.4s-v3.4s}, [x4]", 0, &[0x4c00_0880]),
+        ("st1 {v0.s}[1], [x4]", 0, &[0x0d00_9080]),
+        ("swp x3, x12, [x4]", 0, &[0xf823_808c]),
+        ("ldset w3, w12, [x4]", 0, &[0xb823_308c]),
+        ("cas x12, x3, [x4]", 0, &[0xc8ac_7c83]),
+        // 書く番地が、任せる途中で決まる
+        (
+            "mrs、add、st1",
+            -16,
+            &[UNTRANSLATED, 0x9100_4084, 0x4c00_7080],
+        ),
+    ];
+    for settings in [JitSettings::FIRST_RUN, JitSettings::default()] {
+        STORES.set(stores.to_vec());
+        let exit = boot(settings, |lab| {
+            for (name, offset, words) in STORES.take() {
+                for alias in [0, 4 * 4096] {
+                    lab.compare(&format!("{name} {alias:#x}"), |lab, jit| {
+                        lab.code(0, 0, &[NOP, b(1023)]);
+                        lab.code(0, 16, words);
+                        lab.code(0, 16 + words.len() as u64, &[SVC]);
+                        lab.code(1, 0, &[0xd280_0020, SVC, 0xd280_0040, SVC]);
+                        let regs = lab.regs(0);
+                        for (register, value) in [
+                            (3, PAIR),
+                            (10, PAIR),
+                            (4, (TARGET + alias).wrapping_add_signed(offset)),
+                            (5, 16),
+                            (12, 0xd400_0001_d280_0020), // 前の内容
+                        ] {
+                            lab.put(regs + 8 * register, value);
+                        }
+                        for at in 0..8 {
+                            lab.put(regs + VECTORS + 8 * at, PAIR);
+                        }
+                        lab.flush();
+                        let run = |pc| {
+                            lab.set_pc(0, pc);
+                            lab.run(jit, 0, 100)
+                        };
+                        let mut all: Vec<_> = (0..6).map(|_| run(LOW)).collect();
+                        assert_eq!((all[5].kind, all[5].regs[0]), (KIND_SYSCALL, 1));
+                        all.push(run(LOW + 64));
+                        for pc in [LOW, TARGET, TARGET + 4 * 4096, LOW] {
+                            all.push(run(pc));
+                        }
+                        all
+                    });
+                }
+            }
+            assert!(!TRANSLATES || lab.stats().linked > 40);
+            lab.finish();
+        });
+        assert_eq!(exit, Exit::Halt(Halt::Halt));
+    }
+}
+
+thread_local! {
+    /// [`every_store_replaces_translated_code`] の、名前、書く番地とコードの差、命令
+    static STORES: Cell<Vec<(&'static str, i64, &'static [u32])>> = const { Cell::new(Vec::new()) };
+}
+
 /// 今の項目では読めない所を kwemu が動かし続け、別のページへ進む。そこも、機械語で書き換えた後に古いままにならない。
 #[test]
 fn pages_reached_through_stale_entries_match_kwemu() {
     check(|lab| {
         for removed in [PTE_EXECUTE, PTE_VALID] {
+            for forgotten in [false, true] {
+                lab.compare(&format!("{removed:#x} {forgotten}"), |lab, jit| {
+                    let target = LOW + 2 * 4096 + 4;
+                    lab.code(0, 0, &[0xb900_0083, SVC]); // str w3, [x4]
+                    lab.code(1, 0, &[UNTRANSLATED, b(1023)]);
+                    lab.code(2, 0, &[UNTRANSLATED, UNTRANSLATED + 1, 0]);
+                    lab.flush();
+                    let run = |pc, budget| {
+                        lab.set_pc(0, pc);
+                        lab.put(lab.regs(0) + 8 * 3, u64::from(UNTRANSLATED + 7));
+                        lab.put(lab.regs(0) + 8 * 4, target);
+                        lab.run(jit, 0, budget)
+                    };
+                    // 書き込み用の表に入れてから、kwemu に項目を覚えさせ、フラッシュせずに外す
+                    let mut all = vec![run(LOW, 100)];
+                    lab.code(2, 1, &[UNTRANSLATED + 1]);
+                    all.push(run(LOW + 4096, 1));
+                    lab.map(0, 1, lab.entry(CODE + 1, ALL ^ removed));
+                    if forgotten {
+                        lab.flush_page(LAST); // JIT だけが、前の項目を忘れる
+                    }
+                    for pc in [LOW + 4096, LOW, LOW + 2 * 4096] {
+                        all.push(run(pc, 100));
+                    }
+                    all
+                });
+            }
+        }
+        lab.finish();
+    });
+}
+
+/// 今の項目では読めない所を kwemu が動かし、つないであるコードを書き換える。何を書いたかは、JIT には分からない。
+#[test]
+fn stores_from_unreadable_pages_replace_translated_code() {
+    const TARGET: u64 = LOW + 2 * 4096;
+    check(|lab| {
+        for removed in [PTE_EXECUTE, PTE_VALID] {
             lab.compare(&format!("{removed:#x}"), |lab, jit| {
-                let target = LOW + 2 * 4096 + 4;
-                lab.code(0, 0, &[0xb900_0083, SVC]); // str w3, [x4]
-                lab.code(1, 0, &[UNTRANSLATED, b(1023)]);
-                lab.code(2, 0, &[UNTRANSLATED, UNTRANSLATED + 1, 0]);
+                lab.code(0, 0, &[NOP, b(2047)]);
+                lab.code(1, 0, &[UNTRANSLATED, 0xb900_0083, SVC]); // str w3, [x4]
+                lab.code(2, 0, &[0xd280_0020, SVC]); // movz x0, #1
+                lab.put(lab.regs(0) + 8 * 3, 0xd280_0040); // movz x0, #2
+                lab.put(lab.regs(0) + 8 * 4, TARGET);
                 lab.flush();
                 let run = |pc, budget| {
                     lab.set_pc(0, pc);
-                    lab.put(lab.regs(0) + 8 * 3, u64::from(UNTRANSLATED + 7));
-                    lab.put(lab.regs(0) + 8 * 4, target);
                     lab.run(jit, 0, budget)
                 };
-                // 書き込み用の表に入れてから、kwemu に項目を覚えさせ、フラッシュせずに外す
-                let mut all = vec![run(LOW, 100)];
-                lab.code(2, 1, &[UNTRANSLATED + 1]);
-                all.push(run(LOW + 4096, 1));
+                // kwemu に項目を覚えさせ、フラッシュせずに外す。JIT だけが、前の項目を忘れる
+                let mut all = vec![run(LOW + 4096, 1)];
                 lab.map(0, 1, lab.entry(CODE + 1, ALL ^ removed));
-                for pc in [LOW + 4096, LOW, LOW + 2 * 4096] {
+                lab.flush_page(LAST);
+                all.extend((0..3).map(|_| run(LOW, 100)));
+                assert_eq!(all[3].regs[0], 1);
+                all.push(run(LOW + 4096, 100));
+                assert_eq!(all[4].kind, KIND_SYSCALL);
+                for pc in [LOW, TARGET, LOW] {
                     all.push(run(pc, 100));
+                    assert_eq!(all.last().unwrap().regs[0], 2);
                 }
                 all
             });
         }
+        assert!(!TRANSLATES || lab.stats().linked > 0);
         lab.finish();
     });
 }
@@ -1191,6 +1506,8 @@ fn stale_entries_are_left_to_kwemu() {
                 lab.set_pc(0, LOW);
                 let first = lab.run(jit, 0, 640);
                 lab.map(0, 0, lab.entry(CODE, ALL ^ removed));
+                // JIT だけが、前の項目を忘れる
+                lab.flush_page(LAST);
                 let before = lab.stats();
                 let second = lab.run(jit, 0, 6400);
                 assert_eq!((first.kind, second.kind), (KIND_BUDGET, KIND_BUDGET));

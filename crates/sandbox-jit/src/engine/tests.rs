@@ -2,10 +2,16 @@
 //! `jit/differential.rs` にある。
 
 use std::cell::RefCell;
-use std::thread;
+use std::io::Write;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
+use std::{io, process, thread};
 
 use super::*;
 use crate::block::{Site, Stub, StubRef};
+use crate::lend::decoded;
+use crate::state;
 use crate::x86::asm::Assembler;
 use crate::x86::registers::{ARGUMENT, BUDGET as BUDGET_REGISTER};
 use crate::x86::{AluOp, Cond, Inst, Width};
@@ -40,6 +46,21 @@ struct End {
     pc: u64,
     left: u64,
     retired: u64,
+}
+
+/// 壊れると終わらないテストを、1 分で止める。スレッドは外から止められないため、プロセスごと終える。
+fn ends<T>(test: impl FnOnce() -> T) -> T {
+    let (sender, receiver) = mpsc::channel::<()>();
+    let name = thread::current().name().unwrap_or_default().to_owned();
+    thread::spawn(move || {
+        if receiver.recv_timeout(Duration::from_secs(60)) == Err(RecvTimeoutError::Timeout) {
+            let _ = writeln!(io::stderr(), "{name} が終わらない");
+            process::abort();
+        }
+    });
+    let result = test();
+    drop(sender);
+    result
 }
 
 impl Machine {
@@ -79,6 +100,12 @@ impl Machine {
         }
     }
 
+    /// カーネルが書き換え、フラッシュする。
+    fn rewrite(&mut self, index: usize, words: &[u32]) {
+        self.code(index, words);
+        self.engine.flush(Flush::All);
+    }
+
     fn guest(&self) -> Guest {
         let mut memory = self.memory.borrow_mut();
         // SAFETY: 大きさは変えない。動かす間は、この Guest だけを通して触る
@@ -102,7 +129,7 @@ impl Machine {
             if word == 0 {
                 return guest.set_event(3);
             }
-            let offset = match decode(word, FEATURES) {
+            let offset = match decoded(word) {
                 Some(Insn::Branch { offset, .. }) => offset,
                 _ => 4,
             };
@@ -151,6 +178,8 @@ impl Machine {
             translated: after.translated - before.translated,
             kwemu: after.kwemu - before.kwemu,
             refused: after.refused - before.refused,
+            entered: after.entered - before.entered,
+            linked: after.linked - before.linked,
         };
         assert_eq!(stats.translated + stats.kwemu, end.retired);
         (end, stats)
@@ -180,13 +209,13 @@ fn the_budget_ends_at_any_instruction() {
         assert_eq!((stats.kwemu, stats.refused), (0, 0), "{budget}");
     }
     // 自分だけに戻る輪は、1 度入れば尽きるまで回る
-    machine.code(0, &[NOP, NOP, b(-2)]);
+    machine.rewrite(0, &[NOP, NOP, b(-2)]);
     for budget in [1, 2, 3, 100, 100_001] {
         let pc = PC0 + 4 * (budget % 3);
         assert_eq!(machine.run(PC0, budget), end(KIND_BUDGET, pc, 0, budget));
     }
     // 大きすぎて符号付きに収まらない数でも、終わりまで正しく数える
-    machine.code(0, &[NOP, SVC]);
+    machine.rewrite(0, &[NOP, SVC]);
     let expected = end(KIND_SYSCALL, PC0 + 8, u64::MAX - 2, 2);
     assert_eq!(machine.run(PC0, u64::MAX), expected);
 }
@@ -236,31 +265,18 @@ fn false_budgets_are_survived() {
     }
 }
 
-/// kwemu に任せるのは、変換できない命令だけ。
-#[test]
-fn stretches_end_where_translated_code_can_run() {
-    const CBZ: u32 = 0xb400_0040;
-    assert_eq!(stretch(&[UNTRANSLATED, UNTRANSLATED, NOP], false), 2);
-    assert_eq!(stretch(&[UNTRANSLATED, UNTRANSLATED, NOP], true), 3);
-    assert_eq!(stretch(&[UNTRANSLATED, CBZ, UNTRANSLATED], false), 1);
-    assert_eq!(stretch(&[UNTRANSLATED, CBZ, UNTRANSLATED], true), 2);
-    assert_eq!(stretch(&[NOP, b(1), UNTRANSLATED], true), 2);
-    assert_eq!(stretch(&[NOP], false), 1);
-    assert_eq!(stretch(&[UNTRANSLATED; 64], false), 64);
-}
-
-/// 内容が変われば、フラッシュがなくても新しい物が動く。元に戻れば、前の物を使う。
+/// 内容が変われば、フラッシュの後は新しい物が動く。元に戻れば、前の物を使う。
 #[test]
 fn changed_code_is_translated_again() {
     let mut machine = Machine::new(1, Limits::DEFAULT);
     machine.code(0, &[NOP, NOP, SVC]);
     assert_eq!(machine.run(PC0, 9), end(KIND_SYSCALL, PC0 + 12, 6, 3));
-    machine.code(1, &[SVC]);
+    machine.rewrite(1, &[SVC]);
     assert_eq!(machine.run(PC0, 9), end(KIND_SYSCALL, PC0 + 8, 7, 2));
-    machine.code(1, &[0]);
+    machine.rewrite(1, &[0]);
     assert_eq!(machine.run(PC0, 9), end(3, PC0 + 4, 8, 1));
     let used = machine.engine.area.next();
-    machine.code(1, &[NOP]);
+    machine.rewrite(1, &[NOP]);
     assert_eq!(machine.run(PC0, 9), end(KIND_SYSCALL, PC0 + 12, 6, 3));
     assert_eq!(machine.engine.area.next(), used);
 }
@@ -271,7 +287,7 @@ fn many_addresses_fit_in_bounded_memory() {
     const PAGES: u64 = 32;
     let limits = Limits {
         blocks: 1000,
-        words: 3000,
+        versions: 20,
         sites: 500,
         sets: 64,
         counters: 64,
@@ -313,8 +329,8 @@ fn a_full_code_area_starts_over() {
     machine.run(PC0, 6);
     machine.engine.area.skip_links(crate::code::LINKS - 1);
     // 1 命令ごとに引く版が入らない所と、新しいブロックが入らない所
-    machine.code(0, &[NOP, NOP, b(2)]);
-    machine.code(4, &[SVC]);
+    machine.rewrite(0, &[NOP, NOP, b(2)]);
+    machine.rewrite(4, &[SVC]);
     let (end, stats) = machine.counted(PC0, 2);
     assert_eq!((end.pc, end.left), (PC0 + 8, 0));
     assert_eq!((stats.kwemu, stats.refused), (0, 0));
@@ -337,7 +353,7 @@ fn refused_blocks_run_in_kwemu() {
     // 内容が変われば、変換し直す
     machine.engine.sabotage = None;
     assert_eq!(machine.counted(PC0, 9).1.translated, 0);
-    machine.code(1, &[b(1)]);
+    machine.rewrite(1, &[b(1)]);
     assert_eq!(machine.counted(PC0, 9).1.translated, 3);
     // 1 命令ごとに引く版だけが通らない
     machine.engine.sabotage = Some(|translation| {
@@ -345,8 +361,8 @@ fn refused_blocks_run_in_kwemu() {
             translation.code.push(0);
         }
     });
-    machine.code(1, &[NOP]);
-    machine.code(3, &[NOP, NOP, SVC]);
+    machine.rewrite(1, &[NOP]);
+    machine.rewrite(3, &[NOP, NOP, SVC]);
     let pc = PC0 + 12;
     assert_eq!(machine.counted(pc, 9).1.translated, 3);
     for refused in [1, 0, 0] {
@@ -479,7 +495,7 @@ fn repeated_misses_still_progress() {
     machine.engine.sabotage = Some(|t| *t = leaving(t.insns, t.metered, 0, Stub::Miss));
     machine.code(0, &[LOAD, LOAD, LOAD, b(-3)]);
     machine.put(REGS + 8 * 8, PC0);
-    let (actual, stats) = machine.counted(PC0, 50);
+    let (actual, stats) = ends(|| machine.counted(PC0, 50));
     assert_eq!(actual, end(KIND_BUDGET, PC0 + 4 * (50 % 4), 0, 50));
     assert_eq!((stats.translated, stats.kwemu, stats.refused), (0, 50, 0));
 }
@@ -584,14 +600,14 @@ fn translating_fits_in_a_small_stack() {
             0xd50b_7429,
         ];
         for word in long {
-            machine.code(0, &[word; 64]);
+            machine.rewrite(0, &[word; 64]);
             machine.run(PC0, 64);
             machine.run(PC0, 63);
         }
         for (word, long) in words.iter_mut().zip(long.iter().cycle()).take(63) {
             *word = *long;
         }
-        machine.code(0, &words);
+        machine.rewrite(0, &words);
         machine.run(PC0, 200);
         assert_eq!(machine.stats.get().refused, 0);
     });
@@ -600,3 +616,352 @@ fn translating_fits_in_a_small_stack() {
 
 /// 溢れると、テストのプロセスごと終わる。スレッド自体が使う分も入る
 const STACK: usize = 48 << 10;
+
+/// X0 を `value` にする MOVZ
+const fn movz(value: u32) -> u32 {
+    0xd280_0000 | value << 5
+}
+/// BR X1
+const BR: u32 = 0xd61f_0020;
+
+impl Machine {
+    fn x0(&self) -> u64 {
+        self.guest().regs(0)
+    }
+
+    /// 仮想ページ `at` に、`page` 番目のページを置く。
+    fn map(&self, at: u64, page: u64, flags: u64) {
+        let entry = (PAGES + 4096 * page) >> 12 << 10 | flags;
+        self.put(TABLES + 12288 + 8 * at, entry);
+    }
+
+    /// 表どうしが食い違っていないか。
+    fn assert_consistent(&mut self) {
+        let guest = self.guest();
+        let Engine {
+            area,
+            blocks,
+            versions,
+            tlb,
+            ..
+        } = &mut self.engine;
+        let whole: Vec<_> = blocks.whole().collect();
+        let leads = |pc, version, code| {
+            let found = whole.contains(&(pc, version, code));
+            assert!(found, "{pc:#x} の版 {version} のブロックではない");
+        };
+        let state = area.state();
+        for (index, epoch) in state.epochs.iter().enumerate() {
+            if *epoch == 0 {
+                continue;
+            }
+            assert_eq!(epoch << 16, 0);
+            let number = (epoch >> 48) as u16;
+            let page = versions.page_of(number);
+            assert_eq!(state::epoch_entry(page), index);
+            // フラッシュしない変更はしないため、今の項目と同じ
+            let linear = guest.code_page(page << 12).expect("実行できる");
+            assert!(tlb.is_executed(linear), "印のないページが分かっている");
+            assert!(versions.knows_any());
+        }
+        for entry in state.jump_cache.iter().filter(|entry| entry.code != 0) {
+            leads(
+                entry.tag & ((1 << 48) - 1),
+                (entry.tag >> 48) as u16,
+                entry.code,
+            );
+        }
+        for entry in state
+            .tlb
+            .iter()
+            .flatten()
+            .filter(|entry| entry.write_page != 0)
+        {
+            let linear = entry.write_page - guest.identity().0;
+            assert!(!tlb.is_executed(linear), "実行したページに書ける");
+        }
+        let known: Vec<_> = area
+            .links()
+            .filter(|(_, _, linked)| *linked)
+            .map(|(link, far, _)| (link, far))
+            .collect();
+        for (link, far) in known {
+            if far {
+                let version = versions.known(area.state(), link.pc >> 12);
+                leads(
+                    link.pc,
+                    version.expect("分からないページへの連結"),
+                    link.code,
+                );
+            } else {
+                assert!(
+                    whole
+                        .iter()
+                        .any(|block| (block.0, block.2) == (link.pc, link.code))
+                );
+            }
+        }
+    }
+}
+
+/// 連結とジャンプキャッシュで、機械語のまま進む。前方、後方、別のページへの、直接と間接の分岐がある。
+#[test]
+fn chained_blocks_do_not_return() {
+    let mut machine = Machine::new(3, Limits::DEFAULT);
+    // ページ 0 → 1 (前方) → 1 の中 → 2 (BR) → 0
+    machine.code(0, &[NOP, b(1023)]);
+    machine.code(1024, &[NOP, b(2), SVC, BR]);
+    machine.code(2048, &[NOP, NOP, b(-2050)]);
+    machine.put(REGS + 8, PC0 + 8192);
+    // 始めは 1 つずつ見つけ、次の周に、直接の分岐をつなぐ
+    machine.counted(PC0, 80);
+    for budget in [8, 100, 1001, 1_000_000] {
+        let (end, stats) = machine.counted(PC0, budget);
+        assert_eq!((end.kind, end.left, stats.kwemu), (KIND_BUDGET, 0, 0));
+        // 終わりの 1 ブロックだけは、1 命令ごとに引く版に入り直す
+        assert!(stats.entered <= 2, "{budget}: {stats:?}");
+        machine.assert_consistent();
+    }
+    // 直接の分岐は 3 か所。間接の分岐は、連結の表を使わない
+    let linked = machine.engine.area.links().filter(|link| link.2);
+    assert_eq!(linked.count(), 3);
+    assert_eq!(machine.stats.get().linked, 3);
+}
+
+/// つないだ輪も、命令数がどこで尽きても、その命令で止まる。
+#[test]
+fn chained_loops_end_at_any_instruction() {
+    let mut machine = Machine::new(2, Limits::DEFAULT);
+    machine.code(0, &[NOP, NOP, b(1022)]);
+    machine.code(1024, &[NOP, BR]);
+    machine.put(REGS + 8, PC0);
+    machine.counted(PC0, 100);
+    let order = [0, 1, 2, 1024, 1025];
+    for budget in 0..60 {
+        let (actual, stats) = machine.counted(PC0, budget);
+        let pc = PC0 + 4 * order[budget as usize % 5];
+        assert_eq!(actual, end(KIND_BUDGET, pc, 0, budget));
+        assert_eq!(stats.kwemu, 0);
+        assert!(stats.entered <= 2);
+    }
+}
+
+/// つないだ輪は、別のスレッドの割り込みで止まる。
+#[test]
+fn chained_loops_see_interrupts() {
+    let far = [(0, vec![NOP, b(1023)]), (1024, vec![NOP, b(-1025)])];
+    let near = [(0, vec![NOP, b(9)]), (10, vec![NOP, b(-11)])];
+    let indirect = [(0, vec![NOP, b(9)]), (10, vec![NOP, BR])];
+    for blocks in [far, near, indirect] {
+        let mut machine = Machine::new(2, Limits::DEFAULT);
+        for (index, words) in blocks {
+            machine.code(index, &words);
+        }
+        machine.put(REGS + 8, PC0);
+        machine.counted(PC0, 100);
+        let word = {
+            let mut memory = machine.memory.borrow_mut();
+            memory[INTERRUPT as usize..].as_mut_ptr() as usize
+        };
+        let raise = move |value| {
+            // SAFETY: 揃った 4 バイトで、メモリは動く間、動かない
+            unsafe { AtomicU32::from_ptr(word as *mut u32) }.store(value, Ordering::SeqCst);
+        };
+        let (end, stats) = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(20));
+                raise(1);
+            });
+            ends(|| machine.counted(PC0, 1 << 50))
+        });
+        assert_eq!((end.kind, stats.kwemu), (6, 0));
+        assert!(stats.entered <= 2, "{stats:?}");
+        raise(0);
+        assert_eq!(machine.run(end.pc, 100).left, 0);
+    }
+}
+
+/// 元に戻った内容は、1 ページにつき 1 度戻るだけで、変換し直さずに使える。
+#[test]
+fn contents_come_back_without_translation() {
+    const BLOCKS: u64 = 8;
+    let mut machine = Machine::new(3, Limits::DEFAULT);
+    for page in 1..3_u32 {
+        for block in 0..BLOCKS as usize {
+            machine.code(1024 * page as usize + 16 * block, &[NOP, b(15)]);
+        }
+        let last = 1024 * page as usize + 16 * BLOCKS as usize;
+        machine.code(last, &[movz(page), SVC]);
+    }
+    let mut used = 0;
+    for round in 0..5 {
+        for page in 1..3 {
+            machine.map(0, page, LEAF);
+            machine.engine.flush(Flush::AddressSpace(TABLES));
+            let (end, stats) = machine.counted(PC0, 100);
+            assert_eq!((end.kind, machine.x0()), (KIND_SYSCALL, page));
+            // 3 周目には、全てつながっている
+            assert!(round < 2 || stats.entered == 1, "{round}: {stats:?}");
+            machine.assert_consistent();
+        }
+        assert!(round == 0 || machine.engine.area.next() == used);
+        used = machine.engine.area.next();
+    }
+}
+
+/// カーネルがフラッシュせずに書いても、進み続ける。前の命令が外れた番地ではなく、今の内容で判断しても終わる。
+#[test]
+fn unannounced_changes_still_progress() {
+    let mut machine = Machine::new(3, Limits::DEFAULT);
+    machine.map(1, 1, LEAF);
+    machine.code(0, &[LOAD, SVC]);
+    machine.put(REGS + 8 * 8, PC0 + 4096);
+    machine.run(PC0, 9);
+    // ldr x6, [x9]。TLB にないため、前の機械語は外れる
+    machine.code(0, &[0xf940_0126]);
+    machine.put(REGS + 8 * 8, PC0 + 8192);
+    machine.put(REGS + 8 * 9, PC0 + 4096);
+    let expected = end(KIND_SYSCALL, PC0 + 8, 7, 2);
+    assert_eq!(machine.run(PC0, 9), expected);
+    machine.engine.flush(Flush::All);
+    assert_eq!(machine.run(PC0, 9), expected);
+}
+
+/// 貼り替え、書き換え、一杯になった後の作り直しを乱数で混ぜ、単純なモデルと比べる。1 歩ごとに、表の食い違いも調べる。
+#[test]
+fn random_changes_match_a_model() {
+    const PLACES: u64 = 6;
+    const CONTENTS: u64 = 8;
+    let limits = Limits {
+        blocks: 60,
+        versions: 14,
+        sites: 200,
+        sets: 8,
+        counters: 8,
+    };
+    for limits in [limits, Limits::DEFAULT] {
+        let mut machine = Machine::new(CONTENTS, limits);
+        let mut seed = 0x55_u64;
+        let mut random = move |limit: u64| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (seed >> 33) % limit
+        };
+        let fill = |machine: &Machine, page: u64, value: u64| {
+            let start = 1024 * page as usize;
+            // 値を返す、次のページへ進む、X1 へ進む、同じページの中を通って次のページへ進む
+            machine.code(start, &[movz(value as u32), SVC]);
+            machine.code(start + 8, &[NOP, b(1024 - 9)]);
+            machine.code(start + 16, &[NOP, NOP, BR]);
+            machine.code(start + 24, &[b(4), 0, 0, 0, NOP, b(-21)]);
+        };
+        let mut values: Vec<_> = (0..CONTENTS).collect();
+        let mut pages: Vec<_> = (0..PLACES).map(Some).collect();
+        for page in 0..CONTENTS {
+            fill(&machine, page, page);
+            machine.map(page, page, if page < PLACES { LEAF } else { 0 });
+        }
+        machine.engine.flush(Flush::All);
+        let (mut resets, mut last) = (0, 0);
+        for step in 0..4000 {
+            let at = random(PLACES);
+            let flush = match random(3) {
+                0 => Flush::All,
+                1 => Flush::AddressSpace(TABLES),
+                _ => Flush::Range {
+                    start: PC0 + 4096 * at,
+                    end: PC0 + 4096 * at + 1,
+                },
+            };
+            match random(8) {
+                0 => {
+                    let page = random(CONTENTS);
+                    pages[at as usize] = Some(page);
+                    machine.map(at, page, LEAF);
+                    machine.engine.flush(flush);
+                }
+                1 => {
+                    // 実行の権限を外すか、項目を消す
+                    pages[at as usize] = None;
+                    let flags = [0, LEAF ^ PTE_EXECUTE][random(2) as usize];
+                    machine.map(at, random(CONTENTS), flags);
+                    machine.engine.flush(flush);
+                }
+                2 => {
+                    let (page, value) = (random(CONTENTS), random(20));
+                    values[page as usize] = value;
+                    fill(&machine, page, value);
+                    machine.engine.flush(flush);
+                }
+                _ => {}
+            }
+            let (at, target) = (random(PLACES), random(PLACES + 1));
+            machine.put(REGS + 8, PC0 + 4096 * target);
+            let entry = random(4);
+            let pc = PC0 + 4096 * at + 32 * entry;
+            // 進む順。途中のページがなければ、そこでフォールトする
+            let route = match entry {
+                0 => vec![at],
+                1 | 3 => vec![at, at + 1],
+                _ => vec![at, target],
+            };
+            let page_of = |at: u64| pages.get(at as usize).copied().flatten();
+            let end = machine.run(pc, 100);
+            match route.iter().find(|at| page_of(**at).is_none()) {
+                None => {
+                    let value = values[page_of(*route.last().unwrap()).unwrap() as usize];
+                    assert_eq!((end.kind, machine.x0()), (KIND_SYSCALL, value), "{step}");
+                }
+                Some(missing) => {
+                    assert_eq!(end.kind, KIND_FAULT, "{step}");
+                    assert_eq!(end.pc >> 12, (PC0 >> 12) + missing);
+                }
+            }
+            machine.assert_consistent();
+            let next = machine.engine.area.next();
+            resets += u32::from(next < last);
+            last = next;
+        }
+        let stats = machine.stats.get();
+        assert_eq!((stats.kwemu, stats.refused), (0, 0));
+        assert!(stats.linked > 300, "{stats:?}");
+        assert_eq!(resets > 10, limits.versions < 100, "{resets}");
+    }
+}
+
+/// 別のメモリに移ると、同じ番地の、別のコードを動かす。
+#[test]
+fn another_memory_is_not_mixed_up() {
+    let mut machines = [1, 2].map(|value| {
+        let machine = Machine::new(2, Limits::DEFAULT);
+        machine.code(0, &[NOP, b(1023)]);
+        machine.code(1024, &[movz(value), SVC]);
+        machine
+    });
+    for round in 0..4 {
+        for value in [1, 2] {
+            let machine = &mut machines[value - 1];
+            for _ in 0..3 {
+                machine.run(PC0, 100);
+                assert_eq!(machine.x0(), value as u64, "{round}");
+            }
+            machine.assert_consistent();
+            let [first, second] = &mut machines;
+            std::mem::swap(&mut first.engine, &mut second.engine);
+        }
+    }
+}
+
+/// フラッシュせずに書かれた命令を、書かれる前の内容の版に入れない。入れると、元に戻した後に動く。
+#[test]
+fn unannounced_code_is_not_kept() {
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    machine.code(0, &[NOP, SVC, movz(1), SVC]);
+    machine.engine.flush(Flush::All);
+    machine.run(PC0, 100);
+    machine.code(2, &[movz(2)]);
+    machine.run(PC0 + 8, 100);
+    machine.code(2, &[movz(1)]);
+    machine.engine.flush(Flush::All);
+    machine.run(PC0 + 8, 100);
+    assert_eq!(machine.x0(), 1);
+}

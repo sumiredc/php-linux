@@ -4,17 +4,31 @@
 //!
 //! # 古いコードを動かさない仕組み
 //!
-//! 機械語に入る前に、毎回ページテーブルをたどり、今のコードを、変換したときの内容と比べる ([`Blocks::find`])。
-//! 入った機械語は、自分の先頭へ戻る他は、1 ブロックで必ずここに戻る。連結とジャンプキャッシュを使わないため。
-//! 機械語は、実行したページには書けない ([`crate::tlb`])。kwemu もカーネルもその間は動かないので、動いている間に、
-//! そのブロックのコードは変わらない。kwemu の覚えたコードが古くなることもない。
+//! 機械語は、連結とジャンプキャッシュで、ここに戻らずに次のブロックへ進む。進めるのは、内容の版が分かっているページの、
+//! その版のブロックだけ ([`crate::versions`])。ページは、次の時に分かっている物になる ([`Engine::look_up`])。
 //!
-//! そのため、ゲストやカーネルが何を書いても、フラッシュや IC IVAU を忘れても、古い機械語は動かない。フラッシュでは、
-//! TLB だけを無効にする。カーネルがフラッシュせずに書いた場合だけは、kwemu より早く新しいコードが見えることがある。
-//! いつ見えるかは決まっていない (`kw_emu.h`)。
+//! 1. ページテーブルをたどり、実行できることを確かめる
+//! 2. そのページに「実行した」印を付ける。機械語は、印のあるページに書けない ([`crate::tlb`])
+//! 3. 内容を、変換したときの写しと比べる
 //!
-//! 照合を省く、連結と版による再利用は #55 で足す。そのときは、連結で進む先のページにも、入る前に印を付けておく必要が
-//! ある ([`Tlb::execute`])。
+//! 分かっている間、機械語はその内容を変えられない。他に変わりうるのは次の時で、どれでも、全てのページを「分からない」に
+//! 戻し、別のページへの連結を全て外す ([`Engine::doubt`])。同じページの中の連結は、同じ版の中なので残す。
+//!
+//! | 起きたこと | 見つける所 |
+//! | --- | --- |
+//! | 全体と範囲のフラッシュ、`kw_set_pgd` (貼り替え、権限の変化、カーネルの書いたコード) | [`Engine::flush`] |
+//! | kwemu が、実行したページに書く (別名からも)。範囲の分からない書き込み、IC IVAU | [`crate::lend`] |
+//! | kwemu が、どこを実行したか分からない | [`Engine::lose_track`] |
+//! | 別のメモリか `kw_cpu` に移った | [`Engine::advance`] |
+//!
+//! 範囲のフラッシュでも全てを戻すのは、カーネルの書いたコードが、同じページを指す他の番地からも見えるようにするため。
+//! 比べ直すのは、1 ページにつき 1 度で済む。
+//!
+//! 機械語の領域、記録、版のどれかが一杯になったら、ジャンプキャッシュも含めて全て捨てる。版の番号を使い回すのは、
+//! このときだけ。
+//!
+//! カーネルがフラッシュせずに書いたコードや項目は、フラッシュか IC IVAU まで、見えることも見えないこともある。
+//! kwemu でも決まっておらず (`kw_emu.h`)、JIT の有無で変わりうる。
 //!
 //! # 出来事
 //!
@@ -28,22 +42,18 @@ use crate::block::{ExitReason, MAX_INSNS, Translation};
 use crate::blocks::{Block, Blocks, Code, Limits, Metered};
 use crate::code::{CodeArea, Unplaced};
 use crate::contract::*;
-use crate::decode::decode;
-use crate::features::Features;
-use crate::guest::{Guest, untag};
+use crate::guest::{Guest, Words, untag};
 use crate::insn::Insn;
+use crate::lend::{Extent, stretch, translatable};
 use crate::tlb::{Tlb, target};
+use crate::versions::Versions;
 use crate::x86::translate as host;
 use crate::{Flush, Settings, Stats};
-
-/// CRC32 も LSE も解読せず、kwemu に任せる。有効でない拡張の命令は `KW_EV_ILLEGAL` になるため、有効と仮定しては
-/// ならない。有効な拡張は、kwemu にゲストの ID_AA64ISAR0_EL1 と ID_AA64ISAR1_EL1 を読ませれば分かるが、まだ読んで
-/// いない (#56 で足す)
-const FEATURES: Features = Features::NONE;
 
 pub struct Engine {
     pub area: CodeArea,
     blocks: Blocks,
+    versions: Versions,
     tlb: Tlb,
     /// 何回目の実行から変換するか。1 以上
     translate_from: u32,
@@ -80,49 +90,24 @@ pub enum Next {
 }
 
 /// 次に動かす物
+#[expect(clippy::large_enum_variant, reason = "1 つだけ作り、すぐに使う")]
 enum Plan {
     /// この番号のブロック
     Block(u32),
-    /// kwemu で、この数の命令
-    Kwemu(u64),
-    /// 場所を空けるために全て捨てた。探し直す
+    Kwemu(Option<Words>, Extent),
+    /// 変換したか、場所を空けるために全て捨てた。探し直す
     Again,
 }
 
-fn decoded(word: u32) -> Option<Insn> {
-    decode(word, FEATURES)
-}
-
-fn translatable(word: u32) -> Option<Insn> {
-    decoded(word).filter(host::supports)
-}
-
-/// kwemu に続けて任せる命令の数。次に変換した物を動かせる所で終わらせる。
-///
-/// 分岐の後か、変換できる命令の前まで。`cold` は、変換できる命令も、まだ任せる。kwemu は何命令でも正しく動かすため、
-/// 途中でコードが書き換わっても、数が違うだけで結果は変わらない。
-fn stretch(words: &[u32], cold: bool) -> u64 {
-    for (index, word) in words.iter().enumerate() {
-        let insn = decoded(*word);
-        if !cold && index > 0 && insn.as_ref().is_some_and(host::supports) {
-            return index as u64;
-        }
-        let branches = matches!(
-            insn,
-            Some(
-                Insn::Branch { .. }
-                    | Insn::BranchIf { .. }
-                    | Insn::CompareBranch { .. }
-                    | Insn::TestBranch { .. }
-                    | Insn::BranchRegister { .. }
-                    | Insn::Syscall
-            )
-        );
-        if branches {
-            return index as u64 + 1;
-        }
-    }
-    words.len() as u64
+/// `pc` のページ
+#[derive(Clone, Copy)]
+enum Place {
+    /// この版の内容だと分かっている
+    Known(u16),
+    /// 実行できるが、合う版がない。値は線形アドレス
+    New(u64),
+    /// 今のページテーブルでは実行できないか、揃っていない番地
+    Unreadable,
 }
 
 impl<'a> Run<'a> {
@@ -160,6 +145,7 @@ impl Engine {
         Ok(Self {
             area: CodeArea::new()?,
             blocks: Blocks::new(limits),
+            versions: Versions::new(limits.versions),
             tlb: Tlb::default(),
             translate_from: settings.translate_from.clamp(1, u16::MAX.into()),
             #[cfg(test)]
@@ -174,18 +160,22 @@ impl Engine {
     /// `guest` のメモリは、[`Guest::new`] の条件を満たすこと。`run` は、同じ `guest` の [`Run::begin`] で始めた物で
     /// あること。
     pub unsafe fn advance(&mut self, guest: &Guest, run: &mut Run) -> Next {
-        self.tlb.enter(self.area.state(), guest);
+        if self.tlb.enter(self.area.state(), guest) {
+            self.doubt();
+        }
         loop {
             // 出来事は kwemu に作らせる。どちらの場合も、1 命令も進めずに戻る
             if run.left == 0 || run.interrupted() {
-                return self.lend(guest, run, 1);
+                return self.lend_one(guest, run);
             }
             let index = match self.plan(guest, run) {
                 Plan::Block(index) => index,
-                Plan::Kwemu(count) => return self.lend(guest, run, count),
+                Plan::Kwemu(words, extent) => {
+                    return self.lend(guest, run, words.as_ref(), extent);
+                }
                 Plan::Again => continue,
             };
-            // SAFETY: 今のコードと照合したブロックで、他は呼び出し側の条件による
+            // SAFETY: 分かっているページのブロックで、他は呼び出し側の条件による
             let (reason, ran) = unsafe { self.execute(guest, run, index) };
             let stuck = ran == 0 && run.filled;
             run.filled = false;
@@ -198,9 +188,9 @@ impl Engine {
                 // 補充しても進まなければ、場所によらず kwemu で進める
                 ExitReason::Miss if !stuck && self.fill(guest, run) => run.filled = true,
                 // その 1 命令は、機械語では終えられない
-                ExitReason::Miss | ExitReason::Step => return self.lend(guest, run, 1),
+                ExitReason::Miss | ExitReason::Step => return self.lend_one(guest, run),
                 // 1 つも進まない戻りを繰り返すと、命令数の上限にも割り込みにも届かない。どこであっても、必ず進める
-                _ if ran == 0 => return self.lend(guest, run, 1),
+                _ if ran == 0 => return self.lend_one(guest, run),
                 _ => {}
             }
         }
@@ -224,42 +214,107 @@ impl Engine {
         Some(kind)
     }
 
-    /// kwemu に、多くて `count` 命令を任せる。`run.pc` のページから出ない数にすること。出ると、印のないページを kwemu が
-    /// 実行する。
+    /// `pc` のページの内容を調べる。[`Place::Unreadable`] でなければ、実行した印を付ける。
+    fn look_up(&mut self, guest: &Guest, pc: u64) -> Place {
+        if !pc.is_multiple_of(4) {
+            return Place::Unreadable;
+        }
+        let page = pc >> 12;
+        let state = self.area.state();
+        if let Some(version) = self.versions.known(state, page) {
+            return Place::Known(version);
+        }
+        let Some(linear) = guest.code_page(pc) else {
+            return Place::Unreadable;
+        };
+        self.tlb.execute(state, linear);
+        match self.versions.recall(state, guest, page, linear) {
+            Some(version) => Place::Known(version),
+            None => Place::New(linear),
+        }
+    }
+
+    /// `pc` からの命令。`place` は [`Engine::look_up`] の結果
+    fn words(&self, guest: &Guest, pc: u64, place: Place) -> Option<Words> {
+        match place {
+            Place::Known(version) => Some(self.versions.words(version, pc)),
+            Place::New(_) => guest.code(pc),
+            Place::Unreadable => None,
+        }
+    }
+
+    /// どのページの内容も、変わったかもしれない。確かめ直すまで、機械語はどのページにも進まない。
+    fn doubt(&mut self) {
+        // 分かっているページがなければ、別のページへの連結もない
+        if self.versions.knows_any() {
+            self.versions.forget(self.area.state());
+            self.area.unlink_far();
+        }
+    }
+
+    /// `run.pc` の 1 命令を、kwemu に任せる。
+    fn lend_one(&mut self, guest: &Guest, run: &mut Run) -> Next {
+        let place = self.look_up(guest, run.pc);
+        let words = self.words(guest, run.pc, place);
+        self.lend(guest, run, words.as_ref(), Extent::One)
+    }
+
+    /// kwemu に、`run.pc` からの `words` を、多くて `extent` まで任せる。
     ///
-    /// 例外は、今のページテーブルでは読めない所。kwemu が進めたかどうかを、[`Engine::returned`] で見る。
-    fn lend(&mut self, guest: &Guest, run: &mut Run, count: u64) -> Next {
+    /// 今のページテーブルでは読めなければ、`words` は None にする。kwemu がフォールトなどにするが、フラッシュの前なら、
+    /// 前の項目で動かし続けられるため、まとめて任せる。進めたかどうかは、[`Engine::returned`] で見る。
+    fn lend(
+        &mut self,
+        guest: &Guest,
+        run: &mut Run,
+        words: Option<&Words>,
+        extent: Extent,
+    ) -> Next {
         run.filled = false;
         self.store(guest, run);
-        let page = guest.code_page(run.pc);
-        run.blind = page.is_none();
-        if let Some(page) = page {
-            self.tlb.execute(self.area.state(), page);
-        }
-        run.lent = count.min(run.left);
+        run.blind = words.is_none();
+        run.lent = match words {
+            None => MAX_INSNS as u64,
+            Some(words) => {
+                let reaches_code = |target| self.tlb.reaches_code(guest, target);
+                let registers = guest.registers();
+                let words = words.as_slice();
+                let stretch = stretch(run.pc, words, extent, &registers, reaches_code);
+                if stretch.changes_code {
+                    // kwemu が動く間はここに戻らないため、先に戻しておく
+                    self.doubt();
+                }
+                stretch.count
+            }
+        };
+        run.lent = run.lent.min(run.left);
         guest.set_cpu(BUDGET, run.lent);
         Next::Kwemu
     }
 
     /// `run.pc` の読み書きのために、TLB を補充する。kwemu に任せるなら false
     fn fill(&mut self, guest: &Guest, run: &Run) -> bool {
-        let Some(words) = guest.code(run.pc) else {
+        let place = self.look_up(guest, run.pc);
+        let Some(words) = self.words(guest, run.pc, place) else {
             return false;
         };
         let state = self.area.state();
         let insn = translatable(words.as_slice()[0]);
-        let target = insn.and_then(|insn| target(state, run.pc, &insn));
+        let target = insn.and_then(|insn| target(&state.registers, run.pc, &insn));
         target.is_some_and(|target| self.tlb.fill(state, guest, target))
     }
 
     /// kwemu のフラッシュの後に呼ぶ。
     pub fn flush(&mut self, flush: Flush) {
         self.tlb.flush(self.area.state(), flush);
+        self.doubt();
     }
 
-    /// 印のないページを kwemu が実行したか、これから実行する。[`Engine::advance`] を通さずに kwemu を動かす前にも呼ぶ。
+    /// kwemu が、知らない所を実行したか、これから実行する。そこで何を書いたかも分からない。[`Engine::advance`] を
+    /// 通さずに kwemu を動かす前にも呼ぶ。
     pub fn lose_track(&mut self) {
         self.tlb.lose(self.area.state());
+        self.doubt();
     }
 
     fn store(&mut self, guest: &Guest, run: &mut Run) {
@@ -286,41 +341,64 @@ impl Engine {
     }
 
     fn plan(&mut self, guest: &Guest, run: &Run) -> Plan {
-        // 読めなければ、kwemu がフォールトなどにする。フラッシュの前なら、kwemu は前の項目で動かし続けられるため、
-        // まとめて任せる
-        let Some(words) = guest.code(run.pc) else {
-            return Plan::Kwemu(MAX_INSNS as u64);
-        };
-        let words = words.as_slice();
-        if let Some(index) = self.blocks.find(run.pc, words) {
-            return self.choose(index, words, run);
+        let place = self.look_up(guest, run.pc);
+        if let Place::Known(version) = place
+            && let Some(index) = self.blocks.find(run.pc, version)
+        {
+            let block = *self.blocks.get(index);
+            if let Code::Whole { .. } = block.code {
+                self.area.state().cache_jump(run.pc, block.address);
+            }
+            return self.choose(index, version, run);
         }
-        if translatable(words[0]).is_none() {
-            return Plan::Kwemu(stretch(words, false));
+        let Some(words) = self.words(guest, run.pc, place) else {
+            return Plan::Kwemu(None, Extent::Cold);
+        };
+        if translatable(words.as_slice()[0]).is_none() {
+            return Plan::Kwemu(Some(words), Extent::Untranslated);
         }
         if self.blocks.count(run.pc) < self.translate_from {
-            return Plan::Kwemu(stretch(words, true));
+            return Plan::Kwemu(Some(words), Extent::Cold);
         }
-        self.translate(words, run)
+        let version = match place {
+            Place::Known(version) => Some(version),
+            Place::New(linear) => {
+                let (state, page) = (self.area.state(), run.pc >> 12);
+                self.versions.create(state, guest, page, linear)
+            }
+            Place::Unreadable => unreachable!("命令を読めた"),
+        };
+        match version {
+            Some(version) => self.translate(words.as_slice(), version, run),
+            None => self.reset(),
+        }
     }
 
     /// 残りが足りれば `index` のブロックを、途中で尽きるなら、1 命令ごとに引く版を選ぶ。
-    fn choose(&mut self, index: u32, words: &[u32], run: &Run) -> Plan {
+    fn choose(&mut self, index: u32, version: u16, run: &Run) -> Plan {
         let Block { code, insns, .. } = *self.blocks.get(index);
         match code {
-            Code::Whole { .. } if u64::from(insns) <= run.left => Plan::Block(index),
-            Code::Whole { metered } => match metered {
-                Metered::Made(metered) => Plan::Block(metered),
-                Metered::Unmade => self.translate_metered(index, &words[..insns.into()], run),
-                Metered::Refused => Plan::Kwemu(stretch(words, true)),
-            },
-            Code::Refused => Plan::Kwemu(stretch(words, true)),
+            Code::Whole { .. } if u64::from(insns) <= run.left => return Plan::Block(index),
+            Code::Whole {
+                metered: Metered::Made(metered),
+            } => return Plan::Block(metered),
+            Code::Whole {
+                metered: Metered::Unmade,
+            } => {
+                let words = self.versions.words(version, run.pc);
+                return self.translate_metered(index, &words.as_slice()[..insns.into()], run);
+            }
+            Code::Whole {
+                metered: Metered::Refused,
+            }
+            | Code::Refused => {}
             Code::Metered => unreachable!("番地では引けない"),
         }
+        Plan::Kwemu(Some(self.versions.words(version, run.pc)), Extent::Cold)
     }
 
-    /// `run.pc` から始まるブロックを変換して置く。先頭の命令は、変換できること。
-    fn translate(&mut self, words: &[u32], run: &Run) -> Plan {
+    /// `run.pc` から始まるブロックを変換して置く。先頭の命令は、変換できること。`words` は `version` の内容。
+    fn translate(&mut self, words: &[u32], version: u16, run: &Run) -> Plan {
         let mut insns = Vec::with_capacity(MAX_INSNS);
         for word in words {
             let Some(insn) = translatable(*word) else {
@@ -332,10 +410,7 @@ impl Engine {
             }
         }
         let translation = self.make(run.pc, &insns, false);
-        if !self
-            .blocks
-            .has_room(translation.insns, translation.sites.len())
-        {
+        if !self.blocks.has_room(translation.sites.len()) {
             return self.reset();
         }
         let next = self.area.next();
@@ -352,31 +427,32 @@ impl Engine {
                 (next, Code::Refused)
             }
         };
-        let index = self
-            .blocks
-            .insert(run.pc, words, address, code, &translation);
-        self.choose(index, words, run)
+        self.versions.cover(version, run.pc, translation.insns);
+        self.blocks
+            .insert(run.pc, version, address, code, &translation);
+        // 今度は見つかる
+        Plan::Again
     }
 
     /// `whole` のブロックの、1 命令ごとに引く版を作る。`words` は、そのブロックの命令。
     fn translate_metered(&mut self, whole: u32, words: &[u32], run: &Run) -> Plan {
         let insns: Vec<_> = words.iter().map_while(|word| translatable(*word)).collect();
         let translation = self.make(run.pc, &insns, true);
-        if !self.blocks.has_room(0, translation.sites.len()) {
+        if !self.blocks.has_room(translation.sites.len()) {
             return self.reset();
         }
         match self.area.place(run.pc, &translation, true) {
             Ok(placed) => {
                 let index = self.blocks.insert_metered(whole, placed.code, &translation);
-                Plan::Block(index)
+                return Plan::Block(index);
             }
-            Err(Unplaced::Full) => self.reset(),
+            Err(Unplaced::Full) => return self.reset(),
             Err(Unplaced::Refused(_)) => {
                 run.count(|stats| stats.refused += 1);
                 self.blocks.set_metered(whole, Metered::Refused);
-                Plan::Kwemu(stretch(words, true))
             }
         }
+        Plan::Again
     }
 
     fn make(&self, pc: u64, insns: &[Insn], metered: bool) -> Translation {
@@ -392,6 +468,7 @@ impl Engine {
 
     /// 全て捨てる。空の領域には、どのブロックも、その 1 命令ごとに引く版と一緒に入るため、やり直しは続かない。
     fn reset(&mut self) -> Plan {
+        self.versions.clear(self.area.state());
         self.area.clear();
         self.blocks.clear();
         Plan::Again
@@ -404,10 +481,6 @@ impl Engine {
     /// [`Engine::advance`] と同じ。
     unsafe fn execute(&mut self, guest: &Guest, run: &mut Run, index: u32) -> (ExitReason, u64) {
         self.load(guest, run);
-        // 今のコードと照合したばかりなので、必ず読める
-        if let Some(page) = guest.code_page(run.pc) {
-            self.tlb.execute(self.area.state(), page);
-        }
         let given = run.left.min(i64::MAX as u64);
         let icount = guest.cpu(ICOUNT);
         // 別のタスクが動いた後かもしれないため、番地の入る欄は毎回置く
@@ -415,7 +488,7 @@ impl Engine {
         state.interrupt_word = run.interrupt_word as u64;
         state.vector_registers = guest.vectors();
         state.counter = icount.wrapping_add(given);
-        // SAFETY: この番号のブロックは、置いてから捨てていない。ジャンプキャッシュは空で、連結はしない。
+        // SAFETY: この番号のブロックは、置いてから捨てていない。ジャンプキャッシュと連結も、捨てるときに同時に空にする。
         // TLB は、このゲストのメモリの物だけを持つ (Tlb::enter)。番地の入る欄は、上で置いた
         let rest = unsafe { self.area.run(self.blocks.get(index).address, given as i64) };
         let (reason, pc, unused) = self.exit();
@@ -425,7 +498,12 @@ impl Engine {
         run.pc = pc;
         run.left -= ran;
         guest.set_cpu(ICOUNT, icount.wrapping_add(ran));
-        run.count(|stats| stats.translated += ran);
+        let linked = self.area.linked();
+        run.count(|stats| {
+            stats.translated += ran;
+            stats.entered += 1;
+            stats.linked = linked;
+        });
         (reason, ran)
     }
 

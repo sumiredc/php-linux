@@ -79,18 +79,29 @@ pub struct Tlb {
 }
 
 impl Tlb {
-    /// 別のメモリか `kw_cpu` に移っていたら、全て捨てる。
-    pub fn enter(&mut self, state: &mut State, guest: &Guest) {
+    /// 別のメモリか `kw_cpu` に移っていたら、全て捨てて true を返す。
+    pub fn enter(&mut self, state: &mut State, guest: &Guest) -> bool {
         let owner = Some(guest.identity());
         if self.owner == owner {
-            return;
+            return false;
         }
-        if self.owner.is_some() {
+        let moved = self.owner.is_some();
+        if moved {
             self.flush(state, Flush::All);
             // 移った先で、kwemu が既に何かを実行しているかもしれない
             self.lost = true;
         }
         self.owner = owner;
+        moved
+    }
+
+    /// `target` への書き込みが、実行したページに届くかもしれないか。今の項目で届かなければ true
+    pub fn reaches_code(&self, guest: &Guest, target: Target) -> bool {
+        let last = target.address.wrapping_add(target.bytes - 1);
+        [target.address, last].into_iter().any(|address| {
+            let page = guest.page(address);
+            page.is_none_or(|page| self.executed.contains(page.address >> PAGE_BITS))
+        })
     }
 
     pub fn flush(&mut self, state: &mut State, flush: Flush) {
@@ -214,10 +225,10 @@ impl Tlb {
     }
 }
 
-fn register(state: &State, reg: Reg) -> u64 {
+fn register(registers: &[u64; 32], reg: Reg) -> u64 {
     match reg {
-        Reg::X(number) => state.registers[usize::from(number)],
-        Reg::Sp => state.registers[31],
+        Reg::X(number) => registers[usize::from(number)],
+        Reg::Sp => registers[31],
         Reg::Zr => 0,
     }
 }
@@ -231,11 +242,11 @@ fn extended(value: u64, extend: Extend) -> u64 {
     }
 }
 
-/// `pc` の `insn` が、今のレジスタで触る範囲。変換できる読み書きでなければ None
-pub fn target(state: &State, pc: u64, insn: &Insn) -> Option<Target> {
+/// `pc` の `insn` が、X0〜X30 と SP の値 `registers` で触る範囲。変換できる読み書きでなければ None
+pub fn target(registers: &[u64; 32], pc: u64, insn: &Insn) -> Option<Target> {
     match *insn {
         Insn::ZeroBlock { address } => Some(Target {
-            address: register(state, address) & !63,
+            address: register(registers, address) & !63,
             bytes: 64,
             write: true,
         }),
@@ -252,17 +263,17 @@ pub fn target(state: &State, pc: u64, insn: &Insn) -> Option<Target> {
             };
             let address = match address {
                 AddressMode::Offset { base, offset } | AddressMode::PreIndex { base, offset } => {
-                    register(state, base).wrapping_add_signed(offset)
+                    register(registers, base).wrapping_add_signed(offset)
                 }
-                AddressMode::PostIndex { base, .. } => register(state, base),
+                AddressMode::PostIndex { base, .. } => register(registers, base),
                 AddressMode::Indexed {
                     base,
                     index,
                     extend,
                     amount,
                 } => {
-                    let index = extended(register(state, index), extend) << amount;
-                    register(state, base).wrapping_add(index)
+                    let index = extended(register(registers, index), extend) << amount;
+                    register(registers, base).wrapping_add(index)
                 }
                 AddressMode::Literal { offset } => pc.wrapping_add_signed(offset),
             };

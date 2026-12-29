@@ -23,19 +23,18 @@ use std::ptr::{self, NonNull};
 
 use crate::block::{ExitReason, MAX_CODE, MAX_INSNS, Stub, Translation};
 use crate::blocks::Limits;
-use crate::state::{self, LinkSlot, State};
+use crate::state::{self, LINKED_ENTRIES, LinkSlot, State};
 use crate::x86::stubs::{self as host, Common};
 use crate::x86::verify::{Reason, Refusal, verify};
 
 const MIB: usize = 1 << 20;
 
 /// 機械語の大きさ。手本の最小の構成 (32 MiB を 2 つ) の半分で、`memory_limit_mb` の下限の 64 MiB に対しても
-/// 大きすぎない量にした。RSS には、両方の写しで触れた分が数えられる。#55 で実際の使用量を測って見直す
+/// 大きすぎない量にした。RSS には、両方の写しで触れた分が数えられる。Python の起動と集計で 20 MiB ほど使う (`PRD.md`)
 pub const CODE_BYTES: usize = 32 * MIB;
 
-/// 連結の表の数。ブロックは、入口の課金と最後の連結を含めて 100 バイト前後になるため、64 バイトに 1 つあれば、
-/// 普通は機械語より先には尽きない。尽きたときも、機械語が一杯のときと同じに扱う
-pub const LINKS: usize = CODE_BYTES / 64;
+/// 連結の表の数。測ると 280 バイトに 1 つで、普通は機械語より先に尽きない。尽きたときも、機械語が一杯のときと同じに扱う
+pub const LINKS: usize = CODE_BYTES / 128;
 
 /// [`State`] と、その後ろの連結の表
 const TABLE_BYTES: usize = size_of::<State>() + LINKS * size_of::<LinkSlot>();
@@ -77,6 +76,10 @@ pub struct CodeArea {
     /// 使った量。[`CodeArea::common`] の分も含む
     used: usize,
     links_used: usize,
+    /// 別のページへの連結のビット
+    far: Vec<u64>,
+    /// 引き取った、つないだ連結の数の合計
+    linked: u64,
     /// 最後に機械語を動かした後に、書いた
     fresh: bool,
 }
@@ -125,6 +128,8 @@ impl CodeArea {
             tables,
             used: 0,
             links_used: 0,
+            far: vec![0; LINKS / 64],
+            linked: 0,
             common,
             fresh: false,
         };
@@ -154,7 +159,7 @@ impl CodeArea {
         let links = self.next_links(&numbered);
         verify(pc, &numbered, metered, links).map_err(Unplaced::Refused)?;
         // SAFETY: 確かめた
-        Ok(unsafe { self.install(numbered) })
+        Ok(unsafe { self.install(pc, numbered) })
     }
 
     /// 検証器を通さずに置く。テストが手で書いたブロックに使う。
@@ -165,11 +170,12 @@ impl CodeArea {
     #[cfg(test)]
     pub unsafe fn place_unverified(
         &mut self,
+        pc: u64,
         translation: &Translation,
     ) -> Result<Placed, Unplaced> {
         let numbered = self.number_links(translation)?;
         // SAFETY: 呼び出し側の条件による
-        Ok(unsafe { self.install(numbered) })
+        Ok(unsafe { self.install(pc, numbered) })
     }
 
     /// 入ることを確かめ、割り当てる連結の番号を書き込んだ写しを作る。
@@ -206,7 +212,7 @@ impl CodeArea {
     /// # Safety
     ///
     /// `translation` は、[`CodeArea::number_links`] の結果で、その後に検証器を通した物であること。
-    unsafe fn install(&mut self, translation: Translation) -> Placed {
+    unsafe fn install(&mut self, pc: u64, translation: Translation) -> Placed {
         let links = self.next_links(&translation);
         let start = self.used;
         let next = start + footprint(&translation.code);
@@ -226,6 +232,12 @@ impl CodeArea {
             };
             // SAFETY: 番号は LINKS より小さく、機械語は止まっている
             unsafe { self.link(slot as usize).write(entry) };
+            let (index, bit) = (slot as usize / 64, 1 << (slot % 64));
+            if link.pc >> 12 == pc >> 12 {
+                self.far[index] &= !bit;
+            } else {
+                self.far[index] |= bit;
+            }
         }
         code.resize(next - start, BREAKPOINT);
         self.write(start, &code);
@@ -250,7 +262,41 @@ impl CodeArea {
         let state = self.state();
         state.clear_jump_cache();
         // 連結も全て捨てたため、控えは要らない
-        state.linked_count = 0;
+        let linked = std::mem::take(&mut state.linked_count);
+        self.linked += linked;
+    }
+
+    /// 別のページへの連結を全て外す。次に通るときに、共通コードがジャンプキャッシュを引き直す。
+    ///
+    /// 同じページの中の連結は、同じ版のブロックどうしなので、そのまま使える。
+    pub fn unlink_far(&mut self) {
+        let linked = std::mem::take(&mut self.state().linked_count);
+        self.linked += linked;
+        let first = self.link(0) as u64;
+        if linked < LINKED_ENTRIES as u64 {
+            for index in 0..linked as usize {
+                let slot = self.state().linked[index].wrapping_sub(first);
+                self.unlink_if_far((slot / size_of::<LinkSlot>() as u64) as usize);
+            }
+        } else {
+            // 控えきれなかった物があるかもしれない
+            for slot in 0..self.links_used {
+                self.unlink_if_far(slot);
+            }
+        }
+    }
+
+    fn unlink_if_far(&mut self, slot: usize) {
+        if self.far[slot / 64] >> (slot % 64) & 1 == 1 {
+            let unlinked = self.address(self.common.offset(Stub::Unlinked));
+            // SAFETY: 表の中で、機械語は止まっている
+            unsafe { (*self.link(slot)).code = unlinked };
+        }
+    }
+
+    /// これまでにつないだ連結の数。控えきれなかった物は入らない
+    pub fn linked(&mut self) -> u64 {
+        self.linked + self.state().linked_count
     }
 
     /// 機械語が使う状態。
@@ -420,6 +466,17 @@ mod tests {
             self.fresh
         }
 
+        /// 使っている連結と、別のページへの物か、つないであるか
+        pub fn links(&self) -> impl Iterator<Item = (LinkSlot, bool, bool)> {
+            let unlinked = self.address(self.common.offset(Stub::Unlinked));
+            (0..self.links_used).map(move |slot| {
+                // SAFETY: 表の中で、機械語は止まっている
+                let link = unsafe { self.link(slot).read() };
+                let far = self.far[slot / 64] >> (slot % 64) & 1 == 1;
+                (link, far, link.code != unlinked)
+            })
+        }
+
         /// 次に使う連結の番号を進める。
         pub fn skip_links(&mut self, count: usize) {
             self.links_used += count;
@@ -458,6 +515,8 @@ mod tests {
             })
             .collect()
     }
+
+    const PC: u64 = 0x40_1000;
 
     fn filler(len: usize, links: usize) -> Translation {
         Translation {
@@ -499,10 +558,10 @@ mod tests {
         assert!(code * 4096 <= 4 * MIB, "{code}");
         assert!(area.tables.resident() * 4096 <= 4 * MIB);
 
-        let block = filler(4095, 64);
+        let block = filler(4095, 32);
         let mut last = None;
         // SAFETY: 動かさない
-        while let Ok(placed) = unsafe { area.place_unverified(&block) } {
+        while let Ok(placed) = unsafe { area.place_unverified(PC, &block) } {
             last = Some(placed);
         }
         let last = last.unwrap();
@@ -512,7 +571,7 @@ mod tests {
         let used = (area.used, area.links_used);
         // SAFETY: 動かさない
         assert_eq!(
-            unsafe { area.place_unverified(&block) },
+            unsafe { area.place_unverified(PC, &block) },
             Err(Unplaced::Full)
         );
         assert_eq!((area.used, area.links_used), used);
@@ -541,7 +600,7 @@ mod tests {
         // 書き直しても増えない
         area.clear();
         // SAFETY: 動かさない
-        assert!(unsafe { area.place_unverified(&block) }.is_ok());
+        assert!(unsafe { area.place_unverified(PC, &block) }.is_ok());
         let again = area.writable.resident() + area.executable.resident();
         assert_eq!(again * 4096, code);
     }
@@ -552,18 +611,19 @@ mod tests {
         let block = filler(256, 64);
         for index in 0..LINKS / 64 {
             // SAFETY: 動かさない
-            let placed = unsafe { area.place_unverified(&block) }.unwrap();
+            let placed = unsafe { area.place_unverified(PC, &block) }.unwrap();
             assert_eq!(placed.links.start as usize, index * 64);
         }
         assert!(area.used < CODE_BYTES);
         // SAFETY: 動かさない
         unsafe {
-            assert_eq!(area.place_unverified(&filler(16, 1)), Err(Unplaced::Full));
-            assert!(area.place_unverified(&filler(16, 0)).is_ok());
+            assert_eq!(
+                area.place_unverified(PC, &filler(16, 1)),
+                Err(Unplaced::Full)
+            );
+            assert!(area.place_unverified(PC, &filler(16, 0)).is_ok());
         }
     }
-
-    const PC: u64 = 0x40_1000;
 
     /// 1 命令を課金し、`pc` へ連結で進むブロック
     fn linked(pc: u64) -> Translation {
@@ -623,6 +683,45 @@ mod tests {
             let state = area.state();
             let end = (state.exit_reason, state.exit_pc);
             assert_eq!(end, (ExitReason::Budget as u64, placed.code));
+        }
+    }
+
+    /// 外すのは、控えてある別のページへの連結だけ。控えきれなければ、全てを調べる。
+    #[test]
+    fn far_links_are_undone() {
+        for overflow in [false, true] {
+            let mut area = CodeArea::new().unwrap();
+            let pcs = [PC + 8, PC + 4096, PC - 4, PC + 4092, PC + (1 << 40)];
+            for pc in pcs {
+                // SAFETY: 動かさない
+                unsafe { area.place_unverified(PC, &linked(pc)) }.unwrap();
+            }
+            let slots = [0, 1, 2, 3, 4];
+            for slot in slots {
+                // SAFETY: 表の中で、機械語は止まっている
+                unsafe { (*area.link(slot)).code = 1 };
+            }
+            let notes = slots.map(|slot| area.link_address(slot));
+            let state = area.state();
+            if overflow {
+                state.linked.fill(notes[0]);
+                state.linked_count = LINKED_ENTRIES as u64;
+            } else {
+                state.linked[..5].copy_from_slice(&notes);
+                state.linked_count = 5;
+            }
+            area.unlink_far();
+            assert_eq!(area.state().linked_count, 0);
+            let left: Vec<_> = area.links().map(|(_, _, linked)| linked).collect();
+            assert_eq!(left, [true, false, false, true, false], "{overflow}");
+            // 捨てた後に同じ番号を使うと、前の種類は残らない
+            area.clear();
+            for pc in [PC + 4096, PC + 8] {
+                // SAFETY: 動かさない
+                unsafe { area.place_unverified(PC, &linked(pc)) }.unwrap();
+            }
+            let far: Vec<_> = area.links().map(|(_, far, _)| far).collect();
+            assert_eq!(far, [true, false]);
         }
     }
 
@@ -692,7 +791,7 @@ mod tests {
     fn blocks_are_separated() {
         let mut area = CodeArea::new().unwrap();
         // SAFETY: 動かさない
-        let old = unsafe { area.place_unverified(&filler(1000, 0)) }.unwrap();
+        let old = unsafe { area.place_unverified(PC, &filler(1000, 0)) }.unwrap();
         // SAFETY: 書き込み用の写しの中
         unsafe {
             let start = area.writable.base.as_ptr().add(area.used - 1008);
@@ -709,7 +808,7 @@ mod tests {
             let mut block = filler(len, 0);
             block.code.fill(0xc3);
             // SAFETY: 動かさない
-            let placed = unsafe { area.place_unverified(&block) }.unwrap();
+            let placed = unsafe { area.place_unverified(PC, &block) }.unwrap();
             assert!(placed.code >= old.code);
             assert_eq!(byte(&area, start + len - 1), 0xc3);
             for at in start + len..area.used {
@@ -733,7 +832,7 @@ mod tests {
     fn the_writable_address_is_not_visible() {
         let mut area = CodeArea::new().unwrap();
         // SAFETY: 動かさない
-        unsafe { area.place_unverified(&filler(64, 2)) }.unwrap();
+        unsafe { area.place_unverified(PC, &filler(64, 2)) }.unwrap();
         let secret = area.writable.range();
         for (mapping, len) in [(&area.tables, TABLE_BYTES), (&area.executable, area.used)] {
             for at in 0..len - 7 {

@@ -257,6 +257,31 @@ impl State {
     pub fn clear_jump_cache(&mut self) {
         self.jump_cache.fill(JumpEntry::EMPTY);
     }
+
+    /// `pc` のページが今持つ版の、`pc` から始まる機械語を、共通コードが見つけられるようにする。
+    ///
+    /// # Panics
+    ///
+    /// 版が不明なとき。入れると、版の不明な別の内容からも見つかる。
+    pub fn cache_jump(&mut self, pc: u64, code: u64) {
+        let epoch = self.epochs[epoch_entry(pc >> 12)];
+        assert_ne!(epoch, 0);
+        let Some(tag) = jump_tag(pc, epoch) else {
+            return;
+        };
+        let entry = JumpEntry { tag, code };
+        let first = jump_entry(pc);
+        let second = first ^ JUMP_SECOND_WAY;
+        if self.jump_cache[second].tag == tag {
+            self.jump_cache[second] = entry;
+            return;
+        }
+        // 前の物は、もう一方に移す。どちらの場所も、同じ組から引ける
+        if ![tag, INVALID_TAG].contains(&self.jump_cache[first].tag) {
+            self.jump_cache[second] = self.jump_cache[first];
+        }
+        self.jump_cache[first] = entry;
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +402,71 @@ mod tests {
         assert!(state.epochs.iter().all(|epoch| *epoch == 0));
         assert_eq!(state.linked_count, 0);
         assert_eq!(region.links, [LinkSlot { code: 0, pc: 0 }; 2]);
+    }
+
+    /// 組の 2 つに入る。同じ番地と版の物は、どちらの場所にあっても置き換え、2 つにしない。
+    #[test]
+    fn jump_entries_share_a_set() {
+        // SAFETY: 整数だけで、全て 0 でも正しい
+        let mut state = unsafe { Box::<State>::new_zeroed().assume_init() };
+        state.clear_jump_cache();
+        // 同じ組の 3 つ。2 つ目は、1 つ目の場所が違う
+        let first = 0x40_0000;
+        let second = first ^ (JUMP_SECOND_WAY as u64) << 2;
+        let third = first ^ 1 << 18 ^ 1 << 34 ^ 1 << 2;
+        let set = |pc| jump_entry(pc) & (JUMP_SECOND_WAY - 1);
+        assert_eq!([set(second), set(third)], [set(first); 2]);
+        assert_ne!(jump_entry(first), jump_entry(second));
+        for pc in [first, second, third] {
+            state.epochs[epoch_entry(pc >> 12)] = epoch(7);
+        }
+        let found = |state: &State, pc| {
+            let tag = jump_tag(pc, epoch(7)).unwrap();
+            let codes: Vec<_> = state
+                .jump_cache
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.tag == tag)
+                .map(|(index, entry)| {
+                    assert!([0, JUMP_SECOND_WAY].contains(&(index ^ jump_entry(pc))));
+                    entry.code
+                })
+                .collect();
+            assert!(codes.len() <= 1);
+            codes.first().copied()
+        };
+        for (pc, code, expected) in [
+            (first, 1, [Some(1), None, None]),
+            (second, 2, [Some(1), Some(2), None]),
+            (first, 3, [Some(3), Some(2), None]),
+            (first, 4, [Some(4), Some(2), None]),
+            (second, 5, [Some(4), Some(5), None]),
+            (third, 6, [None, Some(5), Some(6)]),
+        ] {
+            state.cache_jump(pc, code);
+            let all = [first, second, third].map(|pc| found(&state, pc));
+            // 3 つ目は、組のどちらかを追い出す
+            if pc == third {
+                assert_eq!(all[2], Some(6));
+                assert_eq!(all.iter().flatten().count(), 2);
+            } else {
+                assert_eq!(all, expected, "{pc:#x}");
+            }
+        }
+        // 2^48 以上は入れない
+        state.epochs[0] = epoch(1);
+        let before = state.jump_cache;
+        state.cache_jump(1 << 48, 9);
+        assert!(state.jump_cache == before);
+    }
+
+    /// 版の不明なページのブロックは、入れられない。
+    #[test]
+    #[should_panic]
+    fn unknown_pages_are_not_cached() {
+        // SAFETY: 整数だけで、全て 0 でも正しい
+        let mut state = unsafe { Box::<State>::new_zeroed().assume_init() };
+        state.cache_jump(0x40_0000, 1);
     }
 
     /// フラッシュで使う処理は、連結の控えに触らない。

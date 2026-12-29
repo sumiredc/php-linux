@@ -36,7 +36,7 @@ impl Machine {
 
     fn place(&mut self, block: Block) -> u64 {
         // SAFETY: 検証器の代わりに、このファイルで正しく書く
-        unsafe { self.area.place_unverified(&block.finish()) }
+        unsafe { self.area.place_unverified(0, &block.finish()) }
             .unwrap()
             .code
     }
@@ -425,7 +425,7 @@ fn a_link_is_made_once_and_noted() {
     let mut block = Block::default();
     block.link(TARGET);
     // SAFETY: 正しいブロック
-    let placed = unsafe { machine.area.place_unverified(&block.finish()) }.unwrap();
+    let placed = unsafe { machine.area.place_unverified(0, &block.finish()) }.unwrap();
     let slot = machine.area.link_address(placed.links.start as usize);
 
     // 見つからない間はつながない

@@ -14,6 +14,13 @@ const LOW: u64 = 0x40_0000;
 const NEXT: u64 = (TLB_SETS as u64) << PAGE_BITS;
 const RW: u64 = PTE_VALID | PTE_READ | PTE_WRITE | PTE_USER | PTE_ACCESSED | PTE_DIRTY;
 
+/// 実行ループのテストも使う
+impl Tlb {
+    pub fn is_executed(&self, linear: u64) -> bool {
+        self.executed.contains(linear >> PAGE_BITS)
+    }
+}
+
 struct Lab {
     memory: Vec<u8>,
     state: &'static mut State,
@@ -298,7 +305,7 @@ fn targets_are_computed_from_the_registers() {
     lab.state.registers[31] = 0x2000;
     let target = |word| {
         let insn = crate::decode::decode(word, crate::features::Features::NONE).unwrap();
-        super::target(lab.state, 0x40_0000, &insn)
+        super::target(&lab.state.registers, 0x40_0000, &insn)
     };
     let at = |address, bytes, write| {
         Some(Target {
