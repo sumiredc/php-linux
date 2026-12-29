@@ -15,15 +15,67 @@ pub struct Decoded {
     pub end: usize,
 }
 
+/// 命令の後に実行が進む先。位置はコードの外 (負の値も) を指しうる
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    /// 次の命令
+    Next,
+    /// 必ずこの位置へ飛ぶ。共通コードへの分岐 ([`crate::block::StubRef`]) は、飛び先を書き込む前なら 0 の
+    /// 距離を持ち、次の命令を指す
+    Jump(i64),
+    /// この位置か、次の命令
+    Branch(i64),
+    /// レジスタかメモリにある番地。次の命令には進まない
+    Indirect,
+}
+
 impl Decoded {
-    /// 直接の分岐の飛び先か、[`Inst::CodeAddress`] が指す位置。コードの外 (負の値も) を指しうる
-    pub fn target(&self) -> Option<i64> {
+    pub fn flow(&self) -> Flow {
         match self.inst {
-            Inst::Jump { relative }
-            | Inst::JumpIf { relative, .. }
-            | Inst::CodeAddress { relative, .. } => Some(self.end as i64 + i64::from(relative)),
+            Inst::Jump { relative } => Flow::Jump(self.position(relative)),
+            Inst::JumpIf { relative, .. } => Flow::Branch(self.position(relative)),
+            Inst::JumpRegister { .. } | Inst::JumpMemory { .. } | Inst::Return => Flow::Indirect,
+            Inst::Move { .. }
+            | Inst::MoveImmediate { .. }
+            | Inst::Load { .. }
+            | Inst::ExtendRegister { .. }
+            | Inst::Store { .. }
+            | Inst::Address { .. }
+            | Inst::CodeAddress { .. }
+            | Inst::Alu { .. }
+            | Inst::AluImmediate { .. }
+            | Inst::CompareMemory { .. }
+            | Inst::Test { .. }
+            | Inst::TestImmediate { .. }
+            | Inst::Shift { .. }
+            | Inst::ShiftByCl { .. }
+            | Inst::ShiftRightDouble { .. }
+            | Inst::Unary { .. }
+            | Inst::Wide { .. }
+            | Inst::Multiply { .. }
+            | Inst::SignOfRax { .. }
+            | Inst::ReverseBytes { .. }
+            | Inst::HighestBit { .. }
+            | Inst::MoveIf { .. }
+            | Inst::SetIf { .. }
+            | Inst::BitTest { .. }
+            | Inst::ComplementCarry
+            | Inst::FlagsToAh
+            | Inst::AhToFlags
+            | Inst::AddAl { .. } => Flow::Next,
+        }
+    }
+
+    /// [`Inst::CodeAddress`] が `dst` に入れる位置。コードの外 (負の値も) を指しうる
+    pub fn code_address(&self) -> Option<i64> {
+        match self.inst {
+            Inst::CodeAddress { relative, .. } => Some(self.position(relative)),
             _ => None,
         }
+    }
+
+    fn position(&self, relative: i32) -> i64 {
+        self.end as i64 + i64::from(relative)
     }
 }
 
@@ -430,7 +482,7 @@ impl Decoder<'_> {
                 }
                 Inst::BitTest {
                     reg: modrm.register()?,
-                    bit: self.count(Width::W64)?,
+                    bit: self.byte().filter(|bit| *bit < 64)?,
                 }
             }
             0xc8..=0xcf => Inst::ReverseBytes {
@@ -622,13 +674,13 @@ impl Decoder<'_> {
         self.take().map(i32::from_le_bytes)
     }
 
-    /// CPU は幅で割った余りを使うため、幅以上の値は冗長になる
+    /// ずらす回数。CPU は幅で割った余りを使うため、幅以上の値は冗長になる。0 は作らない
     fn count(&mut self, width: Width) -> Option<u8> {
         let bits = match width {
             Width::W32 => 32,
             Width::W64 => 64,
         };
-        self.byte().filter(|count| *count < bits)
+        self.byte().filter(|count| (1..bits).contains(count))
     }
 }
 

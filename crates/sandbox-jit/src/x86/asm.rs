@@ -95,7 +95,10 @@ fn check_count(width: Width, count: u8) {
         Width::W32 => 32,
         Width::W64 => 64,
     };
-    assert!(count < bits, "{bits} ビットの値を {count} ビットずらす");
+    assert!(
+        (1..bits).contains(&count),
+        "{bits} ビットの値を {count} ビットずらす"
+    );
 }
 
 impl Assembler {
@@ -279,7 +282,7 @@ impl Assembler {
                 self.op(W32, &opcode, Field::Digit(0), Rm::Byte(dst));
             }
             Inst::BitTest { reg, bit } => {
-                check_count(W64, bit);
+                assert!(bit < 64, "64 ビットの値のビット {bit}");
                 self.op(W64, &[0x0f, 0xba], Field::Digit(4), Rm::Reg(reg));
                 self.code.push(bit);
             }

@@ -162,8 +162,8 @@ pub enum Cond {
 
 /// 命令。
 ///
-/// `relative` は、その命令の直後からの距離。`count` は幅より小さい値だけにする。
-/// `imm` は、64 ビットの演算では符号拡張する。
+/// `relative` は、その命令の直後からの距離。`count` は、1 以上で幅より小さい値だけにする
+/// (0 はフラグの扱いが変わるため、代わりに `Move` を使う)。`imm` は、64 ビットの演算では符号拡張する。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inst {
     /// MOV。フラグは変わらない
@@ -283,6 +283,7 @@ pub enum Inst {
         reg: Gpr,
     },
     /// BSR。立っている一番上のビットの番号。`src` が 0 なら、ZF が立ち、`dst` は不定
+    /// (実際の CPU では元の値が残り、32 ビットでも上位は 0 にならない)
     HighestBit {
         width: Width,
         dst: Gpr,
@@ -377,7 +378,15 @@ impl From<Size> for Part {
 pub struct Access {
     pub mem: Mem,
     pub size: Size,
-    pub write: bool,
+    pub kind: AccessKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessKind {
+    Read,
+    Write,
+    /// 1 つの命令で読んで書く
+    ReadWrite,
 }
 
 /// フラグの集まり
@@ -435,23 +444,40 @@ const fn part(reg: Gpr, part: Part) -> Option<Operand> {
     Some(Operand { reg, part })
 }
 
+impl Mem {
+    fn operands(self) -> [Option<Operand>; 2] {
+        let index = self.index.and_then(|(index, _)| part(index, Part::Full));
+        [part(self.base, Part::Full), index]
+    }
+
+    /// 番地の計算に使うレジスタ
+    pub fn registers(self) -> impl Iterator<Item = Operand> + use<> {
+        self.operands().into_iter().flatten()
+    }
+}
+
 impl Inst {
-    /// 値を読むレジスタ。LAHF などの暗黙の物も含む。
-    ///
-    /// メモリの番地に使うレジスタは含まない ([`Inst::memory`] の `mem` を見る)。番地を計算するだけの
-    /// [`Inst::Address`] では含む。
+    /// 読むレジスタの全て。同じ物が 2 回出ることがある
     pub fn reads(&self) -> impl Iterator<Item = Operand> + use<> {
+        let address = self.memory().map(|access| access.mem.registers());
+        self.value_reads().chain(address.into_iter().flatten())
+    }
+
+    /// 値として読むレジスタ。LAHF などの暗黙の物も含む。
+    ///
+    /// 触るメモリの番地だけに使う物は含まない ([`Inst::memory`] の `mem` を見る)。番地を計算するだけの
+    /// [`Inst::Address`] では含む。
+    pub fn value_reads(&self) -> impl Iterator<Item = Operand> + use<> {
         use Gpr::{Rax, Rcx, Rdx, Rsp};
         let operands = match *self {
             Self::Move { width, src, .. } => [part(src, width.into()), None, None],
             Self::ExtendRegister { size, src, .. } | Self::Store { size, src, .. } => {
                 [part(src, size.into()), None, None]
             }
-            Self::Address { mem, .. } => [
-                part(mem.base, Part::Full),
-                mem.index.and_then(|(index, _)| part(index, Part::Full)),
-                None,
-            ],
+            Self::Address { mem, .. } => {
+                let [base, index] = mem.operands();
+                [base, index, None]
+            }
             Self::Alu {
                 width, dst, src, ..
             }
@@ -483,7 +509,7 @@ impl Inst {
                 [part(Rax, width.into()), part(operand, width.into()), high]
             }
             Self::SignOfRax { width } => [part(Rax, width.into()), None, None],
-            // src が 0 のときに dst の元の値が残る CPU があり、幅によらず 64 ビットが残りうる
+            // src が 0 なら、幅によらず dst の 64 ビットが残る
             Self::HighestBit { width, dst, src } => {
                 [part(src, width.into()), part(dst, Part::Full), None]
             }
@@ -522,11 +548,12 @@ impl Inst {
             }
             | Self::Multiply { width, dst, .. }
             | Self::ReverseBytes { width, reg: dst }
-            | Self::HighestBit { width, dst, .. }
             | Self::MoveIf { width, dst, .. } => [part(dst, width.into()), None],
             Self::MoveImmediate { dst, .. }
             | Self::Address { dst, .. }
-            | Self::CodeAddress { dst, .. } => [part(dst, Part::Full), None],
+            | Self::CodeAddress { dst, .. }
+            // 32 ビットでも、上位が 0 になるとは限らない
+            | Self::HighestBit { dst, .. } => [part(dst, Part::Full), None],
             Self::Load {
                 size, extend, dst, ..
             }
@@ -562,21 +589,92 @@ impl Inst {
 
     /// 触るメモリ。どの命令も 1 か所まで
     pub fn memory(&self) -> Option<Access> {
-        let (mem, size, write) = match *self {
-            Self::Load { size, mem, .. } => (mem, size, false),
-            Self::Store { size, mem, .. } => (mem, size, true),
-            Self::CompareMemory { mem, .. } | Self::JumpMemory { mem } => (mem, Size::B8, false),
+        let (mem, size, kind) = match *self {
+            Self::Load { size, mem, .. } => (mem, size, AccessKind::Read),
+            Self::Store { size, mem, .. } => (mem, size, AccessKind::Write),
+            Self::CompareMemory { mem, .. } | Self::JumpMemory { mem } => {
+                (mem, Size::B8, AccessKind::Read)
+            }
             Self::Return => {
                 let top = Mem {
                     base: Gpr::Rsp,
                     index: None,
                     displacement: 0,
                 };
-                (top, Size::B8, false)
+                (top, Size::B8, AccessKind::Read)
             }
-            _ => return None,
+            Self::Move { .. }
+            | Self::MoveImmediate { .. }
+            | Self::ExtendRegister { .. }
+            | Self::Address { .. }
+            | Self::CodeAddress { .. }
+            | Self::Alu { .. }
+            | Self::AluImmediate { .. }
+            | Self::Test { .. }
+            | Self::TestImmediate { .. }
+            | Self::Shift { .. }
+            | Self::ShiftByCl { .. }
+            | Self::ShiftRightDouble { .. }
+            | Self::Unary { .. }
+            | Self::Wide { .. }
+            | Self::Multiply { .. }
+            | Self::SignOfRax { .. }
+            | Self::ReverseBytes { .. }
+            | Self::HighestBit { .. }
+            | Self::MoveIf { .. }
+            | Self::SetIf { .. }
+            | Self::BitTest { .. }
+            | Self::ComplementCarry
+            | Self::FlagsToAh
+            | Self::AhToFlags
+            | Self::AddAl { .. }
+            | Self::Jump { .. }
+            | Self::JumpIf { .. }
+            | Self::JumpRegister { .. } => return None,
         };
-        Some(Access { mem, size, write })
+        Some(Access { mem, size, kind })
+    }
+
+    /// 値によっては、除算の例外 (#DE) を起こす。メモリのフォールトは含まない
+    pub fn can_raise_divide_error(&self) -> bool {
+        match *self {
+            Self::Wide { op, .. } => match op {
+                WideOp::Div | WideOp::Idiv => true,
+                WideOp::Mul | WideOp::Imul => false,
+            },
+            Self::Move { .. }
+            | Self::MoveImmediate { .. }
+            | Self::Load { .. }
+            | Self::ExtendRegister { .. }
+            | Self::Store { .. }
+            | Self::Address { .. }
+            | Self::CodeAddress { .. }
+            | Self::Alu { .. }
+            | Self::AluImmediate { .. }
+            | Self::CompareMemory { .. }
+            | Self::Test { .. }
+            | Self::TestImmediate { .. }
+            | Self::Shift { .. }
+            | Self::ShiftByCl { .. }
+            | Self::ShiftRightDouble { .. }
+            | Self::Unary { .. }
+            | Self::Multiply { .. }
+            | Self::SignOfRax { .. }
+            | Self::ReverseBytes { .. }
+            | Self::HighestBit { .. }
+            | Self::MoveIf { .. }
+            | Self::SetIf { .. }
+            | Self::BitTest { .. }
+            | Self::ComplementCarry
+            | Self::FlagsToAh
+            | Self::AhToFlags
+            | Self::AddAl { .. }
+            | Self::Jump { .. }
+            | Self::JumpIf { .. }
+            | Self::JumpRegister { .. }
+            | Self::JumpMemory { .. }
+            | Self::Return => false,
+        }
     }
 
     pub fn flags(&self) -> FlagEffect {
@@ -614,10 +712,7 @@ impl Inst {
             | Self::Unary {
                 op: UnaryOp::Neg, ..
             } => keeps(ALL),
-            // 0 だけずらすと、どのフラグも変わらない。OF は 1 だけずらすときに限り決まる
-            Self::Shift { count: 0, .. } | Self::ShiftRightDouble { count: 0, .. } => {
-                FlagEffect::default()
-            }
+            // OF は 1 だけずらすときに限り決まる
             Self::Shift { op, count, .. } => {
                 let of = if count == 1 { OF } else { Flags::NONE };
                 match op {

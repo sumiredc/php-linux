@@ -1,6 +1,6 @@
 use super::Extend;
 use super::asm::Assembler;
-use super::decode::{Decoded, decode};
+use super::decode::{Decoded, Flow, decode};
 use super::*;
 
 use AluOp::{Adc, Add, And, Cmp, Or, Sbb, Sub, Xor};
@@ -102,7 +102,7 @@ fn all_forms(mut visit: impl FnMut(Inst)) {
         visit(JumpRegister { reg });
         for width in WIDTHS {
             for op in SHIFTS {
-                for count in 0..bits(width) {
+                for count in 1..bits(width) {
                     visit(Shift {
                         width,
                         op,
@@ -204,7 +204,7 @@ fn register_pairs(width: Width, dst: Gpr, src: Gpr, visit: &mut impl FnMut(Inst)
         a: dst,
         b: src,
     });
-    for count in [0, 1, bits(width) - 1] {
+    for count in [1, 2, bits(width) - 1] {
         visit(ShiftRightDouble {
             width,
             dst,
@@ -783,11 +783,14 @@ fn branches_reach_their_targets() {
     let code = asm.finish();
     assert_eq!(code, from_hex("0f85faffffff f5 e900000000 488d05 edffffff"));
 
-    let target = |start| decode(&code, start).unwrap().target();
-    assert_eq!(target(0), Some(0));
-    assert_eq!(target(6), None);
-    assert_eq!(target(7), Some(12));
-    assert_eq!(target(12), Some(0));
+    let at = |start| decode(&code, start).unwrap();
+    assert_eq!(at(0).flow(), Flow::Branch(0));
+    assert_eq!(at(6).flow(), Flow::Next);
+    assert_eq!(at(7).flow(), Flow::Jump(12));
+    // 番地を作るだけの命令は、分岐ではない
+    assert_eq!(at(12).flow(), Flow::Next);
+    assert_eq!(at(12).code_address(), Some(0));
+    assert_eq!([0, 6, 7].map(|start| at(start).code_address()), [None; 3]);
 
     // 32 ビットを超えても負に変わらない
     let far = [
@@ -796,9 +799,9 @@ fn branches_reach_their_targets() {
         &bytes(Jump { relative: i32::MIN }),
     ]
     .concat();
-    let target = |start| decode(&far, start).unwrap().target();
-    assert_eq!(target(8), Some(13 + i64::from(i32::MAX)));
-    assert_eq!(target(13), Some(18 + i64::from(i32::MIN)));
+    let flow = |start| decode(&far, start).unwrap().flow();
+    assert_eq!(flow(8), Flow::Jump(13 + i64::from(i32::MAX)));
+    assert_eq!(flow(13), Flow::Jump(18 + i64::from(i32::MIN)));
 }
 
 /// 変換器が作らないバイト列は、意味が同じでも拒否する。
@@ -862,6 +865,9 @@ fn other_encodings_are_refused() {
         ("4805ffffff7f", "add rax, imm の短い形"),
         ("eb00", "8 ビットの jmp"),
         ("7400", "8 ビットの je"),
+        ("c1e000", "shl eax, 0"),
+        ("48c1c800", "ror rax, 0"),
+        ("0facc800", "shrd eax, ecx, 0"),
         ("c1e020", "shl eax, 32"),
         ("48c1e040", "shl rax, 64"),
         ("480fbae040", "bt rax, 64"),
@@ -994,6 +1000,18 @@ fn operands_outside_the_forms_are_refused() {
             dst: Rax,
             count: 32,
         },
+        Shift {
+            width: W64,
+            op: ShiftOp::RotateLeft,
+            dst: Rax,
+            count: 0,
+        },
+        ShiftRightDouble {
+            width: W32,
+            dst: Rax,
+            high: Rcx,
+            count: 0,
+        },
         BitTest { reg: Rax, bit: 64 },
     ] {
         assert!(
@@ -1003,164 +1021,312 @@ fn operands_outside_the_forms_are_refused() {
     }
 }
 
-/// 名前に出ないレジスタと、一部だけの書き込み。検証器の前提になる
+const FLAGS: [(char, Flags); 6] = [
+    ('O', Flags::OF),
+    ('S', Flags::SF),
+    ('Z', Flags::ZF),
+    ('A', Flags::AF),
+    ('P', Flags::PF),
+    ('C', Flags::CF),
+];
+
+/// アセンブラの書き方のレジスタ名。大きさも表す
+fn names(operands: impl Iterator<Item = Operand>) -> String {
+    let name = |operand: Operand| {
+        let name = format!("{:?}", operand.reg).to_lowercase();
+        let numbered = name[1..].starts_with(|c: char| c.is_ascii_digit());
+        let short = &name[1..];
+        match operand.part {
+            Part::Full => name,
+            Part::Low32 if numbered => format!("{name}d"),
+            Part::Low32 => format!("e{short}"),
+            Part::Low16 => short.to_owned(),
+            Part::Low8 => format!("{}l", &short[..1]),
+            Part::High8 => format!("{}h", &short[..1]),
+        }
+    };
+    operands.map(name).collect::<Vec<_>>().join(" ")
+}
+
+fn flag_reads(inst: Inst) -> String {
+    let reads = inst.flags().reads;
+    let read = FLAGS.iter().filter(|(_, flag)| reads.contains(*flag));
+    read.map(|(name, _)| name).collect()
+}
+
+/// OF、SF、ZF、AF、PF、CF の順に、決まる物を D、不定か残りうる物を ?、変わらない物を - で表す
+fn flag_writes(inst: Inst) -> String {
+    let FlagEffect {
+        defined, unknown, ..
+    } = inst.flags();
+    let effect = |flag| match (defined.contains(flag), unknown.contains(flag)) {
+        (true, false) => 'D',
+        (false, true) => '?',
+        (false, false) => '-',
+        (true, true) => '!',
+    };
+    FLAGS.iter().map(|(_, flag)| effect(*flag)).collect()
+}
+
+/// 検証器の前提。期待値は CPU の仕様による。実装から写さない。
+///
+/// 列は、値として読むレジスタ、書くレジスタ、メモリ、読むフラグ、フラグへの影響。
 #[test]
-fn effects_name_what_an_instruction_touches() {
-    use Part::{Full, High8, Low8, Low16, Low32};
-    let reads = |inst: Inst| inst.reads().map(|o| (o.reg, o.part)).collect::<Vec<_>>();
-    let writes = |inst: Inst| inst.writes().map(|o| (o.reg, o.part)).collect::<Vec<_>>();
+fn effects_match_the_processor() {
+    use AccessKind::{Read, Write};
     let at = mem(Rdi, Some((R8, One)), 8);
+    #[rustfmt::skip]
+    let expected = [
+        (Move { width: W32, dst: Rbx, src: Rcx }, "ecx", "ebx", None, "", "------"),
+        (Alu { width: W32, op: Add, dst: Rbx, src: Rcx }, "ebx ecx", "ebx", None, "", "DDDDDD"),
+        (AluImmediate { width: W32, op: Add, dst: Rbx, imm: 1 }, "ebx", "ebx", None, "", "DDDDDD"),
+        (Alu { width: W32, op: Or, dst: Rbx, src: Rcx }, "ebx ecx", "ebx", None, "", "DDD?DD"),
+        (AluImmediate { width: W32, op: Or, dst: Rbx, imm: 1 }, "ebx", "ebx", None, "", "DDD?DD"),
+        (Alu { width: W32, op: Adc, dst: Rbx, src: Rcx }, "ebx ecx", "ebx", None, "C", "DDDDDD"),
+        (AluImmediate { width: W32, op: Adc, dst: Rbx, imm: 1 }, "ebx", "ebx", None, "C", "DDDDDD"),
+        (Alu { width: W32, op: Sbb, dst: Rbx, src: Rcx }, "ebx ecx", "ebx", None, "C", "DDDDDD"),
+        (AluImmediate { width: W32, op: Sbb, dst: Rbx, imm: 1 }, "ebx", "ebx", None, "C", "DDDDDD"),
+        (Alu { width: W32, op: And, dst: Rbx, src: Rcx }, "ebx ecx", "ebx", None, "", "DDD?DD"),
+        (AluImmediate { width: W32, op: And, dst: Rbx, imm: 1 }, "ebx", "ebx", None, "", "DDD?DD"),
+        (Alu { width: W32, op: Sub, dst: Rbx, src: Rcx }, "ebx ecx", "ebx", None, "", "DDDDDD"),
+        (AluImmediate { width: W32, op: Sub, dst: Rbx, imm: 1 }, "ebx", "ebx", None, "", "DDDDDD"),
+        (Alu { width: W32, op: Xor, dst: Rbx, src: Rcx }, "ebx ecx", "ebx", None, "", "DDD?DD"),
+        (AluImmediate { width: W32, op: Xor, dst: Rbx, imm: 1 }, "ebx", "ebx", None, "", "DDD?DD"),
+        (Alu { width: W32, op: Cmp, dst: Rbx, src: Rcx }, "ebx ecx", "", None, "", "DDDDDD"),
+        (AluImmediate { width: W32, op: Cmp, dst: Rbx, imm: 1 }, "ebx", "", None, "", "DDDDDD"),
+        (Test { width: W32, a: Rbx, b: Rcx }, "ebx ecx", "", None, "", "DDD?DD"),
+        (TestImmediate { width: W32, reg: Rbx, imm: 1 }, "ebx", "", None, "", "DDD?DD"),
+        (Shift { width: W32, op: ShiftOp::RotateLeft, dst: Rbx, count: 1 }, "ebx", "ebx", None, "", "D----D"),
+        (Shift { width: W32, op: ShiftOp::RotateLeft, dst: Rbx, count: 2 }, "ebx", "ebx", None, "", "?----D"),
+        (Shift { width: W32, op: ShiftOp::RotateLeft, dst: Rbx, count: 31 }, "ebx", "ebx", None, "", "?----D"),
+        (ShiftByCl { width: W32, op: ShiftOp::RotateLeft, dst: Rbx }, "ebx cl", "ebx", None, "", "?----?"),
+        (Shift { width: W32, op: ShiftOp::RotateRight, dst: Rbx, count: 1 }, "ebx", "ebx", None, "", "D----D"),
+        (Shift { width: W32, op: ShiftOp::RotateRight, dst: Rbx, count: 2 }, "ebx", "ebx", None, "", "?----D"),
+        (Shift { width: W32, op: ShiftOp::RotateRight, dst: Rbx, count: 31 }, "ebx", "ebx", None, "", "?----D"),
+        (ShiftByCl { width: W32, op: ShiftOp::RotateRight, dst: Rbx }, "ebx cl", "ebx", None, "", "?----?"),
+        (Shift { width: W32, op: ShiftOp::Left, dst: Rbx, count: 1 }, "ebx", "ebx", None, "", "DDD?DD"),
+        (Shift { width: W32, op: ShiftOp::Left, dst: Rbx, count: 2 }, "ebx", "ebx", None, "", "?DD?DD"),
+        (Shift { width: W32, op: ShiftOp::Left, dst: Rbx, count: 31 }, "ebx", "ebx", None, "", "?DD?DD"),
+        (ShiftByCl { width: W32, op: ShiftOp::Left, dst: Rbx }, "ebx cl", "ebx", None, "", "??????"),
+        (Shift { width: W32, op: ShiftOp::LogicalRight, dst: Rbx, count: 1 }, "ebx", "ebx", None, "", "DDD?DD"),
+        (Shift { width: W32, op: ShiftOp::LogicalRight, dst: Rbx, count: 2 }, "ebx", "ebx", None, "", "?DD?DD"),
+        (Shift { width: W32, op: ShiftOp::LogicalRight, dst: Rbx, count: 31 }, "ebx", "ebx", None, "", "?DD?DD"),
+        (ShiftByCl { width: W32, op: ShiftOp::LogicalRight, dst: Rbx }, "ebx cl", "ebx", None, "", "??????"),
+        (Shift { width: W32, op: ShiftOp::ArithmeticRight, dst: Rbx, count: 1 }, "ebx", "ebx", None, "", "DDD?DD"),
+        (Shift { width: W32, op: ShiftOp::ArithmeticRight, dst: Rbx, count: 2 }, "ebx", "ebx", None, "", "?DD?DD"),
+        (Shift { width: W32, op: ShiftOp::ArithmeticRight, dst: Rbx, count: 31 }, "ebx", "ebx", None, "", "?DD?DD"),
+        (ShiftByCl { width: W32, op: ShiftOp::ArithmeticRight, dst: Rbx }, "ebx cl", "ebx", None, "", "??????"),
+        (ShiftRightDouble { width: W32, dst: Rbx, high: Rcx, count: 1 }, "ebx ecx", "ebx", None, "", "DDD?DD"),
+        (ShiftRightDouble { width: W32, dst: Rbx, high: Rcx, count: 2 }, "ebx ecx", "ebx", None, "", "?DD?DD"),
+        (Unary { width: W32, op: UnaryOp::Not, reg: Rbx }, "ebx", "ebx", None, "", "------"),
+        (Unary { width: W32, op: UnaryOp::Neg, reg: Rbx }, "ebx", "ebx", None, "", "DDDDDD"),
+        (Wide { width: W32, op: WideOp::Mul, operand: R9 }, "eax r9d", "eax edx", None, "", "D????D"),
+        (Wide { width: W32, op: WideOp::Imul, operand: R9 }, "eax r9d", "eax edx", None, "", "D????D"),
+        (Wide { width: W32, op: WideOp::Div, operand: R9 }, "eax r9d edx", "eax edx", None, "", "??????"),
+        (Wide { width: W32, op: WideOp::Idiv, operand: R9 }, "eax r9d edx", "eax edx", None, "", "??????"),
+        (Multiply { width: W32, dst: Rbx, src: Rcx }, "ebx ecx", "ebx", None, "", "D????D"),
+        (SignOfRax { width: W32 }, "eax", "edx", None, "", "------"),
+        (ReverseBytes { width: W32, reg: Rbx }, "ebx", "ebx", None, "", "------"),
+        // 元が 0 なら dst の 64 ビットが残るため、32 ビットでも全体を読み書きする
+        (HighestBit { width: W32, dst: Rbx, src: Rcx }, "ecx rbx", "rbx", None, "", "??D???"),
+        (Move { width: W64, dst: Rbx, src: Rcx }, "rcx", "rbx", None, "", "------"),
+        (Alu { width: W64, op: Add, dst: Rbx, src: Rcx }, "rbx rcx", "rbx", None, "", "DDDDDD"),
+        (AluImmediate { width: W64, op: Add, dst: Rbx, imm: 1 }, "rbx", "rbx", None, "", "DDDDDD"),
+        (Alu { width: W64, op: Or, dst: Rbx, src: Rcx }, "rbx rcx", "rbx", None, "", "DDD?DD"),
+        (AluImmediate { width: W64, op: Or, dst: Rbx, imm: 1 }, "rbx", "rbx", None, "", "DDD?DD"),
+        (Alu { width: W64, op: Adc, dst: Rbx, src: Rcx }, "rbx rcx", "rbx", None, "C", "DDDDDD"),
+        (AluImmediate { width: W64, op: Adc, dst: Rbx, imm: 1 }, "rbx", "rbx", None, "C", "DDDDDD"),
+        (Alu { width: W64, op: Sbb, dst: Rbx, src: Rcx }, "rbx rcx", "rbx", None, "C", "DDDDDD"),
+        (AluImmediate { width: W64, op: Sbb, dst: Rbx, imm: 1 }, "rbx", "rbx", None, "C", "DDDDDD"),
+        (Alu { width: W64, op: And, dst: Rbx, src: Rcx }, "rbx rcx", "rbx", None, "", "DDD?DD"),
+        (AluImmediate { width: W64, op: And, dst: Rbx, imm: 1 }, "rbx", "rbx", None, "", "DDD?DD"),
+        (Alu { width: W64, op: Sub, dst: Rbx, src: Rcx }, "rbx rcx", "rbx", None, "", "DDDDDD"),
+        (AluImmediate { width: W64, op: Sub, dst: Rbx, imm: 1 }, "rbx", "rbx", None, "", "DDDDDD"),
+        (Alu { width: W64, op: Xor, dst: Rbx, src: Rcx }, "rbx rcx", "rbx", None, "", "DDD?DD"),
+        (AluImmediate { width: W64, op: Xor, dst: Rbx, imm: 1 }, "rbx", "rbx", None, "", "DDD?DD"),
+        (Alu { width: W64, op: Cmp, dst: Rbx, src: Rcx }, "rbx rcx", "", None, "", "DDDDDD"),
+        (AluImmediate { width: W64, op: Cmp, dst: Rbx, imm: 1 }, "rbx", "", None, "", "DDDDDD"),
+        (Test { width: W64, a: Rbx, b: Rcx }, "rbx rcx", "", None, "", "DDD?DD"),
+        (TestImmediate { width: W64, reg: Rbx, imm: 1 }, "rbx", "", None, "", "DDD?DD"),
+        (Shift { width: W64, op: ShiftOp::RotateLeft, dst: Rbx, count: 1 }, "rbx", "rbx", None, "", "D----D"),
+        (Shift { width: W64, op: ShiftOp::RotateLeft, dst: Rbx, count: 2 }, "rbx", "rbx", None, "", "?----D"),
+        (Shift { width: W64, op: ShiftOp::RotateLeft, dst: Rbx, count: 63 }, "rbx", "rbx", None, "", "?----D"),
+        (ShiftByCl { width: W64, op: ShiftOp::RotateLeft, dst: Rbx }, "rbx cl", "rbx", None, "", "?----?"),
+        (Shift { width: W64, op: ShiftOp::RotateRight, dst: Rbx, count: 1 }, "rbx", "rbx", None, "", "D----D"),
+        (Shift { width: W64, op: ShiftOp::RotateRight, dst: Rbx, count: 2 }, "rbx", "rbx", None, "", "?----D"),
+        (Shift { width: W64, op: ShiftOp::RotateRight, dst: Rbx, count: 63 }, "rbx", "rbx", None, "", "?----D"),
+        (ShiftByCl { width: W64, op: ShiftOp::RotateRight, dst: Rbx }, "rbx cl", "rbx", None, "", "?----?"),
+        (Shift { width: W64, op: ShiftOp::Left, dst: Rbx, count: 1 }, "rbx", "rbx", None, "", "DDD?DD"),
+        (Shift { width: W64, op: ShiftOp::Left, dst: Rbx, count: 2 }, "rbx", "rbx", None, "", "?DD?DD"),
+        (Shift { width: W64, op: ShiftOp::Left, dst: Rbx, count: 63 }, "rbx", "rbx", None, "", "?DD?DD"),
+        (ShiftByCl { width: W64, op: ShiftOp::Left, dst: Rbx }, "rbx cl", "rbx", None, "", "??????"),
+        (Shift { width: W64, op: ShiftOp::LogicalRight, dst: Rbx, count: 1 }, "rbx", "rbx", None, "", "DDD?DD"),
+        (Shift { width: W64, op: ShiftOp::LogicalRight, dst: Rbx, count: 2 }, "rbx", "rbx", None, "", "?DD?DD"),
+        (Shift { width: W64, op: ShiftOp::LogicalRight, dst: Rbx, count: 63 }, "rbx", "rbx", None, "", "?DD?DD"),
+        (ShiftByCl { width: W64, op: ShiftOp::LogicalRight, dst: Rbx }, "rbx cl", "rbx", None, "", "??????"),
+        (Shift { width: W64, op: ShiftOp::ArithmeticRight, dst: Rbx, count: 1 }, "rbx", "rbx", None, "", "DDD?DD"),
+        (Shift { width: W64, op: ShiftOp::ArithmeticRight, dst: Rbx, count: 2 }, "rbx", "rbx", None, "", "?DD?DD"),
+        (Shift { width: W64, op: ShiftOp::ArithmeticRight, dst: Rbx, count: 63 }, "rbx", "rbx", None, "", "?DD?DD"),
+        (ShiftByCl { width: W64, op: ShiftOp::ArithmeticRight, dst: Rbx }, "rbx cl", "rbx", None, "", "??????"),
+        (ShiftRightDouble { width: W64, dst: Rbx, high: Rcx, count: 1 }, "rbx rcx", "rbx", None, "", "DDD?DD"),
+        (ShiftRightDouble { width: W64, dst: Rbx, high: Rcx, count: 2 }, "rbx rcx", "rbx", None, "", "?DD?DD"),
+        (Unary { width: W64, op: UnaryOp::Not, reg: Rbx }, "rbx", "rbx", None, "", "------"),
+        (Unary { width: W64, op: UnaryOp::Neg, reg: Rbx }, "rbx", "rbx", None, "", "DDDDDD"),
+        (Wide { width: W64, op: WideOp::Mul, operand: R9 }, "rax r9", "rax rdx", None, "", "D????D"),
+        (Wide { width: W64, op: WideOp::Imul, operand: R9 }, "rax r9", "rax rdx", None, "", "D????D"),
+        (Wide { width: W64, op: WideOp::Div, operand: R9 }, "rax r9 rdx", "rax rdx", None, "", "??????"),
+        (Wide { width: W64, op: WideOp::Idiv, operand: R9 }, "rax r9 rdx", "rax rdx", None, "", "??????"),
+        (Multiply { width: W64, dst: Rbx, src: Rcx }, "rbx rcx", "rbx", None, "", "D????D"),
+        (SignOfRax { width: W64 }, "rax", "rdx", None, "", "------"),
+        (ReverseBytes { width: W64, reg: Rbx }, "rbx", "rbx", None, "", "------"),
+        // 元が 0 なら dst の 64 ビットが残るため、32 ビットでも全体を読み書きする
+        (HighestBit { width: W64, dst: Rbx, src: Rcx }, "rcx rbx", "rbx", None, "", "??D???"),
+        (MoveImmediate { dst: Rbx, value: 1 }, "", "rbx", None, "", "------"),
+        (Load { size: B1, extend: Zero, dst: Rbx, mem: at }, "", "ebx", Some((Read, B1)), "", "------"),
+        (ExtendRegister { size: B1, extend: Zero, dst: Rbx, src: Rcx }, "cl", "ebx", None, "", "------"),
+        (Load { size: B2, extend: Zero, dst: Rbx, mem: at }, "", "ebx", Some((Read, B2)), "", "------"),
+        (ExtendRegister { size: B2, extend: Zero, dst: Rbx, src: Rcx }, "cx", "ebx", None, "", "------"),
+        (Load { size: B4, extend: Zero, dst: Rbx, mem: at }, "", "ebx", Some((Read, B4)), "", "------"),
+        (Load { size: B8, extend: Zero, dst: Rbx, mem: at }, "", "rbx", Some((Read, B8)), "", "------"),
+        (Load { size: B1, extend: Sign32, dst: Rbx, mem: at }, "", "ebx", Some((Read, B1)), "", "------"),
+        (ExtendRegister { size: B1, extend: Sign32, dst: Rbx, src: Rcx }, "cl", "ebx", None, "", "------"),
+        (Load { size: B2, extend: Sign32, dst: Rbx, mem: at }, "", "ebx", Some((Read, B2)), "", "------"),
+        (ExtendRegister { size: B2, extend: Sign32, dst: Rbx, src: Rcx }, "cx", "ebx", None, "", "------"),
+        (Load { size: B1, extend: Sign64, dst: Rbx, mem: at }, "", "rbx", Some((Read, B1)), "", "------"),
+        (ExtendRegister { size: B1, extend: Sign64, dst: Rbx, src: Rcx }, "cl", "rbx", None, "", "------"),
+        (Load { size: B2, extend: Sign64, dst: Rbx, mem: at }, "", "rbx", Some((Read, B2)), "", "------"),
+        (ExtendRegister { size: B2, extend: Sign64, dst: Rbx, src: Rcx }, "cx", "rbx", None, "", "------"),
+        (Load { size: B4, extend: Sign64, dst: Rbx, mem: at }, "", "rbx", Some((Read, B4)), "", "------"),
+        (ExtendRegister { size: B4, extend: Sign64, dst: Rbx, src: Rcx }, "ecx", "rbx", None, "", "------"),
+        (Store { size: B1, mem: at, src: Rcx }, "cl", "", Some((Write, B1)), "", "------"),
+        (Store { size: B2, mem: at, src: Rcx }, "cx", "", Some((Write, B2)), "", "------"),
+        (Store { size: B4, mem: at, src: Rcx }, "ecx", "", Some((Write, B4)), "", "------"),
+        (Store { size: B8, mem: at, src: Rcx }, "rcx", "", Some((Write, B8)), "", "------"),
+        (Address { dst: Rbx, mem: at }, "rdi r8", "rbx", None, "", "------"),
+        (CodeAddress { dst: Rbx, relative: 0 }, "", "rbx", None, "", "------"),
+        (CompareMemory { reg: Rbx, mem: at }, "rbx", "", Some((Read, B8)), "", "DDDDDD"),
+        (BitTest { reg: Rbx, bit: 1 }, "rbx", "", None, "", "??-??D"),
+        (ComplementCarry, "", "", None, "C", "-----D"),
+        (FlagsToAh, "", "ah", None, "SZAPC", "------"),
+        (AhToFlags, "ah", "", None, "", "-DDDDD"),
+        (AddAl { imm: 1 }, "al", "al", None, "", "DDDDDD"),
+        (Jump { relative: 0 }, "", "", None, "", "------"),
+        (JumpRegister { reg: Rbx }, "rbx", "", None, "", "------"),
+        (JumpMemory { mem: at }, "", "", Some((Read, B8)), "", "------"),
+    ];
+    let conditions = [
+        (Cond::Overflow, "O"),
+        (Cond::NotOverflow, "O"),
+        (Cond::Below, "C"),
+        (Cond::AboveOrEqual, "C"),
+        (Cond::Equal, "Z"),
+        (Cond::NotEqual, "Z"),
+        (Cond::BelowOrEqual, "ZC"),
+        (Cond::Above, "ZC"),
+        (Cond::Sign, "S"),
+        (Cond::NotSign, "S"),
+        (Cond::Less, "OS"),
+        (Cond::GreaterOrEqual, "OS"),
+        (Cond::LessOrEqual, "OSZ"),
+        (Cond::Greater, "OSZ"),
+    ];
 
-    let wide = |op| Wide {
-        width: W64,
-        op,
-        operand: R9,
+    let mut seen = Vec::new();
+    let mut check = |inst: Inst, reads, writes, memory: Option<Access>, flags_read, flags| {
+        seen.push(std::mem::discriminant(&inst));
+        assert_eq!(names(inst.value_reads()), reads, "{inst:?}");
+        assert_eq!(names(inst.writes()), writes, "{inst:?}");
+        assert_eq!(inst.memory(), memory, "{inst:?}");
+        assert_eq!(flag_reads(inst), flags_read, "{inst:?}");
+        assert_eq!(flag_writes(inst), flags, "{inst:?}");
     };
-    assert_eq!(reads(wide(WideOp::Mul)), [(Rax, Full), (R9, Full)]);
-    assert_eq!(
-        reads(wide(WideOp::Idiv)),
-        [(Rax, Full), (R9, Full), (Rdx, Full)]
-    );
-    assert_eq!(writes(wide(WideOp::Div)), [(Rax, Full), (Rdx, Full)]);
-    let sign = SignOfRax { width: W32 };
-    assert_eq!(
-        (reads(sign), writes(sign)),
-        (vec![(Rax, Low32)], vec![(Rdx, Low32)])
-    );
-    let by_cl = ShiftByCl {
-        width: W32,
-        op: ShiftOp::Left,
-        dst: Rbx,
-    };
-    assert_eq!(reads(by_cl), [(Rbx, Low32), (Rcx, Low8)]);
-
-    let set = SetIf {
-        cond: Cond::Equal,
-        dst: Rsi,
-    };
-    assert_eq!((reads(set), writes(set)), (vec![], vec![(Rsi, Low8)]));
-    assert_eq!(writes(FlagsToAh), [(Rax, High8)]);
-    assert_eq!(reads(AhToFlags), [(Rax, High8)]);
-    let compare = Alu {
-        width: W64,
-        op: Cmp,
-        dst: Rax,
-        src: Rcx,
-    };
-    assert_eq!((reads(compare).len(), writes(compare)), (2, vec![]));
-    let highest = HighestBit {
-        width: W32,
-        dst: Rax,
-        src: Rcx,
-    };
-    assert_eq!(reads(highest), [(Rcx, Low32), (Rax, Full)]);
-
-    // 番地のレジスタは、メモリに触る命令では reads に出ない
-    let store = Store {
-        size: B2,
-        mem: at,
-        src: Rdx,
-    };
-    assert_eq!((reads(store), writes(store)), (vec![(Rdx, Low16)], vec![]));
-    let access = |size, write| {
-        Some(Access {
+    for (inst, reads, writes, memory, flags_read, flags) in expected {
+        let memory = memory.map(|(kind, size)| Access {
             mem: at,
             size,
-            write,
-        })
-    };
-    assert_eq!(store.memory(), access(B2, true));
-    let address = Address { dst: Rax, mem: at };
-    assert_eq!(reads(address), [(Rdi, Full), (R8, Full)]);
-    assert_eq!(address.memory(), None);
-    assert_eq!(JumpMemory { mem: at }.memory(), access(B8, false));
-    let compare = CompareMemory { reg: Rdx, mem: at };
-    assert_eq!(compare.memory(), access(B8, false));
+            kind,
+        });
+        check(inst, reads, writes, memory, flags_read, flags);
+    }
+    // 番地 RSP から読み、RSP を進める
+    let top = Some(Access {
+        mem: mem(Rsp, None, 0),
+        size: B8,
+        kind: Read,
+    });
+    check(Return, "rsp", "rsp", top, "", "------");
+    assert_eq!(conditions.map(|(cond, _)| cond), CONDITIONS);
+    for (cond, read) in conditions {
+        for (width, reads, writes) in [(W32, "ebx ecx", "ebx"), (W64, "rbx rcx", "rbx")] {
+            let inst = MoveIf {
+                width,
+                cond,
+                dst: Rbx,
+                src: Rcx,
+            };
+            check(inst, reads, writes, None, read, "------");
+        }
+        let set = SetIf { cond, dst: Rbx };
+        check(set, "", "bl", None, read, "------");
+        let jump = JumpIf { cond, relative: 0 };
+        check(jump, "", "", None, read, "------");
+    }
+    all_forms(|inst| {
+        let kind = std::mem::discriminant(&inst);
+        assert!(seen.contains(&kind), "表にない: {inst:?}");
+    });
+}
 
-    for (extend, size, part) in [
-        (Zero, B1, Low32),
-        (Zero, B8, Full),
-        (Sign32, B1, Low32),
-        (Sign64, B1, Full),
+/// `reads` は、`value_reads` に番地のレジスタを足した物になる。
+#[test]
+fn addresses_are_among_the_reads() {
+    let at = mem(Rdi, Some((R8, Eight)), 0);
+    let store = |mem| Store {
+        size: B1,
+        mem,
+        src: Rcx,
+    };
+    for (inst, reads) in [
+        (store(at), "cl rdi r8"),
+        (store(mem(R9, None, 0)), "cl r9"),
+        (CompareMemory { reg: Rbx, mem: at }, "rbx rdi r8"),
+        (JumpMemory { mem: at }, "rdi r8"),
+        (Address { dst: Rbx, mem: at }, "rdi r8"),
+        (
+            Move {
+                width: W32,
+                dst: Rbx,
+                src: Rcx,
+            },
+            "ecx",
+        ),
+        (Return, "rsp rsp"),
     ] {
-        let load = Load {
-            size,
-            extend,
-            dst: Rax,
-            mem: at,
-        };
-        assert_eq!(writes(load), [(Rax, part)]);
+        assert_eq!(names(inst.reads()), reads, "{inst:?}");
     }
 }
 
+/// 次の命令へ進まない物と、除算の例外を起こしうる物は、他にない。
 #[test]
-fn flags_that_may_survive_are_not_defined() {
-    let effect = |reads, defined, unknown| FlagEffect {
-        reads,
-        defined,
-        unknown,
-    };
-    const NONE: Flags = Flags::NONE;
-    const CF_OF: Flags = Flags::CF.with(Flags::OF);
-    let shift = |op, count| {
-        Shift {
-            width: W64,
-            op,
-            dst: Rax,
-            count,
-        }
-        .flags()
-    };
-    assert_eq!(shift(ShiftOp::Left, 0), FlagEffect::default());
-    assert_eq!(
-        shift(ShiftOp::Left, 1),
-        effect(NONE, Flags::ALL.without(Flags::AF), Flags::AF)
-    );
-    assert_eq!(shift(ShiftOp::Left, 2).unknown, Flags::AF.with(Flags::OF));
-    // 残りは変わらない
-    assert_eq!(
-        shift(ShiftOp::RotateRight, 2),
-        effect(NONE, Flags::CF, Flags::OF)
-    );
-    let by_cl = |op| {
-        ShiftByCl {
-            width: W64,
-            op,
-            dst: Rax,
-        }
-        .flags()
-    };
-    assert_eq!(by_cl(ShiftOp::Left), effect(NONE, NONE, Flags::ALL));
-    assert_eq!(by_cl(ShiftOp::RotateLeft), effect(NONE, NONE, CF_OF));
-
-    let bit = BitTest { reg: Rax, bit: 1 }.flags();
-    assert_eq!(bit.defined, Flags::CF);
-    assert!(!bit.unknown.contains(Flags::ZF)); // ZF は残る
-    assert_eq!(ComplementCarry.flags(), effect(Flags::CF, Flags::CF, NONE));
-    assert_eq!(
-        AhToFlags.flags(),
-        effect(NONE, Flags::ALL.without(Flags::OF), NONE)
-    );
-    let add = |op| {
-        Alu {
-            width: W32,
-            op,
-            dst: Rax,
-            src: Rcx,
-        }
-        .flags()
-    };
-    assert_eq!(add(Adc), effect(Flags::CF, Flags::ALL, NONE));
-    assert_eq!(add(Xor).unknown, Flags::AF);
-
-    // 定まる物と不定の物は重ならず、条件は、使うフラグだけを読む
+fn only_known_instructions_leave_or_divide() {
     all_forms(|inst| {
-        let flags = inst.flags();
-        assert_eq!(flags.defined.without(flags.unknown), flags.defined);
+        let code = bytes(inst);
+        let flow = decode(&code, 0).unwrap().flow();
+        let end = code.len() as i64;
+        let expected = match inst {
+            Jump { relative } => Flow::Jump(end + i64::from(relative)),
+            JumpIf { relative, .. } => Flow::Branch(end + i64::from(relative)),
+            JumpRegister { .. } | JumpMemory { .. } | Return => Flow::Indirect,
+            _ => Flow::Next,
+        };
+        assert_eq!(flow, expected, "{inst:?}");
+        let divides = matches!(
+            inst,
+            Wide {
+                op: WideOp::Div | WideOp::Idiv,
+                ..
+            }
+        );
+        assert_eq!(inst.can_raise_divide_error(), divides, "{inst:?}");
     });
-    let below = JumpIf {
-        cond: Cond::BelowOrEqual,
-        relative: 0,
-    };
-    assert_eq!(below.flags(), effect(Flags::CF.with(Flags::ZF), NONE, NONE));
 }
