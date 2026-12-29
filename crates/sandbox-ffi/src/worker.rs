@@ -9,12 +9,19 @@
 //!
 //! `pidfd_open` (Linux 5.3) と `waitid(P_PIDFD)` (5.4) が要る。使えなければ、ワーカーを起動せずに
 //! エラーにする。
+//!
+//! # 期限
+//!
+//! ワーカーを信頼しないため、待つときだけでなく、送受信を繰り返すたびに [`Deadline`] を確かめる。少しずつ
+//! 送り続けられても、期限は延びない。期限の後にするのは [`Worker::destroy`] だけで、これも
+//! [`KILL_GRACE`] までしか待たない。
 
 use std::ffi::{CStr, CString, OsStr, c_void};
 use std::fs::{self, File};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use std::{io, mem, ptr};
 
 use sandbox_proto::{
@@ -27,7 +34,33 @@ const FILE_NAME: &str = "php-linux-worker";
 const LAST_FD: libc::c_int = IMAGE_FD;
 const _: () = assert!(WORKER_FD < IMAGE_FD);
 /// 通信路が切れてから、ワーカーの終了を待つ時間。普通は、切れるのとほぼ同時に終わる
-const EXIT_GRACE_MS: libc::c_int = 1000;
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+/// SIGKILL してから、終了を待つ時間。普通は数ミリ秒で終わる。カーネルの中で止まっているプロセスは、
+/// SIGKILL でもすぐには終わらない
+const KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// 1 回の呼び出しの期限。`CLOCK_MONOTONIC` で測るため、時刻の変更の影響は受けず、ホストのサスペンド中は
+/// 進まない。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Deadline {
+    at: Instant,
+    /// 期限を決めた設定の名前と値。文言に使う
+    source: (&'static str, Duration),
+}
+
+impl Deadline {
+    /// `start` から数える。
+    pub(crate) fn new(start: Instant, name: &'static str, limit: Duration) -> Self {
+        Self {
+            at: start + limit,
+            source: (name, limit),
+        }
+    }
+
+    fn passed(&self) -> bool {
+        Instant::now() >= self.at
+    }
+}
 
 /// ワーカーを使えなくなった理由。
 #[derive(Debug)]
@@ -38,6 +71,8 @@ pub(crate) enum Lost {
     Died,
     /// 決まりに反する物を送ってきた
     Violation(String),
+    /// 期限までに終わらなかった
+    TimedOut,
 }
 
 impl Lost {
@@ -97,12 +132,16 @@ impl<'a> Input<'a> {
 
 /// 起動したワーカー。破棄すると、強制終了して回収する。
 pub(crate) struct Worker {
+    /// 今の呼び出しの期限
+    deadline: Deadline,
     socket: OwnedFd,
     pidfd: OwnedFd,
     /// 起動したプロセス。fork した子プロセスで破棄されたら、fd を閉じるだけにする
     owner: u32,
     /// 終了を確かめた。通信路に残っている物は、まだ読める
     exited: bool,
+    /// 強制終了と回収を済ませた
+    destroyed: bool,
     decoder: Decoder<Reply>,
     buffer: Box<[u8]>,
     outbox: Vec<u8>,
@@ -114,8 +153,9 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    /// `dir` のワーカーを起動する。`image` は、起動したら閉じる。
-    pub(crate) fn spawn(dir: &Path, image: File) -> Result<Self, String> {
+    /// `dir` のワーカーを起動する。`image` は、起動したら閉じる。起動そのものは途中でやめられず、`deadline` は
+    /// その後の [`next`](Self::next) から働く。
+    pub(crate) fn spawn(dir: &Path, image: File, deadline: Deadline) -> Result<Self, String> {
         let path = dir.join(FILE_NAME);
         let failed = |what: &str, error| format!("{what}: {error}");
         probe_pidfd().map_err(|e| failed("pidfd を使えない (Linux 5.4 以上が要る)", e))?;
@@ -132,10 +172,12 @@ impl Worker {
             _ => failed("ワーカーの pidfd を開けない", e),
         })?;
         Ok(Self {
+            deadline,
             socket,
             pidfd,
             owner: std::process::id(),
             exited: false,
+            destroyed: false,
             decoder: Decoder::new(),
             buffer: vec![0; MAX_DATA].into(),
             outbox: preamble().to_vec(),
@@ -188,9 +230,10 @@ impl Worker {
         }
     }
 
-    /// 要求の処理中でないときに、まだ使えるかを確かめる。待たない。
-    pub(crate) fn check_idle(&mut self) -> Result<(), Lost> {
-        self.exited = self.exited || poll(&mut [readable(&self.pidfd)], 0);
+    /// 呼び出しを始める。待機中のワーカーが、まだ使えるかを確かめる。待たない。
+    pub(crate) fn begin(&mut self, deadline: Deadline) -> Result<(), Lost> {
+        self.deadline = deadline;
+        self.exited = self.exited || poll(&mut [readable(&self.pidfd)], Instant::now());
         match self.receive()? {
             None => Ok(()),
             Some(_) => Err(Lost::unexpected()),
@@ -202,8 +245,14 @@ impl Worker {
         match lost {
             Lost::Engine(message) => message,
             Lost::Violation(message) => format!("ワーカーとの通信の誤り: {message}"),
+            Lost::TimedOut => {
+                let (name, limit) = self.deadline.source;
+                let limit = limit.as_millis();
+                format!("{name} の {limit} ミリ秒を過ぎたため、VM を破棄した")
+            }
             Lost::Died => {
-                if !poll(&mut [readable(&self.pidfd)], EXIT_GRACE_MS) {
+                let until = self.deadline.at.min(Instant::now() + EXIT_GRACE);
+                if !poll(&mut [readable(&self.pidfd)], until) {
                     return "ワーカーが通信路を閉じた".into();
                 }
                 match reap(&self.pidfd) {
@@ -229,7 +278,7 @@ impl Worker {
 
     /// 送れるだけ送る。失敗しても、終わりの理由が届いていることがあるため、読む側で判断する。
     fn flush(&mut self, input: &mut Input) {
-        while !self.send_failed {
+        while !self.send_failed && !self.deadline.passed() {
             if self.sent == self.outbox.len() {
                 self.outbox.clear();
                 self.sent = 0;
@@ -268,6 +317,10 @@ impl Worker {
                 Some(reply) => return Ok(Some(reply)),
                 None => {}
             }
+            // 届いた分の処理は量に限りがあるため、ここで確かめれば足りる
+            if self.deadline.passed() {
+                return Err(Lost::TimedOut);
+            }
             // SAFETY: buffer は書き込める
             let count = unsafe {
                 libc::recv(
@@ -293,7 +346,7 @@ impl Worker {
         }
     }
 
-    /// 送受信できるようになるか、ワーカーが終わるまで待つ。
+    /// 送受信できるようになるか、ワーカーが終わるか、期限が来るまで待つ。
     ///
     /// 終了は通信路の切断だけに頼らない。他のスレッドが起動の途中に fork すると、その子プロセスが
     /// ワーカー側の fd を持ち続け、切断が伝わらないため。
@@ -303,15 +356,15 @@ impl Worker {
         if !self.outbox.is_empty() && !self.send_failed {
             fds[0].events |= libc::POLLOUT;
         }
-        poll(&mut fds, -1);
+        poll(&mut fds, self.deadline.at);
         self.exited = fds[1].revents != 0;
     }
-}
 
-impl Drop for Worker {
-    fn drop(&mut self) {
-        if self.is_forked() {
-            return;
+    /// 強制終了して回収する。[`KILL_GRACE`] までに終わらなければ、回収せずに `false` を返す。後でもう一度
+    /// 呼べば回収できる。
+    pub(crate) fn destroy(&mut self) -> bool {
+        if self.destroyed || self.is_forked() {
+            return true;
         }
         // SAFETY: fd は開いている。もう終わっていれば ESRCH になるだけ
         unsafe {
@@ -319,7 +372,17 @@ impl Drop for Worker {
             libc::shutdown(self.socket.as_raw_fd(), libc::SHUT_RDWR);
             kill(&self.pidfd);
         }
-        reap(&self.pidfd);
+        self.destroyed = poll(&mut [readable(&self.pidfd)], Instant::now() + KILL_GRACE);
+        if self.destroyed {
+            reap(&self.pidfd);
+        }
+        self.destroyed
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.destroy();
     }
 }
 
@@ -477,7 +540,13 @@ fn own_pidfd(pid: libc::pid_t) -> io::Result<OwnedFd> {
             // SAFETY: 起動した直後で、上に書いた偶然を除き、PID は自分の子を指す
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
-                while libc::waitpid(pid, ptr::null_mut(), 0) < 0 && interrupted() {}
+                // pidfd がなく poll で待てないため、短い間隔で調べる。0 は、まだ終わっていない
+                let give_up = Instant::now() + KILL_GRACE;
+                while libc::waitpid(pid, ptr::null_mut(), libc::WNOHANG) == 0
+                    && Instant::now() < give_up
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
             Err(error)
         }
@@ -527,15 +596,18 @@ enum End {
     Signal(i32),
 }
 
-/// 終了を待って回収する。他のコードが先に回収していたら `None`。
+/// 終わったワーカーを回収する。他のコードが先に回収していたら `None`。
+///
+/// 終わった後に呼ぶため普通は待たないが、デバッガーが付いていると待つことがあるため、`WNOHANG` を付ける。
 fn reap(pidfd: &OwnedFd) -> Option<End> {
-    let info = wait_child(pidfd, libc::WEXITED).ok()?;
-    // SAFETY: 成功した waitid が埋めている
+    let info = wait_child(pidfd, libc::WEXITED | libc::WNOHANG).ok()?;
+    // SAFETY: 成功した waitid が埋めている。回収できなければ、全て 0 のまま
     let status = unsafe { info.si_status() };
-    Some(match info.si_code {
-        libc::CLD_EXITED => End::Code(status),
-        _ => End::Signal(status),
-    })
+    match info.si_code {
+        0 => None,
+        libc::CLD_EXITED => Some(End::Code(status)),
+        _ => Some(End::Signal(status)),
+    }
 }
 
 fn wait_child(pidfd: &OwnedFd, options: libc::c_int) -> io::Result<libc::siginfo_t> {
@@ -560,11 +632,15 @@ fn readable(fd: &OwnedFd) -> libc::pollfd {
     }
 }
 
-/// どれかが使えるようになったら `true`。シグナルで起こされただけなら待ち直す。
-fn poll(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> bool {
+/// どれかが使えるようになるまで待つ。`until` が来たら `false`。過ぎていても、1 度は確かめる。
+fn poll(fds: &mut [libc::pollfd], until: Instant) -> bool {
     loop {
+        // シグナルが届き続けても延びないように、毎回計算し直す。切り捨てると、最後の 1 ミリ秒を休まずに回る
+        let left = until.saturating_duration_since(Instant::now());
+        let left = left.as_micros().div_ceil(1000);
+        let timeout = left.try_into().unwrap_or(libc::c_int::MAX);
         // SAFETY: fds は呼び出しの間有効
-        let count = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        let count = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if count >= 0 || !interrupted() {
             return count > 0;
         }

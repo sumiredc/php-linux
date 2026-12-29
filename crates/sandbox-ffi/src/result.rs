@@ -12,7 +12,6 @@ pub(crate) enum Status {
     Signaled,
     StartFailed,
     FileError,
-    #[expect(dead_code, reason = "#17 で使う")]
     Timeout,
     OutputLimit,
     SessionClosed,
@@ -100,6 +99,11 @@ impl Outcome {
             error: Some(Error { code, message }),
             ..Self::new(status)
         }
+    }
+
+    /// 失敗の理由。成功なら空。
+    pub(crate) fn message(&self) -> &str {
+        self.error.as_ref().map_or("", |error| &error.message)
     }
 
     pub(crate) fn alive(mut self, alive: bool) -> Self {

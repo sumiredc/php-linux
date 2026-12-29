@@ -89,9 +89,9 @@ final class ExecTest extends VmTestCase
             'UTF-8 ではない' => fn() => $session->exec(["\xff"]),
             'NUL を含む' => fn() => $session->exec(["a\0"]),
             '= を含む名前' => fn() => $session->exec(['a'], env: ['A=B' => '']),
-            // まだ対応していない制限を、黙って無視しない
-            '期限' => fn() => $session->exec(['a'], timeoutMs: 1000),
-            '出力の上限' => fn() => $session->exec(['a'], outputLimitBytes: 1000),
+            '無期限' => fn() => $session->exec(['a'], timeoutMs: 0),
+            '無制限の出力' => fn() => $session->exec(['a'], outputLimitBytes: 0),
+            '負の期限' => fn() => $session->exec(['a'], timeoutMs: -1),
         ] as $name => $call) {
             $e = self::assertThrows(InvalidArgumentException::class, $call);
             self::assertSame('invalid_request', $e->getErrorCode(), $name);
@@ -109,10 +109,11 @@ final class ExecTest extends VmTestCase
             new Config(image: ChildPhp::root() . '/lib/alpine.erofs'),
             new Config(image: "\xff"),
             new Config(jit: true),
-            new Config(bootTimeoutMs: 1000),
+            new Config(bootTimeoutMs: 0),
+            new Config(ioTimeoutMs: 0),
+            // まだ対応していない期限を、黙って無視しない
             new Config(sessionTimeoutMs: 1000),
             new Config(idleTimeoutMs: 1000),
-            new Config(ioTimeoutMs: 1000),
         ] as $config) {
             $e = self::assertThrows(InvalidArgumentException::class, fn() => Sandbox::open($config));
             self::assertFalse($e->isSessionAlive());
@@ -180,7 +181,7 @@ final class ExecTest extends VmTestCase
         self::assertThrows(CommandStartException::class, fn() => Sandbox::run(['no-such-command']));
         self::assertSame([], self::children());
         // 渡した値が届く
-        self::assertThrows(InvalidArgumentException::class, fn() => Sandbox::run(['a'], timeoutMs: 1));
+        self::assertThrows(InvalidArgumentException::class, fn() => Sandbox::run(['a'], timeoutMs: 0));
         self::assertThrows(InvalidArgumentException::class, fn() => Sandbox::run(['a'], env: ['=' => '']));
         self::assertThrows(InvalidArgumentException::class, fn() => Sandbox::run(['a'], '', new Config(jit: true)));
         self::assertSame([], self::children());
