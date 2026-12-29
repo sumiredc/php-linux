@@ -2,7 +2,8 @@
 //!
 //! go-linux の `internal/translate/x86translate.go` を手本にした (`LICENSE-go-linux`)。
 //!
-//! 命令を足すときは、[`supports`] と [`Builder::insn`] に加える。ブロックの始まりと終わり、命令数の課金、側出口は
+//! 命令を足すときは、[`supports`] と [`Builder::insn`] に加える。ホストのフラグの扱いは、`flags.rs` の `flags_use` に
+//! 足す (足さなければ、保留したフラグを先に状態に書く)。ブロックの始まりと終わり、命令数の課金、側出口は
 //! [`Builder`] が受け持ち、命令ごとの処理は、[`Builder::side_exit`] などを呼ぶだけでよい。
 //!
 //! 実行ループ ([`crate::engine`]) が使うのは、このファイルの公開関数と [`crate::code::CodeArea`] だけ。ホストの CPU を
@@ -15,15 +16,52 @@ use super::registers::{ARGUMENT, BUDGET, REASON, STATE};
 use super::stubs::{field, pointed};
 use super::*;
 use crate::block::{ExitReason, LinkRef, MAX_INSNS, Site, Stub, StubRef, Translation};
-use crate::insn::Insn;
+use crate::insn::{Data, Insn, Reg, SystemRegister, SystemValue};
 use crate::state;
+
+mod flags;
+mod integer;
+mod pins;
+
+use flags::{Kind, Test};
+#[cfg_attr(
+    not(target_arch = "x86_64"),
+    allow(unused_imports, reason = "実行ループだけが使う")
+)]
+pub use flags::{pack_flags, unpack_flags};
 
 /// この命令を変換できるか。できなければ、kwemu に任せる
 pub fn supports(insn: &Insn) -> bool {
-    matches!(
-        insn,
-        Insn::Nop | Insn::Branch { link: false, .. } | Insn::Syscall
-    )
+    match insn {
+        Insn::Data(data) => match data {
+            // カーネルが有効にしたかを知る手段がなく、解読の時点でも通していない (`crate::engine` の FEATURES)
+            Data::Crc32 { .. } => false,
+            _ => true,
+        },
+        Insn::Address { .. }
+        | Insn::Branch { .. }
+        | Insn::BranchIf { .. }
+        | Insn::CompareBranch { .. }
+        | Insn::TestBranch { .. }
+        | Insn::BranchRegister { .. }
+        | Insn::Syscall
+        | Insn::Nop => true,
+        // FPCR と FPSR は、MXCSR と合わせて扱う必要があるため、浮動小数点の演算と一緒に足す
+        Insn::ReadSystem { value, .. } => !matches!(
+            value,
+            SystemValue::Register(SystemRegister::Fpcr | SystemRegister::Fpsr)
+        ),
+        Insn::WriteSystem { register, .. } => {
+            !matches!(register, SystemRegister::Fpcr | SystemRegister::Fpsr)
+        }
+        // メモリの読み書きは、TLB と一緒に足す。CLREX を含む排他アクセスは、kwemu のモニタを使う
+        Insn::Access(_)
+        | Insn::ZeroBlock { .. }
+        | Insn::Exclusive { .. }
+        | Insn::ClearExclusive
+        | Insn::Atomic { .. }
+        | Insn::CompareSwap { .. } => false,
+    }
 }
 
 /// `pc` から続く命令を変換する。`metered` なら、1 命令ごとに課金する。
@@ -36,43 +74,40 @@ pub fn translate(pc: u64, insns: &[Insn], metered: bool) -> Translation {
     assert!((1..=MAX_INSNS).contains(&insns.len()));
     let mut builder = Builder::new(pc, insns.len(), metered);
     for (index, insn) in insns.iter().enumerate() {
+        if let Insn::BranchIf { offset, .. }
+        | Insn::CompareBranch { offset, .. }
+        | Insn::TestBranch { offset, .. } = insn
+        {
+            let target = pc.wrapping_add(4 * index as u64);
+            let target = target.wrapping_add_signed(*offset);
+            if let Some(target) = builder.inside(index, target) {
+                builder.targets[target] = true;
+            }
+        }
+    }
+    for (index, insn) in insns.iter().enumerate() {
         assert!(index + 1 == insns.len() || !insn.ends_block());
         builder.begin(index);
+        builder.settle_flags_for(&insns[index..]);
         builder.insn(insn);
     }
     if !insns.last().is_some_and(Insn::ends_block) {
+        builder.flush();
         builder.jump_to(pc.wrapping_add(4 * insns.len() as u64));
     }
     builder.finish()
-}
-
-// 状態の欄に置く NZCV。LAHF と SETO AL の結果と同じ場所に置き、C は x86 の引き算の CF (ARM の逆) で持つ
-const HOST_N: u32 = 15;
-const HOST_Z: u32 = 14;
-const HOST_C: u32 = 8;
-const HOST_V: u32 = 0;
-
-/// `kw_regs` の NZCV を、[`state::FLAGS`] の形にする。
-pub fn pack_flags(nzcv: u32) -> u64 {
-    let bit = |from: u32, to: u32| u64::from(nzcv >> from & 1) << to;
-    bit(31, HOST_N) | bit(30, HOST_Z) | bit(29, HOST_C) ^ 1 << HOST_C | bit(28, HOST_V)
-}
-
-/// [`pack_flags`] の逆。NZCV の他のビットは 0 になる
-pub fn unpack_flags(flags: u64) -> u32 {
-    let bit = |from: u32, to: u32| ((flags >> from & 1) as u32) << to;
-    bit(HOST_N, 31) | bit(HOST_Z, 30) | bit(HOST_C, 29) ^ 1 << 29 | bit(HOST_V, 28)
 }
 
 /// 命令の列の後ろに置く、めったに通らない部分。`jump` は、そこへ飛ぶ分岐の飛び先の位置
 enum Cold {
     /// `start` での課金で、残りが足りなかった
     Budget { jump: usize, start: usize },
-    /// `insn` 番目の命令から `target` へ分岐する
+    /// `insn` 番目の命令から `target` へ分岐する。`pending` は、そこで保留していたフラグ
     SideExit {
         jump: usize,
         insn: usize,
         target: u64,
+        pending: Option<Kind>,
     },
     /// 割り込みがあった。`pc` へ、共通コードを通って進む (そこで戻る)
     Dispatch { jump: usize, pc: u64 },
@@ -87,6 +122,10 @@ pub(super) struct Builder {
     current: usize,
     /// 各命令の機械語の始まり
     starts: Vec<usize>,
+    /// ブロックの中の条件分岐の飛び先か
+    targets: Vec<bool>,
+    /// ゲストの NZCV が、状態ではなくホストのフラグにある。その意味
+    pending: Option<Kind>,
     cold: VecDeque<Cold>,
     stubs: Vec<StubRef>,
     sites: Vec<Site>,
@@ -102,6 +141,8 @@ impl Builder {
             metered,
             current: 0,
             starts: Vec::with_capacity(insns),
+            targets: vec![false; insns],
+            pending: None,
             cold: VecDeque::new(),
             stubs: Vec::new(),
             sites: Vec::new(),
@@ -113,6 +154,10 @@ impl Builder {
     pub(super) fn begin(&mut self, index: usize) {
         assert_eq!(index, self.starts.len());
         self.current = index;
+        // 他から飛んでくる所では、フラグは状態にある
+        if self.targets[index] {
+            self.flush();
+        }
         let start = self.asm.position();
         self.starts.push(start);
         let charge = if self.metered {
@@ -133,18 +178,123 @@ impl Builder {
 
     /// 今の命令を変換する。
     fn insn(&mut self, insn: &Insn) {
+        let pc = self.current_pc();
+        let next = pc.wrapping_add(4);
         match *insn {
             Insn::Nop => {}
-            Insn::Branch {
-                link: false,
+            Insn::Data(data) => self.data(data),
+            Insn::Address { rd, page, offset } => {
+                let from = if page { pc & !0xfff } else { pc };
+                self.constant(rd, from.wrapping_add_signed(offset));
+            }
+            Insn::Branch { link, offset } => {
+                if link {
+                    self.constant(Reg::X(30), next);
+                }
+                self.jump_to(pc.wrapping_add_signed(offset));
+            }
+            Insn::BranchIf { condition, offset } => {
+                let target = pc.wrapping_add_signed(offset);
+                match self.test(condition) {
+                    Test::If(cond) => self.side_exit(cond, target),
+                    Test::Always => self.side_jump(target),
+                    Test::Never => {}
+                }
+            }
+            Insn::CompareBranch {
+                sf,
+                nonzero,
+                rt,
                 offset,
-            } => self.jump_to(self.current_pc().wrapping_add_signed(offset)),
+            } => {
+                let value = self.held(Gpr::Rax, rt);
+                self.asm.emit(Inst::Test {
+                    width: integer::width(sf),
+                    a: value,
+                    b: value,
+                });
+                let cond = if nonzero { Cond::NotEqual } else { Cond::Equal };
+                self.side_exit(cond, pc.wrapping_add_signed(offset));
+            }
+            Insn::TestBranch {
+                nonzero,
+                rt,
+                bit,
+                offset,
+            } => {
+                let reg = self.held(Gpr::Rax, rt);
+                self.asm.emit(Inst::BitTest { reg, bit });
+                let cond = if nonzero {
+                    Cond::Below
+                } else {
+                    Cond::AboveOrEqual
+                };
+                self.side_exit(cond, pc.wrapping_add_signed(offset));
+            }
+            Insn::BranchRegister { link, rn } => {
+                // BLR X30 のために、X30 を書く前に読む
+                self.read(ARGUMENT, rn);
+                if link {
+                    self.constant(Reg::X(30), next);
+                }
+                self.jump_stub(Stub::Dispatch);
+            }
             Insn::Syscall => {
-                self.asm.set(ARGUMENT, self.current_pc().wrapping_add(4));
+                self.asm.set(ARGUMENT, next);
                 self.asm.set(REASON, ExitReason::Syscall as u64);
                 self.jump_stub(Stub::Exit);
             }
+            Insn::ReadSystem { rt, value } => self.read_system(rt, value),
+            Insn::WriteSystem { rt, register } => {
+                self.read(Gpr::Rax, rt);
+                match register {
+                    SystemRegister::ThreadPointer => {
+                        self.asm.store(field(state::THREAD_POINTER), Gpr::Rax);
+                    }
+                    SystemRegister::Flags => self.write_nzcv(),
+                    SystemRegister::Fpcr | SystemRegister::Fpsr => {
+                        panic!("変換できない命令: {insn:?}")
+                    }
+                }
+            }
             _ => panic!("変換できない命令: {insn:?}"),
+        }
+    }
+
+    fn read_system(&mut self, rt: Reg, value: SystemValue) {
+        if rt == Reg::Zr {
+            return;
+        }
+        match value {
+            SystemValue::Constant(value) => return self.constant(rt, value),
+            SystemValue::Counter => {
+                self.asm.load(Gpr::Rax, field(state::COUNTER));
+                self.asm.alu(AluOp::Sub, Gpr::Rax, BUDGET);
+                // 課金したが、まだ終えていない命令。この命令も含む
+                let unfinished = if self.metered {
+                    1
+                } else {
+                    self.insns - self.current
+                };
+                self.asm.alu_immediate(AluOp::Sub, Gpr::Rax, unfinished);
+            }
+            SystemValue::Register(SystemRegister::ThreadPointer) => {
+                self.asm.load(Gpr::Rax, field(state::THREAD_POINTER));
+            }
+            SystemValue::Register(SystemRegister::Flags) => self.read_nzcv(),
+            SystemValue::Register(SystemRegister::Fpcr | SystemRegister::Fpsr) => {
+                panic!("変換できない値: {value:?}")
+            }
+        }
+        self.write(rt, Gpr::Rax);
+    }
+
+    /// `rd` を `value` にする。フラグは変えない
+    fn constant(&mut self, rd: Reg, value: u64) {
+        if rd != Reg::Zr {
+            let result = self.result(Gpr::Rax, rd);
+            self.asm.set(result, value);
+            self.write(rd, result);
         }
     }
 
@@ -208,25 +358,43 @@ impl Builder {
         });
     }
 
+    /// `target` が、`insn` 番目より後ろの、このブロックの命令なら、その番号
+    fn inside(&self, insn: usize, target: u64) -> Option<usize> {
+        let distance = target.wrapping_sub(self.pc);
+        let index = usize::try_from(distance / 4).ok()?;
+        (distance.is_multiple_of(4) && (insn + 1..self.insns).contains(&index)).then_some(index)
+    }
+
     /// 条件分岐の側出口。`cond` が成り立てば、今の命令からゲストの `target` へ進む。
     ///
-    /// 課金したまま動かさない命令の分は、出た先で戻す。
+    /// 課金したまま動かさない命令の分は、出た先で戻す。保留したフラグも、出た先で状態に書く。
     pub(super) fn side_exit(&mut self, cond: Cond, target: u64) {
         let jump = self.asm.jump_if(cond);
-        let insn = self.current;
-        self.cold.push_back(Cold::SideExit { jump, insn, target });
+        self.side(jump, target);
+    }
+
+    /// 必ず `target` へ進む側出口。この後の命令には、このブロックの他の分岐からだけ届く
+    fn side_jump(&mut self, target: u64) {
+        let jump = self.asm.jump();
+        self.side(jump, target);
+    }
+
+    fn side(&mut self, jump: usize, target: u64) {
+        self.cold.push_back(Cold::SideExit {
+            jump,
+            insn: self.current,
+            target,
+            pending: self.pending,
+        });
     }
 
     fn leave_side(&mut self, insn: usize, target: u64) {
-        let distance = target.wrapping_sub(self.pc);
-        let index = (distance / 4) as usize;
-        let inside = distance.is_multiple_of(4) && (insn + 1..self.insns).contains(&index);
-        let next = if inside { index } else { self.insns };
-        let skipped = next - insn - 1;
+        let inside = self.inside(insn, target);
+        let skipped = inside.unwrap_or(self.insns) - insn - 1;
         if skipped > 0 && !self.metered {
             self.asm.alu_immediate(AluOp::Add, BUDGET, skipped);
         }
-        if inside {
+        if let Some(index) = inside {
             let jump = self.asm.jump();
             self.asm.patch(jump, self.starts[index]);
         } else {
@@ -243,7 +411,17 @@ impl Builder {
             self.asm.patch_here(jump);
             match cold {
                 Cold::Budget { start, .. } => self.leave_at(start, Stub::Budget),
-                Cold::SideExit { insn, target, .. } => self.leave_side(insn, target),
+                Cold::SideExit {
+                    insn,
+                    target,
+                    pending,
+                    ..
+                } => {
+                    // 払い戻しが、ホストのフラグを壊す
+                    self.pending = pending;
+                    self.flush();
+                    self.leave_side(insn, target);
+                }
                 Cold::Dispatch { pc, .. } => {
                     self.asm.set(ARGUMENT, pc);
                     self.jump_stub(Stub::Dispatch);

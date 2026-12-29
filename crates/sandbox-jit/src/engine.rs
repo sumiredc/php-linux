@@ -33,7 +33,8 @@ use crate::insn::Insn;
 use crate::x86::translate as host;
 use crate::{Settings, Stats};
 
-/// 変換できる命令は、まだどれも拡張に属さない。CRC32 と LSE を足すときに、カーネルが有効にした物を調べる
+/// カーネルが有効にした拡張 (`kw_set_isa`) を知る手段がないため、CRC32 も LSE も解読せず、kwemu に任せる。有効でない
+/// 拡張の命令は `KW_EV_ILLEGAL` になるため、有効と仮定してはならない
 const FEATURES: Features = Features::NONE;
 
 pub struct Engine {

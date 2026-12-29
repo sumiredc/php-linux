@@ -1,6 +1,12 @@
 use super::super::registers::PINS;
 use super::super::verify::verify;
+use super::flags::test_of;
 use super::*;
+use crate::insn::{
+    Access, AccessOp, AddressMode, AtomicOp, BitfieldOp, DataRegisters, ExclusiveOp,
+    Extend as GuestExtend, LogicOp, Operand, Shift, UnaryOp as Bits,
+};
+use crate::x86::decode::decode;
 
 const PC: u64 = 0x40_1000;
 const LAST_PAGE: u64 = (1 << 48) - 4096;
@@ -82,11 +88,479 @@ pub fn with_side_exit(
     builder.finish()
 }
 
+/// 変換できる命令の形の数。[`any`] の番号
+const FORMS: usize = 34;
+
+/// `form` 番の形の命令。他の欄は `below` (その数より小さい乱数) で決める
+fn any(form: usize, below: &mut dyn FnMut(usize) -> usize) -> Insn {
+    let mut flag = || below(2) == 0;
+    let (sf, sub, set_flags, link) = (flag(), flag(), flag(), flag());
+    let bits = if sf { 64 } else { 32 };
+    // 固定した物と、していない物を半分ずつ
+    let mut reg = |end: Reg| match below(12) {
+        number @ 0..4 => Reg::X(number as u8),
+        4 => end,
+        5 => Reg::X(30),
+        _ => Reg::X(4 + below(26) as u8),
+    };
+    let (rd, rn, rm, ra) = (reg(Reg::Zr), reg(Reg::Zr), reg(Reg::Zr), reg(Reg::Zr));
+    let (to, from) = (reg(if set_flags { Reg::Zr } else { Reg::Sp }), reg(Reg::Sp));
+    let condition = below(16) as u8;
+    // 前後の近くか、遠く
+    let offset = 4 * match below(4) {
+        0 => below(1 << 18) as i64 - (1 << 17),
+        _ => below(24) as i64 - 6,
+    };
+    let shift = [
+        Shift::Left,
+        Shift::LogicalRight,
+        Shift::ArithmeticRight,
+        Shift::RotateRight,
+    ][below(4)];
+    let amount = below(bits) as u8;
+    let shifted = Operand::Shifted { rm, shift, amount };
+    let immediate = {
+        let value = [0, 1, 0xfff, 0xff_f000, 0x5555_5555_5555_5555, 1 << 63][below(6)];
+        Operand::Immediate(if sf { value } else { value & 0xffff_ffff })
+    };
+    let extend = GuestExtend {
+        signed: below(2) == 0,
+        size: below(4) as u8,
+    };
+    let (rotate, last) = (below(bits) as u8, below(bits) as u8);
+    let add_sub = |rd, rn, operand| Data::AddSub {
+        sf,
+        sub,
+        set_flags,
+        rd,
+        rn,
+        operand,
+    };
+    let logic = |op, operand| Data::Logic {
+        sf,
+        op,
+        invert: sub,
+        set_flags,
+        rd,
+        rn,
+        operand,
+    };
+    let bitfield = |op| Data::Bitfield {
+        sf,
+        op,
+        rd,
+        rn,
+        rotate,
+        last,
+    };
+    let unary = |sf, op| Data::Unary { sf, op, rd, rn };
+    let register = |register| SystemValue::Register(register);
+    Insn::Data(match form {
+        0 => add_sub(to, from, immediate),
+        1 => add_sub(rd, rn, shifted),
+        2 => add_sub(
+            to,
+            from,
+            Operand::Extended {
+                rm,
+                extend,
+                amount: below(5) as u8,
+            },
+        ),
+        3 => logic(LogicOp::And, shifted),
+        4 => logic(LogicOp::Or, shifted),
+        5 => logic(LogicOp::Xor, immediate),
+        6 => Data::Logic {
+            sf,
+            op: LogicOp::Or,
+            invert: sub,
+            set_flags: false,
+            rd,
+            rn: Reg::Zr,
+            operand: if link {
+                shifted
+            } else {
+                Operand::Shifted {
+                    rm,
+                    shift: Shift::Left,
+                    amount: 0,
+                }
+            },
+        },
+        7 => Data::Move {
+            rd,
+            value: (below(1 << 16) as u64) << (16 * below(4)),
+        },
+        8 => Data::MoveKeep {
+            sf,
+            rd,
+            value: below(1 << 16) as u16,
+            shift: 16 * below(bits / 16) as u8,
+        },
+        9 => bitfield(BitfieldOp::Signed),
+        10 => bitfield(BitfieldOp::Insert),
+        11 => bitfield(BitfieldOp::Unsigned),
+        12 => Data::Extract {
+            sf,
+            rd,
+            rn,
+            rm,
+            lsb: amount,
+        },
+        13 => Data::AddSubCarry {
+            sf,
+            sub,
+            set_flags,
+            rd,
+            rn,
+            rm,
+        },
+        14 => Data::CompareIf {
+            sf,
+            sub,
+            condition,
+            otherwise: below(16) as u8,
+            rn,
+            operand: if link {
+                Operand::Immediate(below(32) as u64)
+            } else {
+                Operand::Shifted {
+                    rm,
+                    shift: Shift::Left,
+                    amount: 0,
+                }
+            },
+        },
+        15 => Data::Select {
+            sf,
+            condition,
+            invert: sub,
+            increment: link,
+            rd,
+            rn,
+            rm,
+        },
+        16 => unary(sf, Bits::ReverseBits),
+        17 => unary(sf, Bits::ReverseBytes { size: 1 }),
+        18 => unary(sf, Bits::ReverseBytes { size: 2 }),
+        19 => unary(true, Bits::ReverseBytes { size: 3 }),
+        20 => unary(sf, Bits::LeadingZeros),
+        21 => unary(sf, Bits::LeadingSigns),
+        22 => Data::Divide {
+            sf,
+            signed: sub,
+            rd,
+            rn,
+            rm,
+        },
+        23 => Data::ShiftBy {
+            sf,
+            shift,
+            rd,
+            rn,
+            rm,
+        },
+        24 => Data::Multiply {
+            sf,
+            sub,
+            rd,
+            rn,
+            rm,
+            ra,
+        },
+        25 => Data::MultiplyLong {
+            signed: link,
+            sub,
+            rd,
+            rn,
+            rm,
+            ra,
+        },
+        26 => Data::MultiplyHigh {
+            signed: sub,
+            rd,
+            rn,
+            rm,
+        },
+        27 => {
+            return Insn::Address {
+                rd,
+                page: sub,
+                offset: if sub { offset << 10 } else { offset + 1 },
+            };
+        }
+        28 => return Insn::BranchIf { condition, offset },
+        29 => {
+            return Insn::CompareBranch {
+                sf,
+                nonzero: sub,
+                rt: rn,
+                offset,
+            };
+        }
+        30 => {
+            return Insn::TestBranch {
+                nonzero: sub,
+                rt: rn,
+                bit: below(64) as u8,
+                offset,
+            };
+        }
+        31 => {
+            let value = [
+                SystemValue::Counter,
+                SystemValue::Constant(1_000_000_000),
+                register(SystemRegister::Flags),
+                register(SystemRegister::ThreadPointer),
+            ][below(4)];
+            return Insn::ReadSystem { rt: rd, value };
+        }
+        32 => {
+            let register = [SystemRegister::Flags, SystemRegister::ThreadPointer][below(2)];
+            return Insn::WriteSystem { rt: rn, register };
+        }
+        _ => {
+            return match below(4) {
+                0 => Insn::Branch { link, offset },
+                1 => Insn::BranchRegister { link, rn },
+                2 => Insn::Syscall,
+                _ => Insn::Nop,
+            };
+        }
+    })
+}
+
+/// ブロックを終える物は少なくする
+pub fn random_insn(below: &mut dyn FnMut(usize) -> usize) -> Insn {
+    let form = match below(4 * FORMS) {
+        0 => FORMS - 1,
+        other => other % (FORMS - 1),
+    };
+    any(form, below)
+}
+
+/// 全ての形を、欄を変えて何度か
+pub fn one_of_each() -> Vec<Insn> {
+    let mut state = 0x53_u64;
+    let mut below = |limit: usize| {
+        state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        (state >> 33) as usize % limit
+    };
+    (0..FORMS)
+        .flat_map(|form| [form; 6])
+        .map(|form| any(form, &mut below))
+        .collect()
+}
+
+/// どの命令も、ブロックの始め、途中、終わりに置けて、1 命令ごとに引く版でも検証器を通る。
+#[test]
+fn every_instruction_passes_the_verifier() {
+    let set = Insn::Data(Data::AddSub {
+        sf: true,
+        sub: false,
+        set_flags: true,
+        rd: Reg::Zr,
+        rn: Reg::X(1),
+        operand: Operand::Immediate(1),
+    });
+    let read = Insn::BranchIf {
+        condition: 8,
+        offset: 64,
+    };
+    for insn in one_of_each() {
+        assert!(supports(&insn), "{insn:?}");
+        for before in [&[][..], &[Insn::Nop], &[set]] {
+            for after in [&[][..], &[read], &[set], &[Insn::Nop; 3]] {
+                if insn.ends_block() && !after.is_empty() {
+                    continue;
+                }
+                let insns = [before, &[insn], after].concat();
+                for metered in [false, true] {
+                    check(PC, &translate(PC, &insns, metered));
+                }
+            }
+        }
+    }
+}
+
+/// kwemu に任せる物は、理由と一緒に [`supports`] にある。
+#[test]
+fn other_instructions_are_left_to_kwemu() {
+    let (x0, base) = (Reg::X(0), Reg::X(1));
+    let data = DataRegisters::General(x0);
+    let access = Access {
+        op: AccessOp::Load,
+        size: 3,
+        data,
+        address: AddressMode::Offset { base, offset: 0 },
+        aligned: false,
+    };
+    let system = |register| {
+        [
+            Insn::ReadSystem {
+                rt: x0,
+                value: SystemValue::Register(register),
+            },
+            Insn::WriteSystem { rt: x0, register },
+        ]
+    };
+    let others = [
+        Insn::Data(Data::Crc32 {
+            castagnoli: false,
+            size: 0,
+            rd: x0,
+            rn: x0,
+            rm: x0,
+        }),
+        Insn::Access(access),
+        Insn::ZeroBlock { address: x0 },
+        Insn::ClearExclusive,
+        Insn::Exclusive {
+            op: ExclusiveOp::Load,
+            size: 3,
+            data,
+            base,
+        },
+        Insn::Atomic {
+            op: AtomicOp::Add,
+            size: 3,
+            rs: x0,
+            rt: x0,
+            base,
+        },
+        Insn::CompareSwap {
+            size: 3,
+            expected: data,
+            new: data,
+            base,
+        },
+    ];
+    for insn in others
+        .into_iter()
+        .chain(system(SystemRegister::Fpcr))
+        .chain(system(SystemRegister::Fpsr))
+    {
+        assert!(!supports(&insn), "{insn:?}");
+    }
+}
+
+/// 1 つのブロックで一番長くなる物も、長さの上限に収まる。
+#[test]
+fn the_longest_blocks_fit() {
+    for insn in one_of_each() {
+        let count = if insn.ends_block() { 1 } else { MAX_INSNS };
+        for metered in [false, true] {
+            let translation = translate(PC, &vec![insn; count], metered);
+            check(PC, &translation);
+            assert!(translation.code.len() < crate::block::MAX_CODE / 4);
+        }
+    }
+}
+
+/// 読まれないフラグは書かず、読まれうる物は必ず書く。
+#[test]
+fn flags_are_stored_only_when_needed() {
+    const CMP: u32 = 0xeb01_001f; // cmp x0, x1
+    const BEQ: u32 = 0x5400_0100; // b.eq .+32
+    const BEQ_NEXT: u32 = 0x5400_0040; // b.eq .+8
+    const MOV: u32 = 0xaa02_03e4; // mov x4, x2
+    const ADD: u32 = 0x8b02_0064; // add x4, x3, x2
+    const CSEL: u32 = 0x9a82_0064; // csel x4, x3, x2, eq
+    const CCMP: u32 = 0xfa41_0840; // ccmp x2, #1, #0, eq
+    const ADCS: u32 = 0xba02_0064; // adcs x4, x3, x2
+    const CBZ: u32 = 0xb400_0100; // cbz x0, .+32
+    const RET: u32 = 0xd65f_03c0;
+    for (words, stores) in [
+        (&[CMP, RET][..], 1),
+        (&[CMP, CMP, RET], 1),
+        (&[CMP, ADD, CMP, RET], 1),
+        (&[CMP, ADD, RET], 1),
+        (&[CMP, MOV, CSEL, RET], 1),
+        (&[CMP, CCMP, CSEL, RET], 1),
+        (&[CMP, ADCS, RET], 1),
+        (&[CMP, CBZ, CMP, RET], 2),
+        (&[CMP, BEQ, CMP, RET], 2),
+        // 飛び越した先では、どちらから来ても状態にある
+        (&[CMP, BEQ_NEXT, MOV, CSEL, RET], 2),
+        (&[ADD, RET], 0),
+    ] {
+        let insns: Vec<_> = words
+            .iter()
+            .map(|word| crate::decode::decode(*word, crate::features::Features::NONE).unwrap())
+            .collect();
+        let translation = translate(PC, &insns, false);
+        check(PC, &translation);
+        let mut found = 0;
+        let mut at = 0;
+        while at < translation.code.len() {
+            let decoded = decode(&translation.code, at).unwrap();
+            let mem = field(state::FLAGS);
+            found += u32::from(matches!(decoded.inst, Inst::Store { mem: to, .. } if to == mem));
+            at = decoded.end;
+        }
+        assert_eq!(found, stores, "{words:x?}");
+    }
+}
+
+/// どの演算の後の、どの条件も、NZCV で決まる条件と同じになる。
+#[test]
+fn conditions_of_live_flags_match_the_guest() {
+    for kind in [Kind::Add, Kind::Sub, Kind::Logic] {
+        for condition in 0..16 {
+            for flags in 0..16_u32 {
+                let [sf, zf, cf, of] = [3, 2, 1, 0].map(|bit| flags >> bit & 1 != 0);
+                if kind == Kind::Logic && (cf || of) {
+                    continue; // どちらも 0 になる
+                }
+                let carry = cf != (kind == Kind::Sub);
+                let base = match condition >> 1 {
+                    0 => zf,
+                    1 => carry,
+                    2 => sf,
+                    3 => of,
+                    4 => carry && !zf,
+                    5 => sf == of,
+                    6 => !zf && sf == of,
+                    _ => true,
+                };
+                let expected = base != (condition & 1 == 1) || condition == 15;
+                let actual = match test_of(kind, condition) {
+                    None => {
+                        assert_eq!((kind, condition >> 1), (Kind::Add, 4));
+                        continue; // CF を反転して、引き算と同じにする
+                    }
+                    Some(Test::Always) => true,
+                    Some(Test::Never) => false,
+                    Some(Test::If(cond)) => match cond {
+                        Cond::Overflow => of,
+                        Cond::NotOverflow => !of,
+                        Cond::Below => cf,
+                        Cond::AboveOrEqual => !cf,
+                        Cond::Equal => zf,
+                        Cond::NotEqual => !zf,
+                        Cond::BelowOrEqual => cf || zf,
+                        Cond::Above => !cf && !zf,
+                        Cond::Sign => sf,
+                        Cond::NotSign => !sf,
+                        Cond::Less => sf != of,
+                        Cond::GreaterOrEqual => sf == of,
+                        Cond::LessOrEqual => zf || sf != of,
+                        Cond::Greater => !zf && sf == of,
+                    },
+                };
+                assert_eq!(actual, expected, "{kind:?} {condition} {flags:04b}");
+            }
+        }
+    }
+}
+
 #[test]
 fn flags_survive_the_conversion() {
     for bits in 0..16 {
         let nzcv = bits << 28;
         assert_eq!(unpack_flags(pack_flags(nzcv)), nzcv);
+        // LAHF は、他のビットにも値を置く
+        assert_eq!(unpack_flags(pack_flags(nzcv) | !0xc101), nzcv);
         assert_eq!(pack_flags(nzcv | 0x0fff_ffff), pack_flags(nzcv));
     }
     // LAHF の SF、ZF、CF (C の逆) と、SETO AL

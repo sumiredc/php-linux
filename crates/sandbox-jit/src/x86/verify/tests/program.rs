@@ -67,6 +67,63 @@ pub const LINK_JUMP: Inst = Inst::JumpMemory {
 };
 
 impl Program {
+    /// 変換器の作った物を、1 つずつ変えられる形に戻す。そのまま [`Program::translation`] にすると、同じ物になる
+    pub fn from_translation(translation: &Translation) -> Self {
+        let mut insts = Vec::new();
+        let mut at = 0;
+        while at < translation.code.len() {
+            let decoded = decode(&translation.code, at).unwrap();
+            insts.push(decoded);
+            at = decoded.end;
+        }
+        let target = |decoded: &Decoded| match decoded.flow() {
+            Flow::Jump(target) | Flow::Branch(target) => Some(target),
+            _ => decoded.code_address(),
+        };
+        let is_stub = |decoded: &Decoded| {
+            let mut stubs = translation.stubs.iter();
+            stubs.find(|stub| stub.at + 4 == decoded.end)
+        };
+        let mut targets: Vec<i64> = insts
+            .iter()
+            .filter(|decoded| is_stub(decoded).is_none())
+            .filter_map(target)
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let label = |target: i64| targets.binary_search(&target).unwrap();
+        let mut items = Vec::new();
+        for decoded in &insts {
+            let start = decoded.start;
+            if let Ok(label) = targets.binary_search(&(start as i64)) {
+                items.push(Item::Label(label));
+            }
+            let mut sites = translation.sites.iter();
+            if let Some(site) = sites.find(|site| site.at == start) {
+                items.push(Item::Site(site.insn));
+            }
+            let mut links = translation.links.iter();
+            let link = links.find(|link| link.at == start + 1);
+            items.push(match (decoded.inst, is_stub(decoded), link) {
+                (_, Some(stub), _) => Item::Stub(stub.stub),
+                (_, _, Some(link)) => Item::Link(link.pc),
+                (Inst::Jump { .. }, ..) => Item::Jump(label(target(decoded).unwrap())),
+                (Inst::JumpIf { cond, .. }, ..) => {
+                    Item::JumpIf(cond, label(target(decoded).unwrap()))
+                }
+                (Inst::CodeAddress { dst, .. }, ..) => {
+                    Item::CodeAddress(dst, label(target(decoded).unwrap()))
+                }
+                (inst, ..) => Item::Inst(inst),
+            });
+        }
+        Self {
+            items,
+            insns: translation.insns,
+            metered: translation.metered,
+        }
+    }
+
     pub fn translation(&self) -> Translation {
         let mut asm = Assembler::default();
         let (mut stubs, mut sites, mut links) = (Vec::new(), Vec::new(), Vec::new());
@@ -141,6 +198,14 @@ impl Program {
 pub fn check(translation: &Translation) -> Result<(), Refusal> {
     let slots = FIRST_SLOT..FIRST_SLOT + translation.links.len() as u32;
     verify(PC, translation, translation.metered, slots)
+}
+
+/// 変換器が作った物に、[`check`] が割り当てる番号を書き込む
+pub fn number_links(translation: &mut Translation) {
+    for (number, link) in translation.links.iter().enumerate() {
+        let slot = state::link_index(FIRST_SLOT + number as u32);
+        translation.code[link.at..link.at + 4].copy_from_slice(&slot.to_le_bytes());
+    }
 }
 
 type Cold = Box<dyn FnOnce(&mut Block)>;
