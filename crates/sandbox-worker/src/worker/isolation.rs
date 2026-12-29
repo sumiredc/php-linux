@@ -14,7 +14,7 @@
 //!   断る (#20)。
 //! - umask: ファイルを作らない。`RLIMIT_FSIZE` が 0 なので、作れても書けない。
 
-use std::ffi::{c_int, c_uint};
+use std::ffi::{c_char, c_int, c_uint};
 use std::os::fd::{AsRawFd, RawFd};
 use std::{env, fs, io};
 
@@ -30,12 +30,14 @@ const OPEN_FILES: u64 = 64;
 pub(super) fn detach(keep: RawFd) -> io::Result<()> {
     close_above(keep).map_err(failed("引き継いだ fd を閉じられない"))?;
     // 中身は /proc/<pid>/environ に残り、消せない。`.so` は何も渡さない
-    if env::vars_os().next().is_some() {
+    if has_environment() {
         return Err(io::Error::other("環境変数が渡された"));
     }
     // setuid などの実行ファイルで権限を増やせなくする。seccomp を適用する条件でもある
     set_process(libc::PR_SET_NO_NEW_PRIVS, 1)
         .map_err(failed("PR_SET_NO_NEW_PRIVS を設定できない"))?;
+    // root で動く PHP から起動されても、下げた上限を戻すなどの特権を残さない
+    drop_capabilities().map_err(failed("ケーパビリティを捨てられない"))?;
     // 同じユーザーの他のプロセスから、メモリと fd を読めなくする。コアダンプも作られない
     set_process(libc::PR_SET_DUMPABLE, 0).map_err(failed("PR_SET_DUMPABLE を設定できない"))?;
     leave_session().map_err(failed("セッションを分けられない"))?;
@@ -146,6 +148,25 @@ fn leave_session() -> io::Result<()> {
         }
         check(libc::setsid())
     }
+}
+
+/// `env::vars_os` は `=` のない文字列を飛ばすため、使わない。
+fn has_environment() -> bool {
+    unsafe extern "C" {
+        static environ: *const *const c_char;
+    }
+    // SAFETY: 起動直後で、書き換える者はいない。NULL でなければ、NULL で終わる配列を指す
+    unsafe { !environ.is_null() && !(*environ).is_null() }
+}
+
+/// このスレッドのケーパビリティを全て捨てる。後から作るスレッドにも引き継がれない。
+fn drop_capabilities() -> io::Result<()> {
+    const VERSION_3: u32 = 0x2008_0522;
+    let header = [VERSION_3, 0]; // 版と、対象の PID (0 は自分)
+    let none = [0u32; 6]; // effective、permitted、inheritable を 32 ビットずつ、2 組
+    // SAFETY: header と none は、版 3 の構造体と同じ大きさと並び。none には書き込まれない
+    let result = unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), none.as_ptr()) };
+    check(result as c_int)
 }
 
 fn close_above(keep: RawFd) -> io::Result<()> {
