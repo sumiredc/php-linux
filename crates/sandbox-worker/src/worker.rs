@@ -48,6 +48,7 @@ use sandbox_proto::{IMAGE_FD, Open, WORKER_FD, exit_status};
 use crate::block::Image;
 use crate::event::Event;
 use crate::handle::Handle;
+use crate::jit::JitSettings;
 use crate::log::log;
 use crate::memory::RESERVE_BYTES;
 use crate::vm::{Config, Exit, Halt, TASK_BYTES, Vm, max_tasks};
@@ -98,7 +99,7 @@ pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
                 cmdline: cmdline.to_vec(),
                 initrd: initrd.to_vec(),
                 image: Some(image),
-                jit,
+                jit: jit.then(JitSettings::default),
             };
             match run_vm(config, handle) {
                 Ok(exit) => describe(exit),

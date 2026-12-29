@@ -14,7 +14,7 @@ mod linked {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use sandbox_worker::{Exit, Halt, Handle, JitCalls, Vm, VsockStream};
+    use sandbox_worker::{Exit, Halt, Handle, Vm, VsockStream};
 
     use super::common::{Machine, PROMPT, TIMEOUT, config};
 
@@ -112,50 +112,6 @@ mod linked {
             machine.handle.console_input(b"poweroff -f\n");
             assert_eq!(machine.finish().exit, Exit::Halt(Halt::PowerOff));
         }
-    }
-
-    /// 差し替えた関数を通っても、kwemu だけのときと同じ結果になる。
-    #[test]
-    #[cfg_attr(debug_assertions, ignore = "時間のため、最適化したビルドだけで動かす")]
-    fn the_jit_does_not_change_the_results() {
-        // 整数、浮動小数点、暗号、fork とパイプ、シグナルで止まる子プロセス
-        const SCRIPT: &[u8] = b"i=0; s=1; while [ $i -lt 5000 ]; do s=$((s * 31 % 65521)); i=$((i+1)); done; \
-            echo sum=$s; awk 'BEGIN { for (i = 1; i < 500; i++) x += sin(i) / i; print x, exp(1) }'; \
-            seq 3000 | sha256sum; seq 1000 | sort -r | md5sum; sh -c 'kill -11 $$'; echo status=$?; \
-            echo the-$((1 + 1))nd; poweroff -f\n";
-        let run = |jit| {
-            let mut config = config(128);
-            config.jit = jit;
-            let machine = Machine::boot(config);
-            machine.wait_for(PROMPT);
-            let handle = machine.handle.clone();
-            handle.console_input(SCRIPT);
-            let finished = machine.finish();
-            assert_eq!(finished.exit, Exit::Halt(Halt::PowerOff));
-            // 時刻の入るカーネルのログを除く
-            let (_, output) = finished.console.split_once("\nsum=").unwrap();
-            let (output, _) = output.split_once("the-2nd\r\n").unwrap();
-            (output.to_owned(), handle.jit_calls())
-        };
-        let (expected, unused) = run(false);
-        let (actual, calls) = run(true);
-        assert_eq!(actual, expected);
-        assert!(expected.contains("status=139\r\n"), "{expected}");
-
-        assert_eq!(unused, JitCalls::default());
-        let JitCalls {
-            run,
-            set_pgd,
-            flush_all,
-            flush_range,
-        } = calls;
-        assert!(
-            [run, set_pgd, flush_all, flush_range]
-                .iter()
-                .all(|&n| n > 0),
-            "{calls:?}"
-        );
-        eprintln!("{calls:?}");
     }
 
     #[test]

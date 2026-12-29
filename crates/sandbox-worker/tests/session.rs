@@ -11,35 +11,13 @@ mod common;
 #[cfg(kernel_linked)]
 mod linked {
     use std::io::ErrorKind;
-    use std::os::fd::{AsFd, AsRawFd};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use sandbox_worker::session::{self, Command, Event, ExitStatus, InvalidCommand, Session};
+    use sandbox_worker::session::{self, Command, ExitStatus, InvalidCommand, Session};
     use sandbox_worker::{Exit, Halt};
 
-    use super::common::{Machine, TIMEOUT, config};
-
-    #[derive(Debug, PartialEq, Eq)]
-    enum End {
-        Exited(ExitStatus),
-        StartFailed(String),
-    }
-
-    const SUCCESS: End = End::Exited(ExitStatus::Code(0));
-
-    struct Output {
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
-        end: End,
-    }
-
-    impl Output {
-        fn text(&self) -> (&str, &str, &End) {
-            let text = |bytes| str::from_utf8(bytes).unwrap();
-            (text(&self.stdout), text(&self.stderr), &self.end)
-        }
-    }
+    use super::common::{End, Machine, Output, SUCCESS, TIMEOUT, config, drive, wait};
 
     fn command(args: &[&str]) -> Command {
         Command::new(args, [("LANG", "C")], "/", "root").unwrap()
@@ -49,70 +27,12 @@ mod linked {
         Session::new(machine.connect(session::PORT), command)
     }
 
-    /// `deadline` までに終われば、その結果を返す。
-    fn drive(session: &mut Session, mut stdin: &[u8], deadline: Instant) -> Option<Output> {
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let mut ended = false;
-        loop {
-            let left = deadline.checked_duration_since(Instant::now())?;
-            let mut blocked = false;
-            let end = match session.poll().unwrap() {
-                Some(Event::Stdout(data)) => {
-                    stdout.extend(data);
-                    None
-                }
-                Some(Event::Stderr(data)) => {
-                    stderr.extend(data);
-                    None
-                }
-                Some(Event::Exited(status)) => Some(End::Exited(status)),
-                Some(Event::StartFailed(message)) => Some(End::StartFailed(message)),
-                None => {
-                    blocked = true;
-                    None
-                }
-            };
-            if let Some(end) = end {
-                return Some(Output {
-                    stdout,
-                    stderr,
-                    end,
-                });
-            }
-            if !stdin.is_empty() {
-                let count = session.write_stdin(stdin);
-                stdin = &stdin[count..];
-                blocked &= count == 0;
-            }
-            if stdin.is_empty() && !ended {
-                session.end_stdin();
-                ended = true;
-            }
-            if blocked {
-                wait(session, left);
-            }
-        }
-    }
-
-    /// #9 のワーカーと同じく、fd だけで待つ。
-    fn wait(session: &Session, timeout: Duration) {
-        let mut fd = libc::pollfd {
-            fd: session.as_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: fd は呼び出しの間有効
-        unsafe { libc::poll(&mut fd, 1, timeout.as_millis() as i32 + 1) };
-    }
-
     fn run_command(machine: &Machine, command: Command, stdin: &[u8]) -> Output {
-        let mut session = start(machine, command);
-        drive(&mut session, stdin, Instant::now() + TIMEOUT)
-            .unwrap_or_else(|| panic!("時間切れ:\n{}", machine.console()))
+        machine.run_command(command, stdin)
     }
 
     fn run(machine: &Machine, args: &[&str], stdin: &[u8]) -> Output {
-        run_command(machine, command(args), stdin)
+        machine.run(args, stdin)
     }
 
     fn sh(machine: &Machine, script: &str) -> Output {

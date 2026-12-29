@@ -9,6 +9,7 @@
 use std::cell::Cell;
 
 use sandbox_jit::Flush;
+pub use sandbox_jit::{Settings as JitSettings, Stats as JitStats};
 
 use crate::host::call_c;
 use crate::memory::Memory;
@@ -25,13 +26,22 @@ unsafe extern "C" {
 }
 
 /// JIT を使う VM の状態
-#[derive(Default)]
 pub(crate) struct Jit {
     jit: sandbox_jit::Jit,
     /// カーネルが最後に `kw_set_pgd` に渡した値
     pgd: Cell<Option<u64>>,
     /// [`Contract`] の照合が済んだ
     checked: Cell<bool>,
+}
+
+impl Jit {
+    pub(crate) fn new(settings: JitSettings) -> Self {
+        Self {
+            jit: sandbox_jit::Jit::new(settings),
+            pgd: Cell::default(),
+            checked: Cell::default(),
+        }
+    }
 }
 
 /// 差し替えた関数を、JIT を使う VM が通った回数
@@ -180,12 +190,33 @@ host_functions! {
             return Ok(kwemu());
         };
         host.handle.count_jit(|calls| &calls.run);
+        // cpu が不正なら、kwemu が trap する
+        let icount = || {
+            let address = cpu.wrapping_add(contract::ICOUNT);
+            host.memory.read_array(address, 0).map_or(0, u64::from_le_bytes)
+        };
+        let run = || {
+            let before = (icount(), jit.stats());
+            let kind = jit.run(|| {
+                let before = icount();
+                (kwemu(), icount().wrapping_sub(before))
+            });
+            let stats = jit.stats();
+            host.handle.set_jit_stats(stats);
+            let counted = |stats: JitStats| stats.translated + stats.kwemu;
+            debug_assert_eq!(
+                counted(stats) - counted(before.1),
+                icount().wrapping_sub(before.0),
+                "JIT の統計が、カーネルに見せた命令の数と違う"
+            );
+            kind
+        };
         if checked.get() {
-            return Ok(jit.run(kwemu));
+            return Ok(run());
         }
         let contract = Contract::before(&host.memory, host.irq_word(), pgd.get(), cpu, regs)
             .map_err(|text| violated(host, text))?;
-        let kind = jit.run(kwemu);
+        let kind = run();
         checked.set(contract.after(kind).map_err(|text| violated(host, text))?);
         Ok(kind)
     }

@@ -21,3 +21,8 @@ sandbox-proto = { path = "../sandbox-proto" }
 
 [build-dependencies]
 cc = "1"
+
+# bench/kw-run.sh から使う
+[[bench]]
+name = "kw_run"
+harness = false

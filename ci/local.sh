@@ -2,6 +2,7 @@
 # CI と同じ検査を Docker (Linux) の中で動かす。
 #   ci/local.sh         軽量 CI
 #   ci/local.sh kernel  カーネル CI。kernel/out がないか古ければビルドする
+#   ci/local.sh run <コマンド>  同じコンテナで、シェルのコマンドを動かす
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -34,8 +35,9 @@ case ${1-light} in
     in_rust_container 'ci/worker.sh; ci/ffi.sh'
     ci/php-docker.sh --vm
     ;;
+  run) in_rust_container "$2" ;;
   *)
-    sed -n '2,4s/^# //p' "$0" >&2
+    sed -n '2,5s/^# //p' "$0" >&2
     exit 2
     ;;
 esac

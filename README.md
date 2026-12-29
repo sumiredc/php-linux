@@ -177,7 +177,9 @@ kernel/build.sh          # カーネルを取得し、静的ライブラリに�
 images/fetch.sh          # 基本イメージを取得する。ワーカーのテストで使う
 ci/local.sh kernel       # カーネル CI と同じ検査 (ワーカーと、PHP から VM を動かすテストを含む) を Docker の中で動かす
 ci/php-docker.sh --vm    # PHP から VM を動かすテストだけを動かす。先に ci/local.sh kernel で lib/ を作っておく
-bench/run.sh             # Python 入りのイメージで、速度をネイティブと比べる (CI では動かさない)
+bench/run.sh             # Python 入りのイメージで、速度を JIT なし、JIT あり、ネイティブで比べる (PR ごとの CI では動かさない)
+bench/run.sh kw-run      # 実行時間のうち、JIT が速くできる部分の割合を測る
+gh workflow run bench.yml   # 上の 2 つを、GitHub の aarch64 のランナーで動かす
 
 cargo run -p sandbox-headers   # .so の C ABI を変えたときに、crates/sandbox-ffi/include/ のヘッダーを作り直す
 

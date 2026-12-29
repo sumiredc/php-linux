@@ -24,6 +24,8 @@ fn main() {
         println!("cargo::rustc-link-lib=static:-bundle=kernel");
         println!("cargo::rustc-link-lib=m");
         println!("cargo::rustc-cfg=kernel_linked");
+        // benches/kw_run.rs が、呼び出しの前後で時間を測る
+        println!("cargo::rustc-link-arg-benches=-Wl,--wrap=w2c_kernel_kw_run");
     } else if env::var("SANDBOX_REQUIRE_KERNEL").is_ok_and(|v| v == "1") {
         println!("cargo::error=kernel/out がない。kernel/build.sh を実行する");
         return;
