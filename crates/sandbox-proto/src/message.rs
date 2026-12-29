@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, MAX_DATA, MAX_JSON};
+use crate::{Error, MAX_DATA, MAX_JSON, MAX_REPLY_JSON};
 
 // 値の範囲や、パスの形などの意味は、ここでは検査しない。使う側が検査する
 
@@ -192,7 +192,7 @@ impl Message for Reply {
     fn max_len(kind: u8) -> Option<usize> {
         match kind {
             DONE => Some(0),
-            EXITED | FAILED => Some(MAX_JSON),
+            EXITED | FAILED => Some(MAX_REPLY_JSON),
             STDOUT | STDERR => Some(MAX_DATA),
             _ => None,
         }

@@ -299,6 +299,11 @@ impl Worker {
                         return expired(Timeout::Session);
                     }
                     Some(End::Code(exit_status::IDLE_TIMEOUT)) => return expired(Timeout::Idle),
+                    // seccomp が止めた
+                    Some(End::Signal(libc::SIGSYS)) => format!(
+                        "ワーカーがシグナル {} で終了した (許可されていないシステムコールを呼んだ)",
+                        libc::SIGSYS
+                    ),
                     Some(End::Signal(signal)) => {
                         format!("ワーカーがシグナル {signal} で終了した")
                     }

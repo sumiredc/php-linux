@@ -213,6 +213,7 @@ fn a_worker_that_dies_during_open_is_an_engine_error() {
     engine_error("exit 3", "起動の準備に失敗した");
     engine_error("exit 101", "内部エラー");
     engine_error("kill -9 $$", "シグナル 9");
+    engine_error("kill -SYS $$", "シグナル 31 で終了した (許可されていない");
     engine_error(
         &format!("{GREET}; printf '\\201' >&3; exit 1"),
         "終了コード 1",
@@ -250,6 +251,91 @@ fn a_worker_that_breaks_the_protocol_is_killed() {
     session
         .exec(&command(&["a"]), b"")
         .assert_dead("session_closed", "順序");
+}
+
+/// 要求ごとに、あり得ない応答を返す。どれも切断では終わらないため、SIGKILL で止める。
+#[test]
+fn replies_that_do_not_fit_the_request_kill_the_worker() {
+    type Call = fn(&common::Session) -> Outcome;
+    let exec: Call = |session| session.exec(&command(&["a"]), b"");
+    let write: Call = |session| session.write_file(b"/a", b"x");
+    let read: Call = |session| session.read_file(b"/a", 10);
+    let json = |kind: &str, json: &str| {
+        format!(r#"put("\x{kind}" . pack('V', {}) . '{json}');"#, json.len())
+    };
+    let done = r#"put($done);"#;
+    let stdout = r#"put("\x84\1\0\0\0x");"#;
+    let exited = json("82", r#"{"code":0}"#);
+    let start = json("83", r#"{"start":{"message":""}}"#);
+    let file = json("83", r#"{"file":{"code":"not_found","message":""}}"#);
+    let cases = [
+        (exec, done, "順序"),
+        (exec, &file, "順序"),
+        (write, stdout, "順序"),
+        (write, &exited, "順序"),
+        (write, &start, "順序"),
+        (read, &exited, "順序"),
+        (read, &start, "順序"),
+        (exec, &json("82", r#"{"signal":0}"#), "シグナルで終了"),
+        (exec, &json("82", r#"{"signal":65}"#), "シグナルで終了"),
+        (exec, &json("82", r#"{"signal":256}"#), "invalid JSON"),
+    ];
+    for (call, reply, expected) in cases {
+        let install = perl(&format!(
+            "opened();
+            sysread($s, my $request, 10); {reply} sleep 60;"
+        ));
+        let session = install.load().open(&json!({})).ok().unwrap();
+        let outcome = within(0, || call(&session));
+        outcome.assert_dead("engine_error", expected);
+        assert_eq!(outcome.stdout, b"", "{reply}");
+        assert_eq!(children(), Vec::<i32>::new(), "{reply}");
+    }
+}
+
+/// 応答を待っていない間に届いたフレームも、見逃さずに止める。
+#[test]
+fn unexpected_frames_kill_the_worker_without_waiting() {
+    let open = |script: &str| {
+        let install = perl(&format!("opened(); {script} sleep 60;"));
+        install.load().open(&json!({})).ok().unwrap()
+    };
+    let extra = r#"put("\x84\1\0\0\0x");"#;
+
+    // 次の要求を送る前
+    let session = open(extra);
+    thread::sleep(Duration::from_millis(300));
+    let outcome = within(0, || session.exec(&command(&["a"]), b""));
+    outcome.assert_dead("session_closed", "順序");
+    assert_eq!(children(), Vec::<i32>::new());
+
+    // 終了を伝えた後、残りの stdin を送っている間。結果は返し、VM だけを破棄する
+    let exited = r#"sysread($s, my $exec, 10); put("\x82\x0a\0\0\0{\"code\":3}");"#;
+    let session = open(&format!("{exited} {extra}"));
+    let input = vec![0; 4 << 20];
+    let outcome = within(0, || session.exec(&command(&["a"]), &input));
+    assert_eq!(outcome.status(), "exited");
+    assert_eq!(outcome.meta["session_alive"], false);
+    assert_eq!(children(), Vec::<i32>::new());
+}
+
+#[test]
+fn messages_from_the_worker_are_bounded() {
+    const MAX: usize = 64 * 1024;
+    let open = |len: usize| {
+        let text = len - r#"{"engine":{"message":""}}"#.len();
+        let script = format!(
+            r#"put($greet . "\x83" . pack('V', {len}));
+            put('{{"engine":{{"message":"' . 'x' x {text} . '"}}}}'); sleep 60;"#
+        );
+        perl(&script).load().open_error()
+    };
+    let (status, message) = open(MAX);
+    assert_eq!(status, "engine_error");
+    assert!(message.starts_with("xxx") && message.len() < MAX);
+    let (status, message) = open(MAX + 1);
+    assert_eq!(status, "engine_error");
+    assert!(message.contains("too long"), "{message:.200}");
 }
 
 #[test]
@@ -497,8 +583,8 @@ fn opening_ends_at_the_deadline() {
         "sleep 60;",
         "put($greet); sleep 60;",
         // 長いフレームを、少しずつ送り続ける
-        r#"put("$greet\x83\0\0\7\0"); while (1) { put(' '); nap(); }"#,
-        r#"put($greet); put("\x83\0\0\7\0"); kill 'STOP', $$; sleep 60;"#,
+        r#"put("$greet\x83\0\0\1\0"); while (1) { put(' '); nap(); }"#,
+        r#"put($greet); put("\x83\0\0\1\0"); kill 'STOP', $$; sleep 60;"#,
     ];
     thread::scope(|scope| {
         for script in scripts {

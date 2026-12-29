@@ -10,7 +10,7 @@
 //! なる。中身は写し用のバッファを通し、イメージの大きさに比例するメモリは使わない。
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::fmt;
 use std::fs::File;

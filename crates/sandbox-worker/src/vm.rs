@@ -351,6 +351,9 @@ host_functions! {
 }
 
 #[cfg(all(test, kernel_linked))]
+mod hostile;
+
+#[cfg(all(test, kernel_linked))]
 mod tests {
     use std::mem::offset_of;
     use std::ptr;
@@ -442,6 +445,55 @@ mod tests {
             let exit = vm().run_from(entry).unwrap();
             assert!(matches!(exit, Exit::Violation(_)), "{exit:?}");
         }
+    }
+
+    #[test]
+    fn any_task_address_is_safe() {
+        /// 今のタスクを 1 として、`next` に切り替える
+        unsafe fn switch(kernel: *mut RawKernel, next: u64, is_new: u32, is_dead: u32) {
+            // SAFETY: タスクの中で呼ばれる
+            unsafe { w2c_unkernel_wasm_switch_to(host(kernel), 1, next, is_new, is_dead) };
+        }
+        unsafe extern "C" fn dead(kernel: *mut RawKernel) {
+            // SAFETY: 同上
+            unsafe { switch(kernel, 1, 0, 1) };
+        }
+        // 自分のスタックを捨てて、始め直す
+        unsafe extern "C" fn replaced(kernel: *mut RawKernel) {
+            // SAFETY: 同上
+            unsafe { switch(kernel, 1, 1, 0) };
+        }
+        unsafe extern "C" fn outside(kernel: *mut RawKernel) {
+            // SAFETY: 同上
+            unsafe { switch(kernel, 0xfff0_0000, u32::MAX, u32::MAX) };
+        }
+        unsafe extern "C" fn largest(kernel: *mut RawKernel) {
+            // SAFETY: 同上
+            unsafe { switch(kernel, u64::MAX, 1, 0) };
+        }
+        unsafe extern "C" fn itself(kernel: *mut RawKernel) {
+            // SAFETY: 同上
+            unsafe {
+                switch(kernel, 1, 0, 0);
+                host(kernel).suspend(Event::Exit(1));
+            }
+        }
+        let run = |entry| vm().run_from(entry).unwrap();
+        assert!(matches!(run(dead), Exit::Violation(_)));
+        for entry in [replaced, outside, largest] {
+            let exit = run(entry);
+            assert!(matches!(exit, Exit::Trap(_)), "{exit:?}");
+        }
+        assert_eq!(run(itself), Exit::Halt(Halt::Halt));
+    }
+
+    #[test]
+    fn unknown_exit_codes_are_violations() {
+        let vm = vm();
+        for code in [3, 252, 254, 256, u32::MAX] {
+            assert!(matches!(vm.exit(code), Exit::Violation(_)), "{code}");
+        }
+        assert_eq!(vm.exit(EXIT_PANIC), Exit::Panic(String::new()));
     }
 
     #[test]

@@ -1,0 +1,7 @@
+{
+  "default": "alpine",
+  "images": {
+    "alpine": "alpine.erofs",
+    "python": "../images/out/python.erofs"
+  }
+}

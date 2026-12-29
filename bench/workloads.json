@@ -1,0 +1,46 @@
+[
+  {
+    "name": "シェルのループ",
+    "unit": "回",
+    "command": ["sh", "-c", "i=0; while [ $i -lt $1 ]; do i=$((i+1)); done", "sh"],
+    "native": 250000,
+    "vm": 20000
+  },
+  {
+    "name": "`sha256sum`",
+    "unit": "MiB",
+    "command": ["sh", "-c", "dd if=/dev/zero bs=1M count=$1 2>/dev/null | sha256sum", "sh"],
+    "native": 256,
+    "vm": 8
+  },
+  {
+    "name": "Python の整数計算",
+    "unit": "回",
+    "command": ["python3", "-c", "import sys, time\ndef main(n):\n    t = time.perf_counter()\n    s = 0\n    for i in range(n): s += i * i % 7\n    print(time.perf_counter() - t)\nmain(int(sys.argv[1]))"],
+    "self_timed": true,
+    "native": 5000000,
+    "vm": 100000
+  },
+  {
+    "name": "Python の小数計算",
+    "unit": "回",
+    "command": ["python3", "-c", "import sys, time\ndef main(n):\n    t = time.perf_counter()\n    x = 1.0\n    for i in range(n): x = x * 1.0000001 + 0.5\n    print(time.perf_counter() - t)\nmain(int(sys.argv[1]))"],
+    "self_timed": true,
+    "native": 5000000,
+    "vm": 200000
+  },
+  {
+    "name": "Python の起動 (2 回目以降)",
+    "unit": "回",
+    "command": ["sh", "-c", "for i in $(seq $1); do python3 -c pass; done", "sh"],
+    "native": 20,
+    "vm": 2
+  },
+  {
+    "name": "CSV 2,000 行の集計 (`report.py`)",
+    "unit": "回",
+    "command": ["sh", "-c", "for i in $(seq $1); do python3 report.py <sales.csv; done", "sh"],
+    "native": 10,
+    "vm": 1
+  }
+]

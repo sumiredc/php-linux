@@ -268,10 +268,14 @@ fn run(
             Reply::Stdout(data) => output.push(&data, |output| &mut output.stdout),
             Reply::Stderr(data) => output.push(&data, |output| &mut output.stderr),
             Reply::Exited(exit) => {
-                return Ok(match exit {
-                    Exit::Code(code) => Outcome::exited(code),
-                    Exit::Signal(signal) => Outcome::signaled(signal),
-                });
+                return match exit {
+                    Exit::Code(code) => Ok(Outcome::exited(code)),
+                    Exit::Signal(signal @ 1..=64) => Ok(Outcome::signaled(signal)),
+                    Exit::Signal(signal) => {
+                        let message = format!("存在しないシグナルで終了したと伝えてきた: {signal}");
+                        Err(Lost::Violation(message).into())
+                    }
+                };
             }
             Reply::Failed(Failure::Start { message }) => {
                 return Ok(Outcome::failure(Status::StartFailed, message));
