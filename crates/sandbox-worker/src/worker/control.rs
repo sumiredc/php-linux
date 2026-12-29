@@ -13,6 +13,7 @@ use super::deadline::Watchdog;
 use super::{VmEnd, files, setup};
 use crate::handle::Handle;
 use crate::session::{self, Command, Event, ExitStatus, Session};
+use crate::vm::max_processes;
 use crate::vsock::VsockStream;
 
 const MEMORY_MB: std::ops::RangeInclusive<u32> = 64..=2048;
@@ -198,7 +199,7 @@ impl Control {
             .send(memory_limit_mb)
             .expect("メインスレッドは待っている");
         let stream = self.boot()?;
-        self.set_up(stream)?;
+        self.set_up(stream, max_processes(memory_limit_mb))?;
         self.send(&Reply::Done)?;
         loop {
             self.watchdog.idle();
@@ -232,11 +233,13 @@ impl Control {
         }
     }
 
-    /// 指定したイメージで起動したことを確かめ、`/work` を用意する。
-    fn set_up(&mut self, stream: VsockStream) -> Result<()> {
+    /// 指定したイメージで起動したことを確かめ、上限と `/work` を用意する。
+    fn set_up(&mut self, stream: VsockStream, max_processes: usize) -> Result<()> {
         let env: [(&str, &str); 0] = [];
-        let command = Command::new(&["sh", "-c", setup::SCRIPT], env, "/", "root")
-            .expect("固定のコマンドで、条件を満たす");
+        let limit = max_processes.to_string();
+        let args = ["sh", "-c", setup::SCRIPT, "sh", &limit];
+        let command =
+            Command::new(&args, env, "/", "root").expect("固定のコマンドで、条件を満たす");
         let mut session = Session::new(stream, command);
         session.end_stdin();
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());

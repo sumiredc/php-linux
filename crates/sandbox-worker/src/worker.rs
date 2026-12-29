@@ -50,7 +50,7 @@ use crate::event::Event;
 use crate::handle::Handle;
 use crate::log::log;
 use crate::memory::RESERVE_BYTES;
-use crate::vm::{Config, Exit, Halt, Vm};
+use crate::vm::{Config, Exit, Halt, TASK_BYTES, Vm, max_tasks};
 use control::Control;
 use deadline::Watchdog;
 use isolation::MemoryBudget;
@@ -112,6 +112,7 @@ pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
 fn run_vm(config: Config, handle: Handle) -> io::Result<Exit> {
     let budget = MemoryBudget {
         guest: u64::from(config.memory_mb) << 20,
+        stacks: (max_tasks(config.memory_mb) * TASK_BYTES) as u64,
         reserved: RESERVE_BYTES as u64,
     };
     // 1. メモリを確保する。JIT のコード領域 (PRD §5.4) もここで確保し、budget に足す。rlimit の後では
@@ -213,6 +214,7 @@ fn describe(exit: Exit) -> String {
         Exit::Halt(Halt::Restart) => "ゲストが再起動しようとした".into(),
         Exit::Panic(text) => format!("カーネルパニック: {text}"),
         Exit::Trap(trap) => format!("カーネルのコードが trap した: {trap:?}"),
+        Exit::TooManyTasks => "ゲストのプロセスとスレッドの数が、上限を超えた".into(),
         Exit::Violation(text) => format!("カーネルがホストとの決まりを破った: {text}"),
     }
 }

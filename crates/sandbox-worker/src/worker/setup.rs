@@ -5,10 +5,29 @@
 //!
 //! 起動のたびに動くため、まとめて 1 つのコマンドにする。この時点では、信頼できないコードはまだ動いて
 //! いない。
+//!
+//! # プロセス数の上限
+//!
+//! 要求されたコマンドは、セッションサービスが fork して動かす。サービスを、プロセス数に上限のある cgroup に移して
+//! おくと、後で動かすコマンドは全てその中に入る。init と、その子も移す。コンソールのログインシェルは `user` で動き、
+//! `~/.profile` を読む。シェルやサービスが終わると、init が作り直す。どれかを残すと、そこから上限の外で増やせる。
+//!
+//! 上限を超えると、カーネルが fork を断ってコンソールに書き、VM の
+//! スレッドがそれを見つけて VM を止める (`wasi.rs`)。cgroup はカーネルの initramfs が `/sys/fs/cgroup` に用意する。
+//!
+//! # メモリの枯渇
+//!
+//! ゲストのメモリが尽きると、カーネルは実行中のプログラムの内容まで捨て、すぐにイメージから読み直す。この
+//! 読み込みのメモリの確保 (`GFP_NOFS`) は、OOM killer を動かさずに、他のプロセスが動かすのを待つ。他が全て
+//! 眠っていると、誰も動かさないまま、期限まで止まる。
+//!
+//! そのため、1 秒ごとにメモリを使ってすぐ返すプロセスを、root で残す。足りていれば、何も起きない。1 MiB 使うのは、
+//! 少ないと、捨てては読み直すだけのページで間に合ってしまい、OOM killer が動くまでに何秒もかかるため。自分が
+//! 読み込みで止まらないように、捨てられることのない initramfs の BusyBox で動かす。
 
 use crate::session::ExitStatus;
 
-/// ゲストで root として動かす。`/run/kw-base` をそのまま stdout に出す。
+/// ゲストで root として動かす。`$1` は、コマンドのプロセスとスレッドの数の上限。`/run/kw-base` をそのまま stdout に出す。
 pub(super) const SCRIPT: &str = r#"set -e
 cat /run/kw-base
 if [ "$(id -u user)" != 1000 ]; then
@@ -26,6 +45,34 @@ for tool in cat chmod mkdir mktemp mv rm stat; do
         exit 1
     fi
 done
+# 上の「メモリの枯渇」。OOM killer には選ばれないようにする。sleep がなければ終わり、空回りしない
+(
+    echo -1000 >/proc/self/oom_score_adj
+    cd /run/kw-lower/bin
+    exec ./sh -c 'while ./sleep 1 || [ $? -gt 127 ]; do ./dd bs=1M count=1; done'
+) </dev/zero >/dev/null 2>&1 &
+# 上の「プロセス数の上限」。親 (kwtty) はこのコマンドだけを受け持つプロセスで、その親がサービス
+read -r _pid _name _state service _rest <"/proc/$PPID/stat"
+cgroups=/sys/fs/cgroup
+if ! echo +pids >"$cgroups/cgroup.subtree_control"; then
+    echo "no pids controller in $cgroups" >&2
+    exit 1
+fi
+mkdir "$cgroups/commands"
+echo "$1" >"$cgroups/commands/pids.max"
+# 後から作られる子は、init と同じ所に入る。そのため、init を移してから、既にある子を調べる
+echo 1 >"$cgroups/commands/cgroup.procs"
+# 改行で終わらないため、読めても失敗になる
+read -r children </proc/1/task/1/children || :
+for pid in "$service" $children; do
+    # もう終わっていれば失敗する
+    echo "$pid" 2>/dev/null >"$cgroups/commands/cgroup.procs" || :
+done
+read -r group <"/proc/$service/cgroup"
+if [ "$group" != 0::/commands ]; then
+    echo "the session service is in $group" >&2
+    exit 1
+fi
 exec install -d -o user -m 755 /work"#;
 
 /// 指定したイメージがルートになっていれば、全て含まれる
@@ -50,7 +97,7 @@ pub(super) fn check(stdout: &[u8], stderr: &[u8], status: ExitStatus) -> Result<
     }
     if status != ExitStatus::Code(0) {
         return Err(format!(
-            "イメージが要件を満たさないか、/work を用意できない ({status:?}): {}",
+            "イメージが要件を満たさないか、/work かプロセス数の上限を用意できない ({status:?}): {}",
             String::from_utf8_lossy(stderr).trim_end()
         ));
     }

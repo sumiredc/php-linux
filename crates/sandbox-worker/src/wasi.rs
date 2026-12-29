@@ -39,6 +39,10 @@ const FILETYPE_CHARACTER_DEVICE: u8 = 2;
 const FILETYPE_DIRECTORY: u8 = 3;
 const FILETYPE_REGULAR_FILE: u8 = 4;
 
+/// プロセス数の上限 (`worker/setup.rs`) を超える fork を断ったときに、カーネルがコンソールに出す文言。
+/// 後ろに cgroup の名前と改行が続く
+const FORK_REJECTED: &[u8] = b"cgroup: fork rejected by pids controller in ";
+
 const PANIC_TEXT_TAIL: usize = 4096;
 /// Linux の IOV_MAX と同じ。カーネルは 1 個ずつしか渡さない
 const MAX_IOVECS: u32 = 1024;
@@ -83,6 +87,9 @@ pub(crate) struct Wasi {
     initrd: RefCell<Option<Vec<u8>>>,
     initrd_position: Cell<usize>,
     panic_text: RefCell<Tail>,
+    /// コンソールの末尾。[`FORK_REJECTED`] が分けて書かれても見つける
+    console_tail: RefCell<Tail>,
+    fork_rejected: Cell<bool>,
 }
 
 impl Wasi {
@@ -93,12 +100,30 @@ impl Wasi {
             initrd: RefCell::new(Some(initrd)),
             initrd_position: Cell::new(0),
             panic_text: RefCell::new(Tail::new(PANIC_TEXT_TAIL)),
+            console_tail: RefCell::new(Tail::new(FORK_REJECTED.len() - 1)),
+            fork_rejected: Cell::new(false),
         }
     }
 
     pub(crate) fn panic_text(&self) -> String {
         let text = self.panic_text.borrow().to_vec();
         String::from_utf8_lossy(&text).trim().to_owned()
+    }
+
+    /// コンソールに書かれた物から [`FORK_REJECTED`] を探す。
+    ///
+    /// ゲストの root は同じ文言を書けるが、自分の VM が止まるだけで済む。
+    fn watch_console(&self, bytes: &[u8]) {
+        let mut tail = self.console_tail.borrow_mut();
+        let mut text = tail.to_vec();
+        text.extend(bytes);
+        tail.push(bytes);
+        if text
+            .windows(FORK_REJECTED.len())
+            .any(|part| part == FORK_REJECTED)
+        {
+            self.fork_rejected.set(true);
+        }
     }
 
     fn clock(&self, id: u32) -> Result<u64> {
@@ -204,6 +229,7 @@ impl Host {
                     self.wasi.panic_text.borrow_mut().push(&chunk[..size]);
                 } else {
                     self.handle.push_output(&chunk[..size]);
+                    self.wasi.watch_console(&chunk[..size]);
                 }
                 done += size as u32;
             }
@@ -430,7 +456,12 @@ host_functions! {
         count: u32,
         written: u32,
     ) -> u32 {
-        reply(host.fd_write(fd, iovecs, count, written))
+        let result = host.fd_write(fd, iovecs, count, written);
+        if host.wasi.fork_rejected.get() {
+            host.suspend(Event::ForkRejected);
+            unreachable!("上限を超えたカーネルは再開されない")
+        }
+        reply(result)
     }
 
     fn w2c_wasi__snapshot__preview1_fd_read(
@@ -588,6 +619,29 @@ mod tests {
         assert_eq!(bytes(&host, 200, 4), b"abc\0");
         host.fd_read(STDIN, 0, 1, 16).unwrap();
         assert_eq!(host.memory.read_u32(16_u32), Ok(1));
+    }
+
+    #[test]
+    fn a_rejected_fork_is_found_in_the_console() {
+        let write = |host: &Host, text: &[u8]| {
+            host.memory.write(100_u32, text).unwrap();
+            put(host, 0, &[100, text.len() as u32]);
+            host.fd_write(STDOUT, 0, 1, 16).unwrap();
+            host.wasi.fork_rejected.take()
+        };
+        let line = b"[    1.0] cgroup: fork rejected by pids controller in /commands\n";
+        let end = b"[    1.0] ".len() + FORK_REJECTED.len();
+        for split in 0..line.len() {
+            let host = host();
+            assert_eq!(write(&host, &line[..split]), split >= end, "{split}");
+            assert_eq!(write(&host, &line[split..]), split < end, "{split}");
+            assert!(!write(&host, b"next\n"));
+        }
+        // 1 バイトずつ書かれても、1 度だけ見つける
+        let host = host();
+        let found = line.iter().filter(|byte| write(&host, &[**byte])).count();
+        assert_eq!(found, 1);
+        assert!(!write(&host, b"cgroup: fork rejected by nobody in /\n"));
     }
 
     #[test]
