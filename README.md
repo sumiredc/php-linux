@@ -79,7 +79,7 @@ echo Sandbox::run(['id'])->stdout;
 
 まだできないこと:
 
-- **信頼できないコードの実行。** ゲストから届く値の検査 (PRD §4 の 2) が、まだ済んでいない。
+- **信頼できないコードの本番での実行。** 制限と隔離はそろったが、ファジングなどの検証 (PRD の Phase 4) が、まだ済んでいない。
 - `Config` の `jit`、`sessionTimeoutMs`、`idleTimeoutMs`。既定値から変えると `InvalidArgumentException` になる。既定値のままでも、この 2 つの期限は働かない。
 - 致命的エラーで終わった PHP-FPM のリクエストの、VM の後始末 ([PHP-FPM](#php-fpm) を参照)。
 
