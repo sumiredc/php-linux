@@ -403,6 +403,37 @@ fn packets_stay_within_the_size_the_driver_takes() {
     assert_eq!(received, data);
 }
 
+/// 大きさを偽るドライバーにも、決まった大きさまでしか渡さない。
+#[test]
+fn the_size_the_driver_tells_is_bounded() {
+    let guest = Guest::without_driver();
+    for too_small in [0, HEADER_SIZE as u32 - 1, HEADER_SIZE as u32] {
+        assert_eq!(guest.start(GUEST_CID, too_small), EINVAL);
+    }
+    assert_eq!(guest.start(GUEST_CID, u32::MAX), 0);
+    let (stream, _) = guest.connect();
+    (&stream).write_all(&[1; SEND_BUFFER]).unwrap();
+    for _ in 0..SEND_BUFFER / MAX_PAYLOAD as usize {
+        let packet = guest.expect(packet::DATA);
+        assert_eq!(packet.payload.len(), MAX_PAYLOAD as usize);
+    }
+    guest.expect_nothing();
+}
+
+/// 復元する接続はないため、何を尋ねられても「ない」と答える。
+#[test]
+fn no_connection_is_kept() {
+    let guest = Guest::new();
+    let (_stream, request) = guest.connect();
+    let host_port = request.header.src_port;
+    for (guest_port, host_port) in [(PORT, host_port), (0, 0), (u32::MAX, u32::MAX)] {
+        // SAFETY: host は生きている
+        let kept =
+            unsafe { w2c_unkernel_wasm_driver_vsock_keep(&guest.host, guest_port, host_port) };
+        assert_eq!(kept, 0);
+    }
+}
+
 #[test]
 fn a_packet_does_not_change_after_its_length_is_told() {
     let guest = Guest::new();
@@ -552,12 +583,24 @@ fn violations_reset_only_that_connection() {
     guest.expect(packet::RESET);
     assert_eq!(kind(stream.finish_connect()), ErrorKind::InvalidData);
 
+    // 要求を受け取る前の、ポートを当てた答え
+    let stream = guest.host.handle.connect(PORT).unwrap();
+    let unseen = Packet {
+        header: Header {
+            src_port: stream.host_port,
+            ..request.header
+        },
+        payload: Vec::new(),
+    };
+    guest.send(&unseen, packet::RESPONSE, 0, &[]);
+    assert_eq!(kind(stream.finish_connect()), ErrorKind::InvalidData);
+    guest.expect(packet::RESET);
+
     good.finish_connect().unwrap();
     (&good).write_all(b"still open").unwrap();
     assert_eq!(guest.expect(packet::DATA).payload, b"still open");
 }
 
-/// 返事を引き取らないゲストが何を送っても、ホストは溜めない。
 #[test]
 fn a_packet_must_match_the_whole_address() {
     type Change = fn(&mut Header);
@@ -589,6 +632,7 @@ fn a_packet_must_match_the_whole_address() {
     assert_eq!(read(&stream, 2).unwrap(), b"ok");
 }
 
+/// 返事を引き取らないゲストが何を送っても、ホストは溜めない。
 #[test]
 fn floods_are_pushed_back() {
     let guest = Guest::new();
@@ -661,14 +705,40 @@ fn invalid_packets_are_errors() {
         assert_eq!(guest.host.vsock_send(bad, PAYLOAD_AT, 8), EFAULT);
         assert_eq!(guest.host.vsock_send(HEADER_AT, bad, 8), EFAULT);
     }
+    // 上位を捨てると、正しい位置になる
+    let high = 1 << 32;
+    assert_eq!(
+        guest.host.vsock_send(high + HEADER_AT, PAYLOAD_AT, 8),
+        EFAULT
+    );
+    assert_eq!(
+        guest.host.vsock_send(HEADER_AT, high + PAYLOAD_AT, 8),
+        EFAULT
+    );
     for len in [0, 7, 9, MAX_PAYLOAD + 1, u32::MAX] {
         assert_eq!(guest.host.vsock_send(HEADER_AT, PAYLOAD_AT, len), EINVAL);
     }
+    // ヘッダーの長さと合っていても、大きすぎれば、バッファを確保する前に断る
+    let send = |len| {
+        let header = Header {
+            len,
+            ..header.clone()
+        };
+        memory.write(HEADER_AT, &header.encode()).unwrap();
+        guest.host.vsock_send(HEADER_AT, PAYLOAD_AT, len)
+    };
+    for len in [MAX_PAYLOAD + 1, u32::MAX] {
+        assert_eq!(send(len), EINVAL);
+    }
     assert_eq!(kind(read(&stream, 1)), ErrorKind::WouldBlock);
+    assert_eq!(send(MAX_PAYLOAD), 0);
+    let received = read(&stream, RECEIVE_BUFFER).unwrap();
+    assert_eq!(received.len(), MAX_PAYLOAD as usize);
+    while guest.receive().is_some() {}
 
     // 受け取り側。何もなければ 0、範囲外なら捨てる
     assert_eq!(guest.host.vsock_recv(PACKET_AT, 100), 0);
-    for bad in [size - 7, u64::MAX] {
+    for bad in [size - 7, high + PACKET_AT, u64::MAX] {
         (&stream).write_all(b"x").unwrap();
         assert_eq!(guest.host.vsock_recv(bad, 100), EFAULT);
     }

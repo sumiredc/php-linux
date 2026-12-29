@@ -256,6 +256,11 @@ impl Worker {
                     return "ワーカーが通信路を閉じた".into();
                 }
                 match reap(&self.pidfd) {
+                    // seccomp が止めた
+                    Some(End::Signal(libc::SIGSYS)) => format!(
+                        "ワーカーがシグナル {} で終了した (許可されていないシステムコールを呼んだ)",
+                        libc::SIGSYS
+                    ),
                     Some(End::Signal(signal)) => {
                         format!("ワーカーがシグナル {signal} で終了した")
                     }
