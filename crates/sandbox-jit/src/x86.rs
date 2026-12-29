@@ -12,8 +12,10 @@
 
 mod asm;
 mod decode;
+mod registers;
 #[cfg(test)]
 mod tests;
+mod verify;
 
 /// 汎用レジスタ。符号の番号は [`asm`] と [`decode`] が別々に持つ
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
