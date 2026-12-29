@@ -25,6 +25,9 @@ declare(strict_types=1);
         $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($src, FilesystemIterator::SKIP_DOTS));
         foreach ($files as $file) {
             assert($file instanceof SplFileInfo);
+            if ($file->getExtension() !== 'php') {
+                continue; // .DS_Store などで FPM の起動を止めない
+            }
             $class = 'PhpLinux' . str_replace('/', '\\', substr($file->getPathname(), strlen($src), -strlen('.php')));
             if (!class_exists($class) && !interface_exists($class) && !trait_exists($class)) {
                 throw new LogicException("{$file->getPathname()} に {$class} がない");

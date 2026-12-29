@@ -115,9 +115,9 @@ ffi.preload=/srv/php-linux/php_linux_sandbox.ffi.h  ; install.sh で置いたヘ
 
 - **アプリに preload があるとき** (Symfony など): `opcache.preload` は 1 つしか指定できないため、アプリの preload の中で `require '/srv/app/vendor/sumiredc/php-linux/php/preload.php';` とする。Composer のオートローダーと一緒に使え、先に一部のクラスが読み込まれていてもよい。
 - `opcache.preload` は PHP のクラス、`ffi.preload` は `.so` を読み込む。`opcache.preload_user` があると preload の中で `FFI::load()` を使えないため、分けている。
-- `ffi.enable=true` は、全てのスクリプトに FFI を開放するため勧めない。
+- `ffi.enable=true` は、全てのスクリプトに FFI を開放するため勧めない。`preload` も誤用を減らすための制限で、同じ FPM で動く信頼できない PHP コードを防ぐ境界ではない (リフレクションで、このライブラリの FFI に届く)。
 - `EngineException` の `FFI API is restricted by "ffi.enable"` は、クラスが preload されていないことを示す。
-- パッケージを更新したときと `install.sh` で置き直したときは、FPM を reload する。それまでは古いコードと `.so` が残る。
+- パッケージを更新したときと `install.sh` で置き直したときは、すぐに FPM を reload する。それまでは古いコードと `.so` が残るが、ワーカーは新しい物が起動するため、版が違うと `open()` が失敗する。
 - CLI は FFI の制限を受けず、同じ `php.ini` のままで動く。
 
 **権限。** FPM の実行ユーザーが、`install.sh` で置いたディレクトリの全てのファイルと、登録したイメージを読め、`php-linux-worker` を実行できるようにする。書き込みは許さない。`opcache.preload_user` は、パッケージの `php/` も読めるようにする。
