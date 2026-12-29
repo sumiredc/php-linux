@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 // workloads.json を VM の中で動かし、かかった秒数を 1 行の JSON で出す。bench/run.sh が使う。
-// 引数: 入力のディレクトリ
+// 引数: 入力のディレクトリ、JIT を使うか (on か off)
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -24,7 +24,11 @@ function lap(): float
 $workloads = json_decode((string) file_get_contents(__DIR__ . '/workloads.json'), true, flags: JSON_THROW_ON_ERROR);
 
 lap();
-$session = Sandbox::open(new Config(image: 'python', memoryLimitMb: 256));
+$jit = match ($argv[2]) {
+    'on' => true,
+    'off' => false,
+};
+$session = Sandbox::open(new Config(image: 'python', memoryLimitMb: 256, jit: $jit));
 $steps = ['`Sandbox::open()`' => lap()];
 $exec = static function (array $command) use ($session): string {
     $result = $session->exec($command, timeoutMs: 60_000);

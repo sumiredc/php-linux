@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
-# Python 入りのイメージを、手元で確かめ、測る。CI では動かさない。先に images/build-python.sh と、lib/ への
-# install.sh (ci/local.sh kernel でもよい) を実行しておく。
+# Python 入りのイメージを確かめ、測る。PR ごとの CI では動かさない (手動の .github/workflows/bench.yml から使う)。
+# 先に images/build-python.sh と、lib/ への install.sh (ci/local.sh kernel でもよい) を実行しておく。
 #   bench/run.sh check   PRD のコード例を動かす
-#   bench/run.sh [回数]  速度を、同じ CPU のネイティブと比べる (既定は 3 回で、1 分ほどかかる)
+#   bench/run.sh [回数]  速度を、JIT なし、JIT あり、同じ CPU のネイティブで比べる (既定は 3 回で、1 分半ほどかかる)
+#   bench/run.sh kw-run [回数]  JIT が速くできる部分の割合を測る (bench/kw-run.sh)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+usage() { sed -n '2,6s/^# //p' "$0" >&2; exit "$1"; }
+
+if [[ ${1-} == kw-run ]]; then
+  [[ ${2-3} =~ ^[1-9][0-9]*$ ]] || usage 2
+  exec ci/local.sh run "bench/kw-run.sh ${2-3}"
+fi
 rounds=${1-3}
-[[ $rounds == check || $rounds =~ ^[1-9][0-9]*$ ]] || { sed -n '2,5s/^# //p' "$0" >&2; exit 2; }
-[[ -f images/out/python.erofs && -f lib/php_linux_sandbox.ffi.h ]] ||
-  { sed -n '2,3s/^# //p' "$0" >&2; exit 1; }
+[[ $rounds == check || $rounds =~ ^[1-9][0-9]*$ ]] || usage 2
+[[ -f images/out/python.erofs && -f lib/php_linux_sandbox.ffi.h ]] || usage 1
 
 data=$(mktemp -d)
 trap 'rm -rf "$data"' EXIT
@@ -41,10 +47,11 @@ fi
 
 # イメージに入れた物と同じ版の、ホストの CPU 用の Python と BusyBox
 native_image=$(sed -nE 's/^FROM (python:[^ ]+) AS python-host$/\1/p' images/python/Dockerfile)
-# 同じ PC の他の処理の影響が片方に偏らないように、ネイティブと VM を交互に動かす
+# 同じ PC の他の処理の影響が片方に偏らないように、交互に動かす
 for ((i = 0; i < rounds; i++)); do
   docker run --rm --cpus 2 --volume "$PWD/bench:/bench:ro" --volume "$data:/data:ro" "$native_image" \
     python3 /bench/native.py /bench /data >>"$data/native.jsonl"
-  in_vm_container php bench/vm.php /data </dev/null >>"$data/vm.jsonl"
+  in_vm_container php bench/vm.php /data off </dev/null >>"$data/vm.jsonl"
+  in_vm_container php bench/vm.php /data on </dev/null >>"$data/jit.jsonl"
 done
 in_vm_container php bench/table.php /data </dev/null

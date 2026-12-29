@@ -1,0 +1,415 @@
+//! JIT の差分テスト。同じ物を kwemu だけの VM と JIT を使う VM で動かし、結果を比べる。
+//!
+//! - 命令単位: `jit/cases/` のアセンブリ。書き方は `jit/prelude.S` にある。足したら [`INSTRUCTIONS`] に加える。
+//!   `jit/random.rs` は、乱数で命令列を作る
+//! - プログラム単位: [`PROGRAMS`]。initramfs のシェルで動かす
+//!
+//! 結果が同じでも、全て kwemu で動いていれば、変換器を何も確かめていない。変換できるようになった物には
+//! [`Case::kwemu_per_round`] か [`Program::translated_percent`] を付け、機械語で動いたことも確かめる。
+//!
+//! この 2 つは、テストを動かすホストごとに値を決める関数にする。例:
+//! `|| cfg!(target_arch = "x86_64").then_some(0)`。変換できる命令は、ホストの CPU で違うため。
+//! ホストの拡張 (SHA など) がなければ変換できない命令は、別のケースに分け、拡張があるときだけ値を返す
+//! (`is_x86_feature_detected!`)。値がなくても、結果は必ず比べる。
+//!
+//! 初回の実行から変換する設定で動かす。命令単位では、既定の設定でも比べる。
+
+#[cfg(not(kernel_linked))]
+#[test]
+#[ignore = "kernel/out がない。kernel/build.sh を実行する"]
+fn kernel() {}
+
+#[cfg(kernel_linked)]
+mod common;
+#[cfg(kernel_linked)]
+#[path = "jit/guest.rs"]
+mod guest;
+#[cfg(kernel_linked)]
+#[path = "jit/random.rs"]
+mod random;
+
+#[cfg(kernel_linked)]
+mod linked {
+    use std::io::{self, Write};
+    use std::thread;
+
+    use sandbox_worker::session::ExitStatus;
+    use sandbox_worker::{JitCalls, JitSettings, JitStats};
+
+    use super::common::{End, Machine, Output, SUCCESS, config};
+    use super::guest::{ROUNDS, WRITTEN, build, compare, source};
+    use super::random;
+
+    struct Case {
+        name: &'static str,
+        source: fn(&str) -> String,
+        /// 1 周のうち、kwemu で動いてよい命令の数。None なら、機械語で動いたことを確かめない。
+        ///
+        /// 1 周には、ケースの命令だけでなく、どのケースにも共通の部分 (始めの値の用意、CHECK、周の終わり) も
+        /// 入る。0 にするには、それらも変換できる必要がある
+        kwemu_per_round: fn() -> Option<u64>,
+    }
+
+    const INSTRUCTIONS: &[Case] = &[
+        Case::new("integer"),
+        Case::new("memory"),
+        Case::new("branch"),
+        Case::new("system"),
+        Case::new("atomic"),
+        Case::new("float"),
+        Case::new("vector"),
+        Case {
+            source: |_| random::integer(24),
+            ..Case::new("random-integer")
+        },
+    ];
+
+    impl Case {
+        const fn new(name: &'static str) -> Self {
+            Self {
+                name,
+                source: |name| source(&format!("cases/{name}.S")),
+                kwemu_per_round: || None,
+            }
+        }
+
+        fn build(&self) -> Vec<u8> {
+            build(self.name, &(self.source)(self.name))
+        }
+    }
+
+    struct Program {
+        name: &'static str,
+        script: &'static str,
+        /// 実行した命令のうち、機械語で動くべき割合 (%)。None なら確かめない。シェルなど、同じ間に動いた
+        /// 物も全て含む
+        translated_percent: fn() -> Option<u64>,
+    }
+
+    impl Program {
+        const fn new(name: &'static str, script: &'static str) -> Self {
+            Self {
+                name,
+                script,
+                translated_percent: || None,
+            }
+        }
+    }
+
+    /// どれも、時刻や pid で変わる物を出力しない。
+    const PROGRAMS: &[Program] = &[
+        Program::new(
+            "シェルのループ",
+            "i=0; s=1; while [ $i -lt 5000 ]; do s=$((s * 31 % 65521)); i=$((i+1)); done; echo $s",
+        ),
+        Program::new(
+            "浮動小数点",
+            "awk 'BEGIN { for (i = 1; i < 500; i++) x += sin(i) / i; print x, exp(1) }'",
+        ),
+        Program::new("sha256sum", "head -c 1000000 /dev/zero | sha256sum"),
+        Program::new(
+            "ハッシュ",
+            "seq 3000 | tee /tmp/seq | md5sum; sha1sum /tmp/seq; sha512sum /tmp/seq",
+        ),
+        Program::new("並べ替え", "seq 1000 | sort -r | md5sum"),
+        Program::new("圧縮", "seq 5000 | gzip | gunzip | md5sum"),
+        Program::new(
+            "fork",
+            "i=0; while [ $i -lt 30 ]; do (exit $i); s=$((s + $?)); i=$((i+1)); done; echo $s",
+        ),
+        Program::new(
+            "シグナル",
+            "sh -c 'kill -11 $$'; echo $?; trap 'echo got' USR1; kill -USR1 $$",
+        ),
+    ];
+
+    fn boot(jit: Option<JitSettings>) -> Machine {
+        let mut config = config(128);
+        config.jit = jit;
+        Machine::boot(config)
+    }
+
+    fn sh(machine: &Machine, script: &str) -> Output {
+        machine.run(&["sh", "-c", script], b"")
+    }
+
+    /// ケースをゲストに置く。
+    fn install(machine: &Machine, program: &[u8]) {
+        let script = "cat >/tmp/case && chmod +x /tmp/case";
+        let output = machine.run(&["sh", "-c", script], program);
+        assert_eq!(output.text(), ("", "", &SUCCESS));
+    }
+
+    fn rounds(machine: &Machine, count: usize) -> Output {
+        machine.run(&["/tmp/case", &count.to_string()], b"")
+    }
+
+    /// `run` の間に増えた分
+    fn counted<T>(machine: &Machine, run: impl FnOnce() -> T) -> (T, JitStats) {
+        let before = machine.handle.jit_stats();
+        let result = run();
+        let after = machine.handle.jit_stats();
+        let stats = JitStats {
+            translated: after.translated - before.translated,
+            kwemu: after.kwemu - before.kwemu,
+            refused: after.refused - before.refused,
+        };
+        (result, stats)
+    }
+
+    /// 命令の数を測るために足す周の数。同じ間に動くセッションサービスなどの命令 (測るたびに数千変わる) が、
+    /// 1 周あたりに直して四捨五入すると消えるほど多くする
+    const EXTRA_ROUNDS: usize = 20_000;
+
+    /// ゲストに置いたプログラムの 1 周あたりの、命令の数を測る。
+    fn per_round(machine: &Machine) -> JitStats {
+        let run = |count| counted(machine, || assert_eq!(rounds(machine, count).end, SUCCESS)).1;
+        let short = run(ROUNDS);
+        let long = run(ROUNDS + EXTRA_ROUNDS);
+        let extra = EXTRA_ROUNDS as u64;
+        let each = |short: u64, long: u64| (long.saturating_sub(short) + extra / 2) / extra;
+        JitStats {
+            translated: each(short.translated, long.translated),
+            kwemu: each(short.kwemu, long.kwemu),
+            refused: long.refused,
+        }
+    }
+
+    /// 1 周あたりの数が、求めた条件を満たすか。
+    fn check_rounds(stats: JitStats, kwemu_per_round: u64) -> Result<(), String> {
+        if stats.translated == 0 {
+            return Err(format!("何も変換していない: {stats:?}"));
+        }
+        if stats.kwemu > kwemu_per_round {
+            return Err(format!(
+                "1 周に {kwemu_per_round} 命令を超えて kwemu で動いた: {stats:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_percent(stats: JitStats, translated_percent: u64) -> Result<(), String> {
+        let total = stats.translated + stats.kwemu;
+        if stats.translated == 0 || stats.translated * 100 < total * translated_percent {
+            return Err(format!(
+                "機械語で動いた命令が {translated_percent}% に届かない: {stats:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// 1 周あたりの命令の数を、kwemu だけの VM と比べる。違えば、JIT がカーネルに見せる命令の数
+    /// (`icount` と `budget`) が間違っていて、時計や割り込みがずれる。
+    fn check_count(kwemu: JitStats, jit: JitStats) -> Result<(), String> {
+        let total = |stats: JitStats| stats.translated + stats.kwemu;
+        if total(kwemu) != total(jit) {
+            return Err(format!(
+                "1 周の命令の数が違う: kwemu {kwemu:?}, JIT {jit:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// ゲストに置いてあるケースを両方で動かし、結果の違いを返す。
+    fn check_results(kwemu: &Machine, jit: &Machine) -> Vec<String> {
+        let [expected, actual] = [kwemu, jit].map(|machine| rounds(machine, ROUNDS));
+        assert_eq!((expected.end, expected.stderr), (SUCCESS, vec![]));
+        let mut problems = Vec::new();
+        if (&actual.end, &actual.stderr[..]) != (&SUCCESS, &[]) {
+            problems.push(format!("終わり方が違う: {:?}", actual.end));
+        }
+        let differences = compare(&expected.stdout, &actual.stdout);
+        problems.extend(differences.iter().take(10).map(ToString::to_string));
+        if differences.len() > 10 {
+            problems.push(format!("ほかに {} か所", differences.len() - 10));
+        }
+        problems
+    }
+
+    /// 1 つのケースを、全て kwemu で動かす VM と JIT の VM で動かし、問題を全て返す。
+    fn check_case(kwemu: &Machine, jit: &Machine, case: &Case) -> Vec<String> {
+        let program = case.build();
+        for machine in [kwemu, jit] {
+            install(machine, &program);
+        }
+        let mut problems = check_results(kwemu, jit);
+        // 結果が違えば、終わらないこともあるため、数えない
+        if problems.is_empty() {
+            let (expected, actual) = thread::scope(|scope| {
+                let expected = scope.spawn(|| per_round(kwemu));
+                let actual = per_round(jit);
+                (expected.join().unwrap(), actual)
+            });
+            report(&format!("{}: 1 周あたり {actual:?}", case.name));
+            problems.extend(check_count(expected, actual).err());
+            if let Some(limit) = (case.kwemu_per_round)() {
+                problems.extend(check_rounds(actual, limit).err());
+            }
+        }
+        named(case.name, problems)
+    }
+
+    fn named(name: &str, problems: Vec<String>) -> Vec<String> {
+        problems
+            .into_iter()
+            .map(|problem| format!("{name}: {problem}"))
+            .collect()
+    }
+
+    /// eprintln! と違い、成功しても表示される
+    fn report(text: &str) {
+        let mut stderr = io::stderr();
+        writeln!(stderr, "{text}").unwrap();
+    }
+
+    /// 検証器は、変換器の作った物を拒否しない。差し替えた関数は、全て通っている。
+    fn check_totals(machine: &Machine) {
+        let stats = machine.handle.jit_stats();
+        assert_eq!(stats.refused, 0);
+        assert!(stats.translated + stats.kwemu > 0);
+        let calls = machine.handle.jit_calls();
+        let JitCalls {
+            run,
+            set_pgd,
+            flush_all,
+            flush_range,
+        } = calls;
+        assert!(
+            [run, set_pgd, flush_all, flush_range]
+                .iter()
+                .all(|&count| count > 0),
+            "{calls:?}"
+        );
+        report(&format!("{stats:?}, {calls:?}"));
+    }
+
+    #[test]
+    fn instructions_match_kwemu() {
+        // 命令の数を比べるため、JIT なしの VM ではなく、変換しない設定の VM を基準にする
+        let [kwemu, jit, default] = [
+            JitSettings::NEVER,
+            JitSettings::FIRST_RUN,
+            JitSettings::default(),
+        ]
+        .map(|settings| boot(Some(settings)));
+        assert!((JitSettings::default().translate_from as usize) < ROUNDS);
+        let mut problems = Vec::new();
+        for case in INSTRUCTIONS {
+            problems.extend(check_case(&kwemu, &jit, case));
+            install(&default, &case.build());
+            let found = check_results(&kwemu, &default);
+            problems.extend(named(&format!("{} (既定の設定)", case.name), found));
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+        assert_eq!(kwemu.handle.jit_stats().translated, 0);
+        check_totals(&jit);
+        check_totals(&default);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "時間のため、最適化したビルドだけで動かす")]
+    fn programs_match_kwemu() {
+        let (kwemu, jit) = (boot(None), boot(Some(JitSettings::FIRST_RUN)));
+        let mut problems = Vec::new();
+        for program in PROGRAMS {
+            let expected = sh(&kwemu, program.script);
+            assert!(!expected.stdout.is_empty(), "{}", program.name);
+            assert_eq!(expected.end, SUCCESS, "{}", program.name);
+            let (actual, stats) = counted(&jit, || sh(&jit, program.script));
+            if actual.text() != expected.text() {
+                let (expected, actual) = (expected.text(), actual.text());
+                problems.push(format!("{}: {expected:?} != {actual:?}", program.name));
+            }
+            report(&format!("{}: {stats:?}", program.name));
+            if let Some(percent) = (program.translated_percent)() {
+                let result = check_percent(stats, percent);
+                problems.extend(result.err().map(|e| format!("{}: {e}", program.name)));
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+        assert_eq!(kwemu.handle.jit_stats(), JitStats::default());
+        assert_eq!(kwemu.handle.jit_calls(), JitCalls::default());
+        check_totals(&jit);
+    }
+
+    /// 比べる仕組み自体の確認。1 か所だけが違うプログラムを、JIT の結果の代わりに使う。
+    #[test]
+    fn broken_results_are_found() {
+        let machine = boot(None);
+        let run = |broken: u32| {
+            let case = format!("\t.equ BROKEN, {broken}\n{}", source("broken.S"));
+            install(&machine, &build(&format!("broken-{broken}"), &case));
+            rounds(&machine, ROUNDS)
+        };
+        let expected = run(0);
+        assert_eq!(expected.end, SUCCESS);
+        assert_eq!(compare(&expected.stdout, &expected.stdout), []);
+        for (broken, place) in [
+            (1, "first の x5"),
+            (2, "first の nzcv"),
+            (3, "first の v31"),
+            (4, "data + 4096"),
+            (5, "first の fpsr"),
+            // 何周か動いた後だけの間違い
+            (8, "first の x5"),
+        ] {
+            let actual = run(broken);
+            assert_eq!(actual.end, SUCCESS);
+            let differences = compare(&expected.stdout, &actual.stdout);
+            let places: Vec<_> = differences
+                .iter()
+                .map(|found| (found.round, &*found.place))
+                .collect();
+            if broken == 8 {
+                assert_eq!(places, [(ROUNDS, place)]);
+                continue;
+            }
+            let everywhere: Vec<_> = WRITTEN.map(|round| (round, place)).into();
+            assert_eq!(places, everywhere);
+        }
+        let extra = run(6);
+        assert!(!compare(&expected.stdout, &extra.stdout).is_empty());
+        // 途中で止まると、出力はない
+        let stopped = run(7);
+        assert_eq!(stopped.end, End::Exited(ExitStatus::Signal(4)));
+        assert!(!compare(&expected.stdout, &stopped.stdout).is_empty());
+    }
+
+    /// 何も変換しなければ、結果が同じでも、変換を求めるケースだけが失敗する。
+    #[test]
+    fn code_that_was_not_translated_is_found() {
+        let [kwemu, jit] = [(); 2].map(|()| boot(Some(JitSettings::NEVER)));
+        let mut case = Case {
+            source: |_| source("cases/integer.S"),
+            ..Case::new("untranslated")
+        };
+        assert_eq!(check_case(&kwemu, &jit, &case), Vec::<String>::new());
+        case.kwemu_per_round = || Some(u64::MAX);
+        let problems = check_case(&kwemu, &jit, &case);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("何も変換していない"), "{problems:?}");
+
+        let (_, stats) = counted(&jit, || sh(&jit, "true"));
+        assert!(check_percent(stats, 0).is_err());
+    }
+
+    #[test]
+    fn requirements_are_checked() {
+        let stats = |translated, kwemu| JitStats {
+            translated,
+            kwemu,
+            refused: 0,
+        };
+        assert!(check_rounds(stats(100, 0), 0).is_ok());
+        assert!(check_rounds(stats(100, 3), 3).is_ok());
+        assert!(check_rounds(stats(100, 4), 3).is_err());
+        assert!(check_rounds(stats(0, 0), 3).is_err());
+        // 測る間に動いた他の物を除いた、1 周の命令の数が、1 つでも違えば見つかる
+        assert!(check_count(stats(0, 100), stats(90, 10)).is_ok());
+        assert!(check_count(stats(0, 100), stats(91, 10)).is_err());
+        assert!(check_count(stats(0, 100), stats(90, 9)).is_err());
+        assert!(check_percent(stats(90, 10), 90).is_ok());
+        assert!(check_percent(stats(89, 11), 90).is_err());
+        assert!(check_percent(stats(0, 0), 0).is_err());
+    }
+}
