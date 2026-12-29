@@ -10,8 +10,8 @@
 //! 場所に書き直す。
 //!
 //! 書き込み用の写しの番地は、[`CodeArea`] だけが持つ。[`State`]、連結の表、機械語には書かず、機械語に入るときの
-//! レジスタにも残さない。ただし、2 つの写しの距離は推測できるため、安全はこれに頼らない。守るのは、検証器が確かめる
-//! メモリアクセスの範囲。
+//! 汎用レジスタにも残さない (XMM は [`host::enter`] の説明にある)。ただし、2 つの写しの距離は推測できるため、安全は
+//! これに頼らない。守るのは、検証器が確かめるメモリアクセスの範囲。
 //!
 //! メモリは、触れた所から使われる。ホストのメモリがそこで尽きると、ゲストの RAM と同じく、プロセスが止められる。
 
@@ -322,6 +322,10 @@ mod tests {
             self.link(slot) as u64
         }
 
+        pub fn is_fresh(&self) -> bool {
+            self.fresh
+        }
+
         /// 次に使う連結の番号を進める。
         pub fn skip_links(&mut self, count: usize) {
             self.links_used += count;
@@ -396,8 +400,10 @@ mod tests {
     fn a_full_area_stays_within_the_budget() {
         let mut area = CodeArea::new().unwrap();
         // 確保しただけでは使わない
-        assert!(area.writable.resident() + area.executable.resident() < 64);
-        assert!(area.tables.resident() * 4096 < 2 * MIB);
+        // ホストの設定によっては、触れた所の前後 2 MiB がまとめて使われる (THP)
+        let code = area.writable.resident() + area.executable.resident();
+        assert!(code * 4096 <= 4 * MIB, "{code}");
+        assert!(area.tables.resident() * 4096 <= 4 * MIB);
 
         let block = filler(4096, 64);
         let mut last = None;
@@ -479,17 +485,28 @@ mod tests {
         }
     }
 
+    /// 空いた番地は、並列に動く他のテストがすぐに使う。番地ではなく、ファイルの番号 (inode) で探す。
     #[test]
     fn everything_is_released() {
+        let inodes = |range: Range<u64>| -> Vec<String> {
+            let maps = fs::read_to_string("/proc/self/maps").unwrap();
+            let fields = maps
+                .lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>());
+            fields
+                .filter(|fields| {
+                    let start = fields[0].split_once('-').unwrap().0;
+                    range.contains(&u64::from_str_radix(start, 16).unwrap())
+                })
+                .map(|fields| fields[4].to_owned())
+                .collect()
+        };
         let area = CodeArea::new().unwrap();
-        let ranges = [&area.writable, &area.executable].map(Mapping::range);
+        let [writable, executable] =
+            [&area.writable, &area.executable].map(|mapping| inodes(mapping.range()));
+        assert_eq!((writable.len(), &writable), (1, &executable));
+        assert_ne!(writable[0], "0");
         drop(area);
-        for range in ranges {
-            let left = mappings(range);
-            assert!(
-                left.iter().all(|(_, name)| !name.contains("jit")),
-                "{left:?}"
-            );
-        }
+        assert!(!inodes(0..u64::MAX).contains(&writable[0]));
     }
 }

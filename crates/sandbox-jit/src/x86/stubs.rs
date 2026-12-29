@@ -323,7 +323,10 @@ pub fn jump_to(pc: u64) -> Translation {
 
 /// 機械語に入り、[`Stub::Exit`] で戻るまで動かす。命令数の残りを返す。
 ///
-/// 作業用のレジスタを消すのは、Rust が残した値 (書き込み用の写しの番地など) を機械語に渡さないため。
+/// 汎用レジスタを消すのは、Rust が残した値 (書き込み用の写しの番地など) を機械語に渡さないため。XMM は消さず、同じ値が
+/// 残っていることがある。今の機械語は XMM を使わない。ベクトルを足すとき (#57) に、ここで消すか、検証器で
+/// 読む前に書くことを確かめる。
+///
 /// [`PINS`] は入口で読み込むが、その前にも消す。CPU が分岐を予測して先にブロックを動かしたときに、Rust の値を
 /// ゲストの値として使わせない。
 ///
@@ -369,24 +372,36 @@ pub unsafe extern "sysv64" fn enter(entry: u64, block: u64, base: u64, budget: i
 /// 別の番地から書いた機械語を、この後の実行で必ず使わせる。
 ///
 /// x86_64 でも、書いた番地と実行する番地が違うと、CPU が先に読み込んだ古い命令を捨てる保証がなく、直列化命令が要る
-/// (Intel SDM Vol. 3 の "Handling Self- and Cross-Modifying Code")。seccomp の後でも使える CPUID を使う。
-/// 仮想マシンの中では遅い (手元の測定で約 7 µs) ため、書くたびではなく、書いた後の最初の実行の前に 1 回だけ呼ぶ。
+/// (Intel SDM Vol. 3 の "Handling Self- and Cross-Modifying Code")。どの CPU でも特権なしで使える直列化命令は、
+/// CPUID と IRET (同じ巻の "Serializing Instructions")。CPUID は仮想マシンの外に出て遅い (手元の測定で 7〜8 µs) ため、
+/// 次の命令へ戻るだけの IRETQ を使う (約 0.1 µs)。
 ///
-/// この後で別の CPU に移されても、カーネルの切り替えがその CPU で同じことをする。
+/// シャドースタック (CET) が有効だと、IRETQ は戻り先をそれとも照らし、例外になる。ワーカーでは有効にならない。
+/// 実行ファイルに対応の印がなく、環境変数が空で glibc の設定でも有効にできないため。有効なら、確保のときの確認で
+/// 使われるので、ワーカーが `open` の間に終わり、後から壊れることはない。
+///
+/// 書いた後に別の CPU へ移されたときの保証は、SDM にはない。移る間にカーネルが多くの命令と特権の切り替えを通るため、
+/// 古い命令が残ることはないと見なす。
 #[cfg(target_arch = "x86_64")]
 pub fn synchronize() {
-    // SAFETY: CPUID は、値を返す 4 つのレジスタしか変えない。RBX は LLVM が使うため、自分で戻す。メモリに触らない
-    // とは書かず、前の書き込みを後ろに動かさせない
+    // SAFETY: 今の SS、RSP、RFLAGS、CS と、次の命令の番地を積んで戻るため、レジスタもスタックも元のまま。
+    // メモリに触らないとは書かず、前の書き込みを後ろに動かさせない
     unsafe {
         std::arch::asm!(
-            "mov {saved:r}, rbx",
-            "cpuid",
-            "mov rbx, {saved:r}",
-            saved = out(reg) _,
-            inout("eax") 0 => _,
-            inout("ecx") 0 => _,
-            out("edx") _,
-            options(nostack, preserves_flags),
+            "mov {stack}, rsp",
+            "mov {other:e}, ss",
+            "push {other}",
+            "push {stack}",
+            "pushfq",
+            "mov {other:e}, cs",
+            "push {other}",
+            "lea {other}, [rip + 2f]",
+            "push {other}",
+            "iretq",
+            "2:",
+            stack = out(reg) _,
+            other = out(reg) _,
+            options(preserves_flags),
         );
     }
 }

@@ -193,6 +193,69 @@ fn a_block_starts_with_known_registers() {
     }
 }
 
+/// 呼び出し側がどのレジスタに何を残していても、ブロックには渡らない。
+#[test]
+fn the_callers_values_do_not_reach_a_block() {
+    /// 引数の他の汎用レジスタに、同じ値を入れて `enter` を呼ぶ。
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn dirty(entry: u64, block: u64, base: u64, budget: i64) -> i64 {
+        std::arch::naked_asm!(
+            "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
+            "sub rsp, 8",
+            "mov rax, 0x5ec2e75ec2e7",
+            "mov rbx, rax", "mov r8, rax", "mov r9, rax", "mov r10, rax", "mov r11, rax",
+            "mov r12, rax", "mov r13, rax", "mov r14, rax", "mov r15, rax",
+            "call {enter}",
+            "add rsp, 8",
+            "pop r15", "pop r14", "pop r13", "pop r12", "pop rbp", "pop rbx",
+            "ret",
+            enter = sym enter,
+        )
+    }
+    use Gpr::*;
+    let mut machine = Machine::new();
+    let scratch = [Rcx, Rdx, Rsi, Rdi, R8, R9];
+    let mut block = Block::default();
+    for (index, reg) in scratch.into_iter().enumerate() {
+        let at = state::register(Reg::X(index as u8 + 8)).unwrap();
+        block.asm.store(field(at), reg);
+    }
+    block.leave(ExitReason::Syscall, 0);
+    let code = machine.place(block);
+    machine.run(code); // 同期も済ませる
+    machine.area.state().registers.fill(u64::MAX);
+    let entry = machine.area.entry();
+    let base = ptr::from_mut(machine.area.state()) as u64 + state::BASE as u64;
+    // SAFETY: run と同じ引数
+    unsafe { dirty(entry, code, base, BUDGET_GIVEN) };
+    let state = machine.area.state();
+    for (index, reg) in scratch.into_iter().enumerate() {
+        assert_eq!(state.registers[index + 8], 0, "{reg:?}");
+    }
+}
+
+/// [`PINS`] は入口が上書きするため、消したことは実行しても見えない。投機実行への備えなので、命令の並びで固定する。
+#[test]
+fn registers_are_cleared_right_before_the_call() {
+    // PUSH が 5 つ (9 バイト) と MOV が 4 つ (12 バイト) の後
+    // SAFETY: enter は、これより長い
+    let code = unsafe { std::slice::from_raw_parts((enter as *const u8).add(21), 28) };
+    let expected: [&[u8]; 11] = [
+        &[0x31, 0xdb],       // XOR EBX, EBX
+        &[0x31, 0xc9],       // ECX
+        &[0x31, 0xf6],       // ESI
+        &[0x31, 0xff],       // EDI
+        &[0x45, 0x31, 0xc0], // R8D
+        &[0x45, 0x31, 0xc9], // R9D
+        &[0x45, 0x31, 0xd2], // R10D
+        &[0x45, 0x31, 0xdb], // R11D
+        &[0x45, 0x31, 0xe4], // R12D
+        &[0x45, 0x31, 0xed], // R13D
+        &[0xff, 0xd2],       // CALL RDX
+    ];
+    assert_eq!(code, expected.concat());
+}
+
 /// 機械語が全ての作業用のレジスタを壊しても、呼び出し側が守られると期待する物は元のまま。
 #[test]
 fn the_callers_registers_are_preserved() {
@@ -286,6 +349,42 @@ fn dispatch_removes_the_top_byte() {
     }
 }
 
+/// 2^48 以上の pc は、版と混ざってタグが一致しても、引かない。
+#[test]
+fn a_high_pc_does_not_match_another_version() {
+    let mut machine = Machine::new();
+    let target = machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    machine.cache(TARGET, target, false); // 版は 7
+    for version in [6, 8] {
+        let epoch = state::epoch(version);
+        machine.area.state().epochs[state::epoch_entry(TARGET >> 12)] = epoch;
+        let pc = u64::from(7 ^ version) << 48 | TARGET;
+        assert_eq!(
+            pc ^ epoch,
+            state::jump_tag(TARGET, state::epoch(7)).unwrap()
+        );
+        assert_eq!(state::jump_entry(pc), state::jump_entry(TARGET));
+        assert_eq!(machine.dispatch(pc), end(ExitReason::Lookup, pc));
+    }
+}
+
+/// 全て捨てた後は、前のブロックへ飛ばず、連結の控えも残らない。
+#[test]
+fn clearing_forgets_the_blocks() {
+    let mut machine = Machine::new();
+    let target = machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    for second in [false, true] {
+        machine.cache(TARGET, target, second);
+    }
+    assert_eq!(machine.dispatch(TARGET), arrived());
+    machine.area.state().linked_count = 3;
+    machine.area.clear();
+    assert_eq!(machine.area.state().linked_count, 0);
+    // 古い番地へ飛んでも壊れず、理由の違いで分かるように、同じ物を置く
+    machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    assert_eq!(machine.dispatch(TARGET), end(ExitReason::Lookup, TARGET));
+}
+
 #[test]
 fn an_interrupt_comes_before_the_lookup() {
     let mut machine = Machine::new();
@@ -373,17 +472,22 @@ fn the_last_link_is_reachable() {
     assert_eq!(machine.area.state().linked[0], last);
 }
 
-/// 同じ番地に書き直し、次の実行で必ず新しい方が動く。
+/// 同じ番地に書き直し、次の実行で新しい方が動く。
+///
+/// 同期を忘れても、CPU によっては正しく動き、結果からは分からない。同期が要る状態の移り変わりも確かめる。
 #[test]
 fn rewritten_code_runs_at_once() {
     let mut machine = Machine::new();
     let mut previous = None;
-    for round in 0..20_000 {
+    assert!(!machine.area.is_fresh());
+    for round in 0..300 {
         machine.area.clear();
         let code = machine.place(Block::exit(ExitReason::Syscall, round));
         assert_eq!(*previous.get_or_insert(code), code);
+        assert!(machine.area.is_fresh());
         for _ in 0..3 {
             assert_eq!(machine.run(code), end(ExitReason::Syscall, round));
+            assert!(!machine.area.is_fresh());
         }
     }
 }
