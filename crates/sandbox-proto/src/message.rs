@@ -12,6 +12,10 @@ use crate::{Error, MAX_DATA, MAX_JSON};
 #[serde(deny_unknown_fields)]
 pub struct Open {
     pub memory_limit_mb: u32,
+    /// ワーカーが起動してからの期限。何をしていても終了する。
+    pub session_timeout_ms: u64,
+    /// 要求を待ち始めてからの期限。要求の処理中は数えない。
+    pub idle_timeout_ms: u64,
 }
 
 /// コマンドの実行。既定値は `.so` が埋め、全てのフィールドを必ず送る。
@@ -60,6 +64,18 @@ pub enum Failure {
     },
     /// カーネルパニックなど。VM は使えない。
     Engine { message: String },
+    /// セッションの期限を過ぎた。VM は使えない。
+    Expired { timeout: Timeout },
+}
+
+/// ワーカーが自分で監視する期限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Timeout {
+    /// `session_timeout_ms`
+    Session,
+    /// `idle_timeout_ms`
+    Idle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

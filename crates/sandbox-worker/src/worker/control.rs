@@ -9,12 +9,15 @@ use sandbox_proto::{
     Request, WriteFile, exit_status, preamble,
 };
 
+use super::deadline::Watchdog;
 use super::{VmEnd, files, setup};
 use crate::handle::Handle;
 use crate::session::{self, Command, Event, ExitStatus, Session};
 use crate::vsock::VsockStream;
 
 const MEMORY_MB: std::ops::RangeInclusive<u32> = 64..=2048;
+/// 1 日まで
+const TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1..=24 * 60 * 60 * 1000;
 /// 起動中のゲストに断られてから、繋ぎ直すまでの時間
 const RETRY: Duration = Duration::from_millis(2);
 /// 終わると決めてから、残りを相手が受け取るのを待つ時間
@@ -27,7 +30,8 @@ const MAX_TEXT: usize = 4096;
 
 /// 通信路の処理。待つ所は全て [`wait`](Self::wait) を通り、切断を見逃さない。
 pub(super) struct Control {
-    socket: OwnedFd,
+    socket: Arc<OwnedFd>,
+    watchdog: Arc<Watchdog>,
     decoder: Decoder<Request>,
     buffer: Box<[u8; MAX_DATA]>,
     handle: Handle,
@@ -125,13 +129,15 @@ fn unexpected() -> Stop {
 
 impl Control {
     pub(super) fn new(
-        socket: OwnedFd,
+        socket: Arc<OwnedFd>,
+        watchdog: Arc<Watchdog>,
         handle: Handle,
         vm_end: Arc<VmEnd>,
         start: Sender<u32>,
     ) -> Self {
         Self {
             socket,
+            watchdog,
             decoder: Decoder::new(),
             buffer: Box::new([0; MAX_DATA]),
             handle,
@@ -145,6 +151,7 @@ impl Control {
     /// 終わるまで動かし、プロセスの終了コードを返す。
     pub(super) fn run(&mut self) -> i32 {
         let Err(stop) = self.serve();
+        self.watchdog.busy();
         let (message, status) = match stop {
             Stop::Closed => return exit_status::CLOSED,
             Stop::GaveUp => return exit_status::ENGINE,
@@ -160,7 +167,12 @@ impl Control {
     fn serve(&mut self) -> Result<std::convert::Infallible> {
         // 相手の版を見る前に送る。違っていても、相手はこれで気付ける
         self.send_bytes(&preamble())?;
-        let Request::Open(Open { memory_limit_mb }) = self.receive()? else {
+        let Request::Open(Open {
+            memory_limit_mb,
+            session_timeout_ms,
+            idle_timeout_ms,
+        }) = self.receive()?
+        else {
             return Err(unexpected());
         };
         if !MEMORY_MB.contains(&memory_limit_mb) {
@@ -168,6 +180,18 @@ impl Control {
                 "memory_limit_mb が範囲外: {memory_limit_mb}"
             )));
         }
+        for (name, value) in [
+            ("session_timeout_ms", session_timeout_ms),
+            ("idle_timeout_ms", idle_timeout_ms),
+        ] {
+            if !TIMEOUT_MS.contains(&value) {
+                return Err(Stop::Protocol(format!("{name} が範囲外: {value}")));
+            }
+        }
+        self.watchdog.set(
+            Duration::from_millis(session_timeout_ms),
+            Duration::from_millis(idle_timeout_ms),
+        );
         self.start
             .send(memory_limit_mb)
             .expect("メインスレッドは待っている");
@@ -175,7 +199,10 @@ impl Control {
         self.set_up(stream)?;
         self.send(&Reply::Done)?;
         loop {
-            match self.receive()? {
+            self.watchdog.idle();
+            let request = self.receive()?;
+            self.watchdog.busy();
+            match request {
                 Request::Exec(request) => self.exec(request)?,
                 Request::WriteFile(request) => self.write_file(&request)?,
                 Request::ReadFile(request) => self.read_file(&request)?,

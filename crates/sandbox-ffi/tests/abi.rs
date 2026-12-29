@@ -16,12 +16,12 @@ use common::{
 use serde_json::json;
 
 /// 版の挨拶と、`Open` への応答
-const GREET: &str = r"printf 'phpl\002\000\000\000' >&3";
+const GREET: &str = r"printf 'phpl\003\000\000\000' >&3";
 const DONE: &str = r"printf '\201\000\000\000\000' >&3";
 /// 切断されるまで動き続ける
 const STAY: &str = "exec cat <&3 >/dev/null";
-/// 最初の要求が届いてから、出力を 1 つ送って終わる
-const DIE: &str = r"head -c 60 <&3 >/dev/null; printf '\204\002\000\000\000ab' >&3; exit 7";
+/// 最初の要求が届いてから (挨拶と `Open` は 89 バイト)、出力を 1 つ送って終わる
+const DIE: &str = r"head -c 110 <&3 >/dev/null; printf '\204\002\000\000\000ab' >&3; exit 7";
 
 /// `open` は成功し、その後に `script` を動かすワーカー。
 fn opened(script: &str) -> Install {
@@ -199,10 +199,10 @@ fn a_broken_image_registry_is_an_engine_error() {
 
 #[test]
 fn an_incompatible_worker_is_an_engine_error() {
-    let version_3 = format!(r"printf 'phpl\003\000\000\000' >&3; {STAY}");
-    engine_error(&version_3, "版が違う (.so は 2、ワーカーは 3)");
+    let version_4 = format!(r"printf 'phpl\004\000\000\000' >&3; {STAY}");
+    engine_error(&version_4, "版が違う (.so は 3、ワーカーは 4)");
     // 版の違いに気付いて、先に終わる
-    engine_error(r"printf 'phpl\003\000\000\000' >&3; exit 2", "ワーカーは 3");
+    engine_error(r"printf 'phpl\004\000\000\000' >&3; exit 2", "ワーカーは 4");
     let other = format!("echo 'HTTP/1.1 200 OK' >&3; {STAY}");
     engine_error(&other, "このプロトコルを話していない");
 }
@@ -265,13 +265,14 @@ fn closing_does_not_wait_for_the_worker_to_cooperate() {
 
 #[test]
 fn a_worker_that_stops_reading_does_not_cause_a_busy_loop() {
-    // Open (36 バイト) の後は読まないが、応答は送る
+    // Open の後は読まないが、応答は送る
     let install = Install::new();
     let script = r#"#!/usr/bin/perl
         open(my $socket, '+<&=', 3) or die;
-        sysread($socket, my $request, 36);
+        sysread($socket, my $head, 13);
+        sysread($socket, my $request, unpack('V', substr($head, 9)));
         shutdown($socket, 0) or die;
-        syswrite($socket, "phpl\2\0\0\0\x81\0\0\0\0");
+        syswrite($socket, "phpl\3\0\0\0\x81\0\0\0\0");
         sleep 1;
         syswrite($socket, "\x82\x0a\0\0\0{\"code\":0}");
         sleep 30;
@@ -294,7 +295,7 @@ fn reading(replies: &str) -> Install {
     let failed = format!(r"\203\{:03o}\000\000\000{end}", end.len());
     let replies = replies.replace("FAILED", &failed);
     opened(&format!(
-        "head -c 60 <&3 >/dev/null; printf '{replies}' >&3; {STAY}"
+        "head -c 110 <&3 >/dev/null; printf '{replies}' >&3; {STAY}"
     ))
 }
 
@@ -453,7 +454,7 @@ fn the_worker_inherits_nothing_from_the_caller() {
 fn endless_output_is_cut_off() {
     // 要求が届いてから、64 KiB ちょうどの出力を送り続ける
     let install = opened(
-        r"head -c 60 <&3 >/dev/null; while printf '\205\000\000\001\000' >&3 && head -c 65536 /dev/zero >&3; do :; done",
+        r"head -c 110 <&3 >/dev/null; while printf '\205\000\000\001\000' >&3 && head -c 65536 /dev/zero >&3; do :; done",
     );
     let session = install.load().open(&json!({})).ok().unwrap();
     let outcome = session.exec(&command(&["a"]), b"");
@@ -475,8 +476,14 @@ fn perl(script: &str) -> Install {
             while (length $data) { my $n = syswrite($s, $data) or exit; substr($data, 0, $n) = ''; }
         }
         sub nap { select(undef, undef, undef, 0.001) }
-        my $greet = "phpl\2\0\0\0";
+        my $greet = "phpl\3\0\0\0";
         my $done = "\x81\0\0\0\0";
+        # 挨拶と Open を読み、答える
+        sub opened {
+            sysread($s, my $head, 13);
+            sysread($s, my $body, unpack('V', substr($head, 9)));
+            put($greet . $done);
+        }
     "#;
     install.write_worker(&format!("{head}{script}"), "755");
     install
@@ -509,9 +516,7 @@ fn opening_ends_at_the_deadline() {
 
 /// `Open` に答えた後で `script` を動かし、`call` を期限まで待つ。
 fn timed_out(script: &str, call: impl FnOnce(&common::Session) -> Outcome) -> Outcome {
-    let install = perl(&format!(
-        "sysread($s, my $open, 36); put($greet . $done); {script}"
-    ));
+    let install = perl(&format!("opened(); {script}"));
     let config = json!({"io_timeout_ms": LIMIT_MS});
     let session = install.load().open(&config).ok().unwrap();
     let outcome = within(LIMIT_MS, || call(&session));
@@ -596,6 +601,107 @@ fn waiting_after_the_reply_also_ends_at_the_deadline() {
     assert!(outcome.meta["duration_ms"].as_u64().unwrap() < 1000);
 }
 
+/// `open` から数えて、`LIMIT_MS` で終わることを確かめる。
+fn session_timed_out(script: &str, call: impl FnOnce(&common::Session) -> Outcome) {
+    let install = perl(&format!("opened(); {script}"));
+    let config = json!({"session_timeout_ms": LIMIT_MS});
+    let library = install.load();
+    let mut opened = None;
+    // 呼び出しごとの期限は、どれも 60 秒
+    let outcome = within(LIMIT_MS, || {
+        call(opened.insert(library.open(&config).ok().unwrap()))
+    });
+    outcome.assert_dead("timeout", "session_timeout_ms の 300 ミリ秒");
+    assert_eq!(outcome.meta["error"]["code"], "session_timeout");
+    assert_eq!(children(), Vec::<i32>::new());
+    let outcome = opened.unwrap().exec(&command(&["a"]), b"");
+    outcome.assert_dead("session_closed", "session_timeout_ms の 300");
+    assert_eq!(outcome.meta["error"]["code"], "session_timeout");
+}
+
+#[test]
+fn the_rest_of_the_session_limits_every_call() {
+    session_timed_out("sleep 60;", |s| s.exec(&command(&["a"]), b""));
+    session_timed_out("sleep 60;", |s| s.write_file(b"/a", b"x"));
+    // 前の呼び出しで使った時間も数える
+    let script = r#"sysread($s, my $exec, 60); select(undef, undef, undef, 0.2);
+        put("\x82\x0a\0\0\0{\"code\":0}"); sleep 60;"#;
+    session_timed_out(script, |s| {
+        s.exec(&command(&["a"]), b"").assert_success();
+        s.exec(&command(&["a"]), b"")
+    });
+
+    // open も含む
+    let install = perl("sleep 60;");
+    let library = install.load();
+    let config = json!({"session_timeout_ms": LIMIT_MS});
+    let outcome = within(LIMIT_MS, || library.open(&config).err().unwrap());
+    outcome.assert_dead("timeout", "session_timeout_ms の 300");
+    assert_eq!(outcome.meta["error"]["code"], "session_timeout");
+
+    // 呼び出しの期限の方が短ければ、そちらになる
+    let config = json!({"session_timeout_ms": 60_000});
+    let session = perl("opened(); sleep 60;").load().open(&config);
+    let request = json!({"command": ["a"], "timeout_ms": LIMIT_MS});
+    let outcome = session.ok().unwrap().exec(&request, b"");
+    outcome.assert_dead("timeout", "timeout_ms の 300 ミリ秒");
+    assert_eq!(outcome.meta["error"]["code"], "timeout");
+}
+
+/// 呼び出しのない間に終わったワーカーを、次の呼び出しが回収し、理由を返す。
+#[test]
+fn a_worker_that_expired_is_reaped_and_explained() {
+    let expired = |timeout: &str| {
+        let body = format!(r#"{{"expired":{{"timeout":"{timeout}"}}}}"#);
+        format!(r#"put(pack('CV', 0x83, {}) . '{body}');"#, body.len())
+    };
+    let config = json!({"session_timeout_ms": LIMIT_MS});
+    let default = json!({});
+    for (script, config, code) in [
+        ("exit 5;", &default, "idle_timeout"),
+        ("exit 4;", &default, "session_timeout"),
+        ("exit 1;", &default, "worker_died"),
+        // 終了コードが分からなくても、フレームで分かる
+        (
+            &format!("{} exit 1;", expired("idle")),
+            &default,
+            "idle_timeout",
+        ),
+        (
+            &format!("{} exit 1;", expired("session")),
+            &default,
+            "session_timeout",
+        ),
+        // セッションの期限も過ぎていれば、先に起きた方
+        ("exit 5;", &config, "idle_timeout"),
+        // ワーカーが期限を守らなくても、使わせない
+        ("sleep 60;", &config, "session_timeout"),
+    ] {
+        let install = perl(&format!("opened(); {script}"));
+        let session = install.load().open(config).ok().unwrap();
+        thread::sleep(Duration::from_millis(LIMIT_MS));
+        assert_eq!(children().len(), 1, "回収されていない");
+        let outcome = within(0, || session.exec(&command(&["a"]), b""));
+        outcome.assert_dead("session_closed", "");
+        assert_eq!(outcome.meta["error"]["code"], code, "{script}");
+        assert_eq!(children(), Vec::<i32>::new());
+        // 2 回目も同じ
+        let outcome = session.read_file(b"/a", 1);
+        outcome.assert_dead("session_closed", "");
+        assert_eq!(outcome.meta["error"]["code"], code, "{script}");
+    }
+}
+
+/// 要求を送ったのと同時に、ワーカーが待つのをやめた。要求は始まっていない。
+#[test]
+fn a_worker_that_expires_as_a_command_arrives_is_closed() {
+    let install = perl("opened(); sysread($s, my $exec, 10); exit 5;");
+    let session = install.load().open(&json!({})).ok().unwrap();
+    let outcome = session.exec(&command(&["a"]), b"");
+    outcome.assert_dead("session_closed", "idle_timeout_ms");
+    assert_eq!(outcome.meta["error"]["code"], "idle_timeout");
+}
+
 #[test]
 fn signals_and_unkillable_workers_do_not_block_the_caller() {
     run_c_program(&opened("exec sleep 30").0, "stuck-worker");
@@ -609,9 +715,7 @@ fn the_output_limit_can_be_chosen() {
         sleep 60;
     }"#;
     let exec = |limit: usize| {
-        let install = perl(&format!(
-            "sysread($s, my $open, 36); put($greet . $done); {script}"
-        ));
+        let install = perl(&format!("opened(); {script}"));
         let session = install.load().open(&json!({})).ok().unwrap();
         session.exec(&json!({"command": ["a"], "output_limit_bytes": limit}), b"")
     };

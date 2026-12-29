@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use sandbox_proto::FileErrorCode;
+use sandbox_proto::{FileErrorCode, Timeout};
 use serde::Serialize;
 
 /// PRD §5.1 の `status`。
@@ -83,11 +83,19 @@ impl Outcome {
 
     pub(crate) fn failure(status: Status, message: impl Into<String>) -> Self {
         let code = match status {
-            // 期限で終わったワーカーの区別は #23 で足す
             Status::SessionClosed => Code::Detail("worker_died"),
             status => Code::Status(status),
         };
         Self::with_error(status, code, message.into())
+    }
+
+    /// セッションの期限が理由の失敗。`error.code` を、その期限の名前にする。
+    pub(crate) fn expired(status: Status, timeout: Timeout, message: impl Into<String>) -> Self {
+        let code = match timeout {
+            Timeout::Session => "session_timeout",
+            Timeout::Idle => "idle_timeout",
+        };
+        Self::with_error(status, Code::Detail(code), message.into())
     }
 
     pub(crate) fn file_error(code: FileErrorCode, message: String) -> Self {
@@ -99,11 +107,6 @@ impl Outcome {
             error: Some(Error { code, message }),
             ..Self::new(status)
         }
-    }
-
-    /// 失敗の理由。成功なら空。
-    pub(crate) fn message(&self) -> &str {
-        self.error.as_ref().map_or("", |error| &error.message)
     }
 
     pub(crate) fn alive(mut self, alive: bool) -> Self {
@@ -147,6 +150,14 @@ mod tests {
         assert!(
             meta(Outcome::failure(Status::OutputLimit, "")).contains(r#""code":"output_limit""#)
         );
+        for (timeout, code) in [
+            (Timeout::Session, "session_timeout"),
+            (Timeout::Idle, "idle_timeout"),
+        ] {
+            let meta = meta(Outcome::expired(Status::SessionClosed, timeout, "a"));
+            assert!(meta.contains(r#""status":"session_closed""#), "{meta}");
+            assert!(meta.contains(&format!(r#""code":"{code}""#)), "{meta}");
+        }
         for (code, expected) in [
             (FileErrorCode::NotFound, "not_found"),
             (FileErrorCode::PermissionDenied, "permission_denied"),

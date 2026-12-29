@@ -1,18 +1,20 @@
 use std::mem;
 use std::time::{Duration, Instant};
 
-use sandbox_proto::{Exec, Exit, Failure, ReadFile, Reply, Request, WriteFile};
+use sandbox_proto::{Exec, Exit, Failure, ReadFile, Reply, Request, Timeout, WriteFile};
 
 use crate::images;
 use crate::request::{Config, ExecRequest};
 use crate::result::{Outcome, Status};
-use crate::worker::{self, Deadline, Input, Lost, Worker};
+use crate::worker::{self, Cause, Deadline, Input, Lost, SESSION_TIMEOUT, Worker};
 
 /// 1 つの VM。破棄すると、ワーカーを終了させて回収する。
 pub(crate) struct Session {
     state: State,
     /// ファイル操作 1 回の期限
     io_timeout: Duration,
+    /// セッション全体の期限
+    expires: Deadline,
 }
 
 enum State {
@@ -20,6 +22,7 @@ enum State {
     /// VM はもうない
     Closed {
         reason: String,
+        cause: Cause,
         /// すぐには終わらず、まだ回収できていないワーカー。破棄するときに、もう一度回収する
         leftover: Option<Worker>,
     },
@@ -28,12 +31,15 @@ enum State {
 impl Session {
     pub(crate) fn open(config: &Config) -> Result<(Self, Outcome), Outcome> {
         let start = Instant::now();
+        let limit = Duration::from_millis(config.vm.session_timeout_ms);
+        let expires = Deadline::new(start, SESSION_TIMEOUT, limit);
         let deadline = Deadline::new(start, "boot_timeout_ms", config.boot_timeout);
-        match boot(config, deadline) {
+        match boot(config, deadline.min(expires)) {
             Ok(worker) => Ok((
                 Self {
                     state: State::Open(worker),
                     io_timeout: config.io_timeout,
+                    expires,
                 },
                 Outcome::ok().took(start.elapsed()),
             )),
@@ -46,9 +52,11 @@ impl Session {
         Self {
             state: State::Closed {
                 reason: reason.into(),
+                cause: Cause::Died,
                 leftover: None,
             },
             io_timeout: Duration::ZERO,
+            expires: Deadline::new(Instant::now(), SESSION_TIMEOUT, Duration::ZERO),
         }
     }
 
@@ -59,8 +67,13 @@ impl Session {
 
     /// VM を破棄する。`reason` は、次からの呼び出しで返す。
     pub(crate) fn abandon(&mut self, reason: impl Into<String>) {
+        self.end(Cause::Died, reason);
+    }
+
+    fn end(&mut self, cause: Cause, reason: impl Into<String>) {
         let closed = State::Closed {
             reason: reason.into(),
+            cause,
             leftover: None,
         };
         if let State::Open(mut worker) = mem::replace(&mut self.state, closed)
@@ -138,6 +151,7 @@ impl Session {
     ) -> Outcome {
         let start = Instant::now();
         let deadline = Deadline::new(start, name, limit);
+        let expires = self.expires;
         let worker = match &mut self.state {
             State::Open(worker) if worker.is_forked() => {
                 return Outcome::failure(
@@ -146,19 +160,19 @@ impl Session {
                 );
             }
             State::Open(worker) => worker,
-            State::Closed { reason, .. } => {
-                return Outcome::failure(Status::SessionClosed, reason.clone());
+            State::Closed { reason, cause, .. } => {
+                return lost_outcome(Status::SessionClosed, *cause, reason.clone());
             }
         };
         // 待機中に止まっていたら、要求は始まっていない。処理中の失敗とは区別する
-        if let Err(lost) = worker.begin(deadline) {
-            let status = match lost {
-                Lost::TimedOut => Status::Timeout,
-                _ => Status::SessionClosed,
+        if let Err(lost) = worker.begin(deadline, expires) {
+            let (cause, reason) = worker.explain(lost);
+            let status = match cause {
+                Cause::CallTimeout => Status::Timeout,
+                Cause::Expired(_) | Cause::Died => Status::SessionClosed,
             };
-            let reason = worker.explain(lost);
-            self.abandon(&*reason);
-            return Outcome::failure(status, reason).took(start.elapsed());
+            self.end(cause, &*reason);
+            return lost_outcome(status, cause, reason).took(start.elapsed());
         }
 
         let mut output = Output::default();
@@ -166,8 +180,8 @@ impl Session {
             Ok(outcome) => {
                 // 結果は確定している。この後に VM が止まるか期限が来ても、結果は返す
                 if let Err(lost) = worker.finish_input() {
-                    let reason = worker.explain(lost);
-                    self.abandon(reason);
+                    let (cause, reason) = worker.explain(lost);
+                    self.end(cause, reason);
                 }
                 outcome.alive(self.is_alive())
             }
@@ -180,9 +194,9 @@ impl Session {
                 Outcome::failure(Status::OutputLimit, message)
             }
             Err(Stop::Lost(lost)) => {
-                let outcome = failure(worker, lost);
-                self.abandon(outcome.message());
-                outcome
+                let (cause, reason) = worker.explain(lost);
+                self.end(cause, &*reason);
+                failure(cause, reason)
             }
         };
         let mut outcome = outcome.took(start.elapsed());
@@ -191,13 +205,22 @@ impl Session {
     }
 }
 
-/// 要求の処理中に、ワーカーを使えなくなった。
-fn failure(worker: &Worker, lost: Lost) -> Outcome {
-    let status = match lost {
-        Lost::TimedOut => Status::Timeout,
-        _ => Status::EngineError,
+/// 要求を送った後に、ワーカーを使えなくなった。
+fn failure(cause: Cause, reason: String) -> Outcome {
+    let status = match cause {
+        Cause::CallTimeout | Cause::Expired(Timeout::Session) => Status::Timeout,
+        // ワーカーが、要求に気付く前に終わった。要求は始まっていない
+        Cause::Expired(Timeout::Idle) => Status::SessionClosed,
+        Cause::Died => Status::EngineError,
     };
-    Outcome::failure(status, worker.explain(lost))
+    lost_outcome(status, cause, reason)
+}
+
+fn lost_outcome(status: Status, cause: Cause, reason: String) -> Outcome {
+    match cause {
+        Cause::Expired(timeout) => Outcome::expired(status, timeout, reason),
+        Cause::CallTimeout | Cause::Died => Outcome::failure(status, reason),
+    }
 }
 
 fn boot(config: &Config, deadline: Deadline) -> Result<Worker, Outcome> {
@@ -214,7 +237,10 @@ fn boot(config: &Config, deadline: Deadline) -> Result<Worker, Outcome> {
         });
     match ready {
         Ok(()) => Ok(worker),
-        Err(lost) => Err(failure(&worker, lost)),
+        Err(lost) => {
+            let (cause, reason) = worker.explain(lost);
+            Err(failure(cause, reason))
+        }
     }
 }
 

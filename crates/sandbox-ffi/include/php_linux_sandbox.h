@@ -42,10 +42,12 @@ uint32_t sandbox_abi_version(void);
 // | `image` | 文字列か null | null | イメージの登録名。null なら既定のイメージ |
 // | `boot_timeout_ms` | 整数 | 5000 | この関数の期限。1 から 86400000 |
 // | `io_timeout_ms` | 整数 | 5000 | `sandbox_write_file` と `sandbox_read_file` 1 回の期限。1 から 86400000 |
+// | `session_timeout_ms` | 整数 | 600000 | セッション全体の期限。この関数の始まりから数える。1 から 86400000 |
+// | `idle_timeout_ms` | 整数 | 120000 | 最後の呼び出しの完了から、次の呼び出しまでの期限。1 から 86400000 |
 // | `jit` | 真偽値 | false | `true` には、まだ対応していない |
 //
-// 未知のフィールド、まだ対応していないフィールド (`session_timeout_ms` と `idle_timeout_ms`)、範囲外の
-// 値は、無視せずに `invalid_request` にする。同じ名前のフィールドが複数あれば、最後の物を使う。
+// 未知のフィールドと範囲外の値は、無視せずに `invalid_request` にする。同じ名前のフィールドが複数あれば、
+// 最後の物を使う。
 //
 // イメージは、`.so` と同じディレクトリの `php-linux-images.json` に登録する。
 //
@@ -66,6 +68,14 @@ uint32_t sandbox_abi_version(void);
 // `boot_timeout_ms`、`timeout_ms` (`sandbox_exec`)、`io_timeout_ms` のどれかを過ぎると、VM を破棄して
 // `timeout` を返す。0 (無期限) は指定できない。要求の送信、ゲストが読まない stdin、答えない VM も含めて、
 // 関数の始まりから実時間で数える。ホストの時刻の変更には影響されず、サスペンド中は進まない。
+//
+// 実際の期限は、それぞれの値と、`session_timeout_ms` の残りの短い方。`error.code` は、前者なら `timeout`、
+// 後者なら `session_timeout` になる。
+//
+// `session_timeout_ms` と `idle_timeout_ms` は、ワーカーも自分で監視し、呼び出しがなくても終了する。
+// 次の呼び出しがワーカーを回収し、`session_closed` を返す。`error.code` は、`session_timeout`、
+// `idle_timeout`、`worker_died` (それ以外の理由で VM がない) のどれか。呼び出しの間は、`idle_timeout_ms` を
+// 数えない。
 //
 // 期限の後には、ワーカーを SIGKILL して回収する時間だけがかかる。普通は数十ミリ秒までで、ワーカーがホストの
 // カーネルの中で止まっていても、2 秒で諦めて戻る。諦めたら `sandbox_close` がもう一度回収する。この関数の
