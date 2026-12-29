@@ -1,0 +1,784 @@
+//! 許可したシステムコール以外を使えなくする。
+//!
+//! 変換後のカーネルのコードやホスト関数に欠陥があり、ワーカーが乗っ取られても、ホストに触れさせない。
+//! 許可するのは [`rules`] にある物だけで、ポインタの先は見ない (後から書き換えられるため)。
+//!
+//! # 違反したとき
+//!
+//! プロセス全体を終わらせる (`KILL_PROCESS`)。エラーを返すと、乗っ取ったコードが次の手を試せるため。
+//! `.so` には、ワーカーがシグナル 31 (SIGSYS) で終わったと見え、`engine_error` になる。
+//!
+//! 例外は `openat` で、`EACCES` を返す。glibc が、無くてもよい設定 (`/proc/sys/vm/overcommit_memory` など) を
+//! 動作中に読みに行くため。スレッドが使い終わったメモリを返すときに起きる。どのファイルも開けないことは変わらない。
+//!
+//! # libc の違い
+//!
+//! ワーカーは使う人の環境でビルドするため、対応する glibc (2.34 以上) が使いうる物も入れてある。環境変数は
+//! 空なので、glibc の動きを変える設定 (`GLIBC_TUNABLES`) は考えない。足りない物の調べ方は README にある。
+//!
+//! # 使わない物
+//!
+//! - `exit`: スレッドが 1 つだけ終わることはない。
+//! - `clone`、`set_robust_list`、`rseq` など: スレッドは全て、適用する前に動き始めている。
+//! - `recvmsg`、`sendmsg`: fd を受け渡せる。
+
+use std::ffi::{c_int, c_long, c_ushort};
+use std::{io, process};
+
+use sandbox_proto::{IMAGE_FD, WORKER_FD};
+
+#[cfg(target_arch = "x86_64")]
+const ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+#[cfg(target_arch = "aarch64")]
+const ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+
+const KILL: u32 = libc::SECCOMP_RET_KILL_PROCESS;
+const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
+
+/// 失われてもよいメモリ (Linux 6.11)。glibc 2.41 以上の `getrandom` が使う。libc crate にはまだない
+const MAP_DROPPABLE: c_int = 0x08;
+
+/// 全スレッドに適用する。以後は外せず、緩められない。
+///
+/// 他のスレッドは、作られただけでなく、動き始めていること。動き始めに使うシステムコールは許可しない。
+///
+/// `SPEC_ALLOW` は付けない。Linux 5.15 以前の x86_64 では、投機実行への対策が有効になり、その分遅くなりうるが、
+/// 信頼できないコードを動かすため、対策を優先する。
+pub(super) fn apply() -> io::Result<()> {
+    let filter = compile(&rules(process::id()));
+    let program = libc::sock_fprog {
+        len: c_ushort::try_from(filter.len()).expect("フィルターは短い"),
+        filter: filter.as_ptr().cast_mut(),
+    };
+    // SAFETY: program と、それが指す filter は、呼び出しの間有効
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            libc::SECCOMP_FILTER_FLAG_TSYNC,
+            &raw const program,
+        )
+    };
+    match result {
+        0 => Ok(()),
+        -1 => Err(io::Error::last_os_error()),
+        thread => Err(io::Error::other(format!(
+            "スレッド {thread} に適用できない"
+        ))),
+    }
+}
+
+/// 1 つのシステムコールの扱い
+struct Rule {
+    number: c_long,
+    /// 全てを満たすときだけ `result` にする。満たさなければ終わらせる
+    conditions: Vec<Condition>,
+    result: u32,
+}
+
+/// 引数の条件: `mask` をかけた値が、`any_of` のどれかと等しい。
+struct Condition {
+    argument: u32,
+    /// カーネルが 64 ビットとして読む引数。上位 32 ビットが 0 であることも求める。
+    ///
+    /// `int` の引数では、カーネルは上位を捨てるため、見なくても違う値にはならない。
+    wide: bool,
+    mask: u32,
+    any_of: Vec<u32>,
+}
+
+/// `int` の引数が、`any_of` のどれか
+fn int(argument: u32, any_of: &[c_int]) -> Condition {
+    Condition {
+        argument,
+        wide: false,
+        mask: u32::MAX,
+        any_of: any_of.iter().map(|value| *value as u32).collect(),
+    }
+}
+
+/// `int` の引数が、`bits` 以外のビットを含まない
+fn int_within(argument: u32, bits: c_int) -> Condition {
+    Condition {
+        mask: !bits as u32,
+        ..int(argument, &[0])
+    }
+}
+
+/// 64 ビットの引数が、`bits` 以外のビットを含まない
+fn long_within(argument: u32, bits: c_int) -> Condition {
+    Condition {
+        wide: true,
+        ..int_within(argument, bits)
+    }
+}
+
+/// ポインタの引数が NULL
+fn null(argument: u32) -> Condition {
+    long_within(argument, 0)
+}
+
+/// 許可する物の全て。前から順に調べるため、よく使う物を先に置く。
+fn rules(pid: u32) -> Vec<Rule> {
+    let allow = |number, conditions| Rule {
+        number,
+        conditions,
+        result: ALLOW,
+    };
+    let any = |number| allow(number, vec![]);
+    // 実行権限と、aarch64 の BTI や MTE を含まない
+    let data = libc::PROT_READ | libc::PROT_WRITE;
+
+    vec![
+        // 待機と、スレッド間の知らせ
+        #[cfg(target_arch = "x86_64")]
+        any(libc::SYS_poll), // aarch64 にはなく、libc が ppoll を使う
+        any(libc::SYS_ppoll),
+        any(libc::SYS_read),
+        any(libc::SYS_write),
+        // PI futex と requeue は、カーネルの欠陥が繰り返し見つかっている
+        allow(
+            libc::SYS_futex,
+            vec![Condition {
+                mask: !(libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME) as u32,
+                ..int(
+                    1,
+                    &[
+                        libc::FUTEX_WAIT,
+                        libc::FUTEX_WAKE,
+                        libc::FUTEX_WAIT_BITSET,
+                        libc::FUTEX_WAKE_BITSET,
+                    ],
+                )
+            }],
+        ),
+        any(libc::SYS_sched_yield),
+        // シグナルで止められた待機の続き
+        any(libc::SYS_restart_syscall),
+        // 時計。普段は vDSO で済み、使えない環境でだけ呼ばれる
+        allow(
+            libc::SYS_clock_gettime,
+            vec![int(0, &[libc::CLOCK_REALTIME, libc::CLOCK_MONOTONIC])],
+        ),
+        // 通信路。宛先と、MSG_OOB などの使わない機能を断る
+        allow(
+            libc::SYS_recvfrom,
+            vec![
+                int(0, &[WORKER_FD]),
+                int_within(3, libc::MSG_DONTWAIT),
+                null(4),
+            ],
+        ),
+        allow(
+            libc::SYS_sendto,
+            vec![
+                int(0, &[WORKER_FD]),
+                int_within(3, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL),
+                null(4),
+            ],
+        ),
+        // イメージ
+        allow(libc::SYS_pread64, vec![int(0, &[IMAGE_FD])]),
+        // vsock の接続ごとの Event
+        any(libc::SYS_eventfd2),
+        any(libc::SYS_close),
+        // タスクのスタックと malloc。実行できるメモリは、作ることも、後から変えることもできない
+        allow(
+            libc::SYS_mmap,
+            vec![
+                long_within(2, data),
+                // ファイル、共有、場所の指定 (MAP_FIXED) を断り、MAP_ANONYMOUS を必須にする
+                Condition {
+                    any_of: vec![libc::MAP_ANONYMOUS as u32],
+                    ..long_within(3, libc::MAP_PRIVATE | libc::MAP_NORESERVE | MAP_DROPPABLE)
+                },
+            ],
+        ),
+        allow(libc::SYS_mprotect, vec![long_within(2, data)]),
+        any(libc::SYS_munmap),
+        allow(libc::SYS_mremap, vec![long_within(3, libc::MREMAP_MAYMOVE)]),
+        allow(
+            libc::SYS_madvise,
+            vec![int(2, &[libc::MADV_DONTNEED, libc::MADV_HUGEPAGE])],
+        ),
+        any(libc::SYS_brk),
+        any(libc::SYS_getrandom),
+        // 理由はモジュールの説明にある
+        Rule {
+            number: libc::SYS_openat,
+            conditions: vec![],
+            result: libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
+        },
+        // ゲストの trap
+        any(libc::SYS_rt_sigreturn),
+        any(libc::SYS_sigaltstack),
+        // 終了、panic、abort。シグナルは自分にだけ送れる
+        any(libc::SYS_exit_group),
+        any(libc::SYS_rt_sigaction),
+        any(libc::SYS_rt_sigprocmask),
+        any(libc::SYS_getpid),
+        any(libc::SYS_gettid),
+        allow(libc::SYS_tgkill, vec![int(0, &[pid as c_int])]),
+        // malloc が壊れたことを、glibc が stderr に書く
+        allow(libc::SYS_writev, vec![int(0, &[libc::STDERR_FILENO])]),
+        // 最適化しないビルドの std が、閉じる前に fd を確かめる
+        allow(libc::SYS_fcntl, vec![int(1, &[libc::F_GETFD])]),
+    ]
+}
+
+/// `struct seccomp_data` の、番号と CPU の位置
+const NUMBER_AT: u32 = 0;
+const ARCH_AT: u32 = 4;
+
+/// 引数の下位 32 ビットの位置。上位はその 4 バイト後 (リトルエンディアン)
+fn argument_at(index: u32) -> u32 {
+    16 + 8 * index
+}
+
+/// 許可リストを、カーネルが解釈する BPF にする。
+///
+/// CPU が違えば KILL。次に、番号が一致する規則を前から探し、条件を 1 つでも満たさなければ KILL、全て
+/// 満たせば `result` にする。どの規則とも一致しなければ KILL。
+///
+/// x32 ABI は、x86_64 と同じ CPU とみなされるが、番号のビット 30 が立つため、どの規則とも一致しない。
+fn compile(rules: &[Rule]) -> Vec<libc::sock_filter> {
+    let mut filter = vec![
+        load(ARCH_AT),
+        jump(ARCH, 1, 0),
+        finish(KILL),
+        load(NUMBER_AT),
+    ];
+    for rule in rules {
+        let mut body: Vec<_> = rule.conditions.iter().flat_map(check).collect();
+        body.push(finish(rule.result));
+        filter.push(jump(rule.number as u32, 0, body.len()));
+        filter.extend(body);
+    }
+    filter.push(finish(KILL));
+    filter
+}
+
+/// 条件を満たせば次へ進み、満たさなければ KILL にする。
+fn check(condition: &Condition) -> Vec<libc::sock_filter> {
+    let low = argument_at(condition.argument);
+    let mut code = vec![];
+    if condition.wide {
+        code.extend([load(low + 4), jump(0, 1, 0), finish(KILL)]);
+    }
+    code.extend([
+        load(low),
+        instruction(libc::BPF_ALU | libc::BPF_AND, condition.mask),
+    ]);
+    // 一致したら、残りの比較と KILL を飛び越える
+    let count = condition.any_of.len();
+    code.extend((0..count).map(|i| jump(condition.any_of[i], count - i, 0)));
+    code.push(finish(KILL));
+    code
+}
+
+fn load(at: u32) -> libc::sock_filter {
+    instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, at)
+}
+
+fn finish(result: u32) -> libc::sock_filter {
+    instruction(libc::BPF_RET, result)
+}
+
+/// 読んだ値が `value` と等しければ `equal`、違えば `different` だけ、命令を飛ばす。
+fn jump(value: u32, equal: usize, different: usize) -> libc::sock_filter {
+    let skip = |count| u8::try_from(count).expect("規則は短い");
+    libc::sock_filter {
+        jt: skip(equal),
+        jf: skip(different),
+        ..instruction(libc::BPF_JMP | libc::BPF_JEQ, value)
+    }
+}
+
+fn instruction(code: u32, k: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code: (code | libc::BPF_K) as u16,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::collections::HashMap;
+    use std::os::unix::process::ExitStatusExt;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::process::{Command, ExitStatus};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::{env, hint, ptr, thread};
+
+    use sandbox_proto::exit_status;
+
+    use super::*;
+    use crate::handle::Handle;
+    use crate::task::Stack;
+
+    const CHILD: &str = "PHP_LINUX_TEST_SECCOMP_CHILD";
+
+    /// `test` だけを動かす別のプロセスとして自分を起動し直し、その中でだけ `true` を返す。
+    ///
+    /// 他のテストと同じプロセスで fork すると、子がその fd を持ち続け、切断が伝わらなくなる。
+    pub(crate) fn alone(test: &str) -> bool {
+        if env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", test])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // 名前を間違えると、何も動かさずに成功する
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{output:?}"
+        );
+        false
+    }
+
+    /// `body` が panic した子の終了コード
+    const FAILED: i32 = 99;
+
+    /// 子プロセスで `prepare` を動かし、ワーカーと同じフィルターをかけてから、その結果を `body` に渡す。
+    ///
+    /// [`alone`] の中で呼ぶ。glibc は、fork した子でも malloc を使えるようにする。
+    pub(crate) fn confined<T>(prepare: impl FnOnce() -> T, body: impl FnOnce(T)) -> ExitStatus {
+        // SAFETY: 子は _exit で終わり、親のテストの続きを動かさない。wstatus は書き込める
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0, "{}", io::Error::last_os_error());
+            if pid == 0 {
+                libc::alarm(60);
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let prepared = prepare();
+                    let (on, off) = (1 as libc::c_ulong, 0 as libc::c_ulong);
+                    assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, off, off, off), 0);
+                    apply().unwrap();
+                    body(prepared);
+                }));
+                libc::_exit(if result.is_ok() { 0 } else { FAILED });
+            }
+            let mut wstatus = 0;
+            assert_eq!(libc::waitpid(pid, &mut wstatus, 0), pid);
+            ExitStatus::from_raw(wstatus)
+        }
+    }
+
+    fn call(number: c_long, arguments: [u64; 6]) -> c_long {
+        let [a, b, c, d, e, f] = arguments;
+        // SAFETY: テストが渡すのは、このプロセスの Rust の値を壊さない引数だけ
+        unsafe { libc::syscall(number, a, b, c, d, e, f) }
+    }
+
+    /// 子でその呼び出しだけを行い、許可されたかを返す。引数の指す先には、触れる物を渡さない。
+    fn allowed(number: c_long, arguments: [u64; 6]) -> bool {
+        let status = confined(
+            || (),
+            |()| {
+                call(number, arguments);
+            },
+        );
+        match (status.code(), status.signal()) {
+            (Some(0), None) => true,
+            (None, Some(libc::SIGSYS)) => false,
+            _ => panic!("{number} {arguments:x?}: {status}"),
+        }
+    }
+
+    /// `rules` に加えてはならない物
+    const FORBIDDEN: &[c_long] = &[
+        // プロセスとスレッド
+        libc::SYS_clone,
+        libc::SYS_clone3,
+        libc::SYS_execve,
+        libc::SYS_execveat,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_fork,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_vfork,
+        // 他のプロセス
+        libc::SYS_kill,
+        libc::SYS_tkill,
+        libc::SYS_rt_sigqueueinfo,
+        libc::SYS_rt_tgsigqueueinfo,
+        libc::SYS_pidfd_open,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_pidfd_send_signal,
+        libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_process_madvise,
+        libc::SYS_kcmp,
+        // ファイル
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_open,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_creat,
+        libc::SYS_openat2,
+        libc::SYS_open_by_handle_at,
+        libc::SYS_unlinkat,
+        libc::SYS_renameat2,
+        libc::SYS_mkdirat,
+        libc::SYS_readlinkat,
+        libc::SYS_getdents64,
+        libc::SYS_statx,
+        libc::SYS_memfd_create,
+        libc::SYS_mount,
+        // 通信と、fd の受け渡し
+        libc::SYS_socket,
+        libc::SYS_socketpair,
+        libc::SYS_connect,
+        libc::SYS_bind,
+        libc::SYS_accept4,
+        libc::SYS_sendmsg,
+        libc::SYS_sendmmsg,
+        libc::SYS_recvmsg,
+        libc::SYS_recvmmsg,
+        libc::SYS_dup,
+        libc::SYS_dup3,
+        // 権限と設定
+        libc::SYS_prctl,
+        libc::SYS_prlimit64,
+        libc::SYS_seccomp,
+        libc::SYS_personality,
+        libc::SYS_setuid,
+        libc::SYS_capset,
+        libc::SYS_unshare,
+        libc::SYS_setns,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_arch_prctl,
+        // 範囲の広いカーネルの機能
+        libc::SYS_ioctl,
+        libc::SYS_bpf,
+        libc::SYS_userfaultfd,
+        libc::SYS_perf_event_open,
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
+        libc::SYS_io_setup,
+        libc::SYS_keyctl,
+        libc::SYS_add_key,
+        // メモリの別の入口
+        libc::SYS_pkey_mprotect,
+        libc::SYS_remap_file_pages,
+        libc::SYS_shmat,
+        libc::SYS_shmget,
+        libc::SYS_vmsplice,
+        libc::SYS_splice,
+    ];
+
+    #[test]
+    fn everything_else_kills_the_process() {
+        if !alone("worker::seccomp::tests::everything_else_kills_the_process") {
+            return;
+        }
+        let listed: Vec<_> = rules(0).iter().map(|rule| rule.number).collect();
+        for number in FORBIDDEN {
+            assert!(!listed.contains(number), "{number}");
+        }
+        // カーネルが seccomp を通さず、決まった場所以外から呼ぶと SIGILL で終わらせる (uretprobe と uprobe)
+        let bypasses =
+            |number: &c_long| cfg!(target_arch = "x86_64") && [335, 336].contains(number);
+        // まだない番号も含める
+        let others = (0..600).filter(|number| !listed.contains(number) && !bypasses(number));
+        for number in others {
+            assert!(!allowed(number, [0; 6]), "{number}");
+        }
+        for number in [1023, 0x7fff_ffff] {
+            assert!(!allowed(number, [0; 6]), "{number}");
+        }
+        // 違反したスレッドだけでなく、プロセス全体が終わる
+        let status = confined_thread(|| {
+            call(libc::SYS_getppid, [0; 6]);
+        });
+        assert_eq!(status.signal(), Some(libc::SIGSYS), "{status}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn other_abis_kill_the_process() {
+        if !alone("worker::seccomp::tests::other_abis_kill_the_process") {
+            return;
+        }
+        // x32
+        let numbers = rules(0).into_iter().map(|rule| rule.number);
+        for number in numbers.chain(512..548) {
+            assert!(!allowed(number | 0x4000_0000, [0; 6]), "{number}");
+        }
+
+        // 32 ビットの getpid。x86_64 の 20 は writev で、番号だけ見ると取り違える
+        let getpid = |()| {
+            let mut result = 20_i64;
+            // SAFETY: getpid はメモリに触れない
+            unsafe {
+                std::arch::asm!("int 0x80", inout("rax") result, out("r8") _, out("r9") _,
+                    out("r10") _, out("r11") _);
+            }
+            hint::black_box(result);
+        };
+        let signal = confined(|| (), getpid).signal();
+        // 32 ビットに対応しないカーネルでは、命令自体が使えない
+        // SAFETY: 子で int 0x80 だけを動かす
+        let supported = unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                getpid(());
+                libc::_exit(0);
+            }
+            let mut wstatus = 0;
+            assert_eq!(libc::waitpid(pid, &mut wstatus, 0), pid);
+            wstatus == 0
+        };
+        let expected = if supported {
+            libc::SIGSYS
+        } else {
+            libc::SIGSEGV
+        };
+        assert_eq!(signal, Some(expected));
+    }
+
+    #[test]
+    fn arguments_are_checked() {
+        if !alone("worker::seccomp::tests::arguments_are_checked") {
+            return;
+        }
+        const HIGH: u64 = 1 << 32;
+        let (r, w, x) = (
+            libc::PROT_READ as u64,
+            libc::PROT_WRITE as u64,
+            libc::PROT_EXEC as u64,
+        );
+        let mmap = |prot, flags: c_int| {
+            let arguments = [0, 4096, prot, flags as u64, -1_i64 as u64, 0];
+            allowed(libc::SYS_mmap, arguments)
+        };
+        let private = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        for prot in [0, r, w, r | w] {
+            assert!(mmap(prot, private | libc::MAP_NORESERVE), "{prot}");
+            assert!(allowed(libc::SYS_mprotect, [0, 0, prot, 0, 0, 0]), "{prot}");
+        }
+        assert!(mmap(r | w, MAP_DROPPABLE | libc::MAP_ANONYMOUS));
+        for prot in [x, r | x, r | w | x, r | HIGH, x | HIGH, 0x10, 0x0100_0000] {
+            assert!(!mmap(prot, private), "{prot:x}");
+            let mprotect = [0, 0, prot, 0, 0, 0];
+            assert!(!allowed(libc::SYS_mprotect, mprotect), "{prot:x}");
+        }
+        for flags in [
+            libc::MAP_PRIVATE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+            private | libc::MAP_FIXED,
+            private | libc::MAP_HUGETLB,
+            private | libc::MAP_LOCKED,
+        ] {
+            assert!(!mmap(r | w, flags), "{flags:x}");
+        }
+
+        let own = u64::from(process::id()); // 親。子の番号とは違う
+        let (socket, image) = (WORKER_FD as u64, IMAGE_FD as u64);
+        let dontwait = libc::MSG_DONTWAIT as u64;
+        let nosignal = libc::MSG_NOSIGNAL as u64;
+        let oob = libc::MSG_OOB as u64;
+        let private = libc::FUTEX_PRIVATE_FLAG as u64;
+        let futex = |op: c_int| (libc::SYS_futex, [0, op as u64 | private, 0, 0, 0, 0]);
+        let cases: &[(c_long, [u64; 6], bool)] = &[
+            (libc::SYS_recvfrom, [socket, 0, 0, dontwait, 0, 0], true),
+            // カーネルは int の上位を捨てる
+            (
+                libc::SYS_recvfrom,
+                [socket | HIGH, 0, 0, dontwait, 0, 0],
+                true,
+            ),
+            (libc::SYS_recvfrom, [image, 0, 0, dontwait, 0, 0], false),
+            (libc::SYS_recvfrom, [socket, 0, 0, oob, 0, 0], false),
+            (libc::SYS_recvfrom, [socket, 0, 0, dontwait, 8, 0], false),
+            (
+                libc::SYS_sendto,
+                [socket, 0, 0, dontwait | nosignal, 0, 0],
+                true,
+            ),
+            (libc::SYS_sendto, [5, 0, 0, dontwait, 0, 0], false),
+            (
+                libc::SYS_sendto,
+                [socket, 0, 0, dontwait | oob, 0, 0],
+                false,
+            ),
+            (libc::SYS_sendto, [socket, 0, 0, dontwait, 8, 0], false),
+            (libc::SYS_sendto, [socket, 0, 0, dontwait, HIGH, 0], false),
+            (libc::SYS_pread64, [image, 0, 0, 0, 0, 0], true),
+            (libc::SYS_pread64, [socket, 0, 0, 0, 0, 0], false),
+            (libc::SYS_writev, [2, 0, 0, 0, 0, 0], true),
+            (libc::SYS_writev, [socket, 0, 0, 0, 0, 0], false),
+            (libc::SYS_mremap, [0, 0, 0, 1, 0, 0], true),
+            (libc::SYS_mremap, [0, 0, 0, 1 | HIGH, 0, 0], false),
+            (libc::SYS_mremap, [0, 0, 0, 3, 0, 0], false),
+            (libc::SYS_madvise, [0, 0, 4, 0, 0, 0], true),
+            (libc::SYS_madvise, [0, 0, 8, 0, 0, 0], false),
+            (libc::SYS_madvise, [0, 0, 14, 0, 0, 0], true),
+            (libc::SYS_madvise, [0, 0, 100, 0, 0, 0], false),
+            (libc::SYS_clock_gettime, [1, 0, 0, 0, 0, 0], true),
+            (libc::SYS_clock_gettime, [2, 0, 0, 0, 0, 0], false),
+            (libc::SYS_fcntl, [0, 1, 0, 0, 0, 0], true),
+            (libc::SYS_fcntl, [0, 0, 0, 0, 0, 0], false),
+            (libc::SYS_fcntl, [0, 4, 0, 0, 0, 0], false),
+            (libc::SYS_tgkill, [own, own, 0, 0, 0, 0], false),
+            (libc::SYS_tgkill, [1, 1, 0, 0, 0, 0], false),
+        ];
+        for (number, arguments, expected) in cases {
+            let actual = allowed(*number, *arguments);
+            assert_eq!(actual, *expected, "{number} {arguments:x?}");
+        }
+        for (op, expected) in [
+            (libc::FUTEX_WAKE, true),
+            (libc::FUTEX_WAKE_BITSET, true),
+            (libc::FUTEX_LOCK_PI, false),
+            (libc::FUTEX_CMP_REQUEUE_PI, false),
+            (libc::FUTEX_REQUEUE, false),
+        ] {
+            let (number, arguments) = futex(op);
+            assert_eq!(allowed(number, arguments), expected, "futex {op}");
+        }
+    }
+
+    /// `openat` だけは、終わらせずに断る。
+    #[test]
+    fn opening_a_file_fails() {
+        if !alone("worker::seccomp::tests::opening_a_file_fails") {
+            return;
+        }
+        let status = confined(
+            || (),
+            |()| {
+                let error = std::fs::File::open("/dev/null").unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+            },
+        );
+        assert_eq!(status.code(), Some(0), "{status}");
+    }
+
+    /// 適用する前から動いていた別のスレッドで `body` を動かす。
+    fn confined_thread(body: impl FnOnce() + Send + 'static) -> ExitStatus {
+        let prepare = || {
+            let (start, started) = mpsc::sync_channel(0);
+            let (sender, done) = mpsc::channel();
+            thread::spawn(move || {
+                started.recv().unwrap();
+                started.recv().unwrap();
+                body();
+                sender.send(()).unwrap();
+                // ワーカーと同じく、スレッドは終わらせない
+                loop {
+                    thread::park();
+                }
+            });
+            // 受け取られるまで待つ
+            start.send(()).unwrap();
+            (start, done)
+        };
+        confined(prepare, |(start, done)| {
+            start.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(50)).unwrap();
+        })
+    }
+
+    /// 標準ライブラリと glibc が、必要になってから使う物を通す。スレッドによって malloc の動きが違う。
+    fn ordinary_work() {
+        // 増やす、縮める、返す
+        for size in [1000, 60_000, 1 << 20] {
+            let mut blocks: Vec<_> = (0..200).map(|_| vec![1_u8; size]).collect();
+            blocks.truncate(1);
+            drop(blocks);
+        }
+        let mut growing = Vec::new();
+        for i in 0..2_000_000_u64 {
+            growing.push(i);
+        }
+        hint::black_box(&growing);
+        let mut map = HashMap::new();
+        map.insert(1, 2);
+        let mut random = [0_u8; 16];
+        // SAFETY: random は書き込める
+        assert_eq!(
+            unsafe { libc::getrandom(random.as_mut_ptr().cast(), 16, 0) },
+            16
+        );
+        drop(Stack::new(1 << 20).unwrap());
+        let handle = Handle::new().unwrap();
+        drop(handle.connect(1).unwrap());
+        thread::yield_now();
+        thread::park_timeout(Duration::from_millis(1));
+    }
+
+    #[test]
+    fn ordinary_work_is_allowed() {
+        if !alone("worker::seccomp::tests::ordinary_work_is_allowed") {
+            return;
+        }
+        let status = confined(|| (), |()| ordinary_work());
+        assert_eq!(status.code(), Some(0), "メインスレッド: {status}");
+        let status = confined_thread(ordinary_work);
+        assert_eq!(status.code(), Some(0), "別のスレッド: {status}");
+    }
+
+    fn limit_memory() {
+        let limit = libc::rlimit {
+            rlim_cur: 64 << 20,
+            rlim_max: 64 << 20,
+        };
+        // SAFETY: limit は読み取れる
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_DATA, &limit) }, 0);
+    }
+
+    fn allocate(size: usize) {
+        loop {
+            hint::black_box(vec![1_u8; size].leak());
+        }
+    }
+
+    #[test]
+    fn failures_still_end_the_process_normally() {
+        if !alone("worker::seccomp::tests::failures_still_end_the_process_normally") {
+            return;
+        }
+        let status = confined(crate::worker::exit_on_panic, |()| panic!("from the guest"));
+        assert_eq!(status.code(), Some(exit_status::PANIC), "{status}");
+
+        let abort = Some(libc::SIGABRT);
+        assert_eq!(confined(|| (), |()| process::abort()).signal(), abort);
+        // メモリ不足
+        for size in [100, 10_000, 1 << 20] {
+            let status = confined(limit_memory, |()| allocate(size));
+            assert_eq!(status.signal(), abort, "{size}: {status}");
+        }
+        // glibc が、壊れたヒープを見つけて文を書く
+        let status = confined(
+            || Box::into_raw(Box::new([0_u64; 8])),
+            // SAFETY: 誤った引数。glibc は必ず見つけて abort する
+            |block| unsafe { libc::free(block.cast::<u8>().add(8).cast()) },
+        );
+        assert_eq!(status.signal(), abort, "{status}");
+        // ワーカーの不具合による違反
+        let status = confined(
+            || (),
+            |()| {
+                // SAFETY: 異常終了することを確かめる
+                unsafe { ptr::null_mut::<u8>().wrapping_add(8).write_volatile(1) }
+            },
+        );
+        assert_eq!(status.signal(), Some(libc::SIGSEGV), "{status}");
+    }
+
+    #[test]
+    fn each_syscall_has_one_rule() {
+        let numbers: Vec<_> = rules(1).iter().map(|rule| rule.number).collect();
+        // 同じ番号の 2 つ目の規則は、調べられない
+        for (i, number) in numbers.iter().enumerate() {
+            assert!(!numbers[..i].contains(number), "{number}");
+        }
+    }
+}

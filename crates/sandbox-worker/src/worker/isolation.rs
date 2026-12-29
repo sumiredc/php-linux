@@ -11,7 +11,7 @@
 //!   `session_timeout_ms` を知らない。時間は実時間の期限で止める (#23)。
 //! - `RLIMIT_STACK`: メインスレッドのスタックも `RLIMIT_AS` に入る。
 //! - `RLIMIT_MEMLOCK`、`RLIMIT_MSGQUEUE` など: 使わない機能なので、量を絞らず、seccomp で呼び出しごと
-//!   断る (#20)。
+//!   断る。
 //! - umask: ファイルを作らない。`RLIMIT_FSIZE` が 0 なので、作れても書けない。
 
 use std::ffi::{c_int, c_uint};
@@ -72,7 +72,7 @@ pub(super) fn limit_resources(memory: &MemoryBudget) -> io::Result<()> {
         ("NOFILE", libc::RLIMIT_NOFILE, OPEN_FILES),
         // 数はユーザーごとに、PHP なども含めて数えるため、このワーカーだけの上限にはならない。0 なら、
         // 他に何があっても、プロセスとスレッドを増やせなくなる。確かめるのは増やすときだけで、PHP など
-        // には影響しない。root には効かないため、seccomp でも断る (#20)
+        // には影響しない。root には効かないため、seccomp でも断る
         ("NPROC", libc::RLIMIT_NPROC, 0),
         // 書き込める非共有メモリの量。予約しただけの領域は数えない
         ("DATA", libc::RLIMIT_DATA, memory.data()),

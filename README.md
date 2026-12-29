@@ -41,7 +41,7 @@ echo Sandbox::run(['id'])->stdout;
 
 まだできないこと:
 
-- **信頼できないコードの実行。** 時間の期限がなく、終わらないコマンドは待ち続ける。ワーカーの権限の制限も途中で、seccomp がない。
+- **信頼できないコードの実行。** 時間の期限がなく、終わらないコマンドは待ち続ける。タスク数の上限も、まだない。
 - `writeFile()` と `readFile()`。
 - `Config` の `jit`、各 `*TimeoutMs` と、`exec()` の `timeoutMs`、`outputLimitBytes`。既定値から変えると `InvalidArgumentException` になる。既定値のままでも、期限は働かない。出力の上限は 8 MiB で働く。
 - PHP-FPM での利用。
@@ -101,6 +101,19 @@ Rust の版は `rust-toolchain.toml` で固定している。PHP は対応する
 `composer.json` は、Composer がこのリポジトリをそのままパッケージとして読めるように、ルートに置く (VCS リポジトリはルートの `composer.json` しか読まない)。`composer.lock` は開発と CI で使うツールの版を揃えるためのもので、利用側には影響しない。
 
 CI は変更箇所に応じて必要なジョブだけを動かす。領域ごとの対象パスは `ci/areas/` に置く。必須チェックは `gate` だけにする。
+
+### 「ワーカーがシグナル 31 で終了した」とき
+
+ワーカーが、seccomp で許可していないシステムコールを呼んだ (SIGSYS)。ゲストに乗っ取られたのでなければ、使っている glibc が、一覧にない物を呼んでいる。`strace` で、最後に呼んだ物が分かる。`-s0` を付けると、ゲストのデータは記録されない。
+
+```sh
+strace -f -s0 -o trace.txt php app.php
+grep -B5 'killed by SIGSYS' trace.txt
+```
+
+audit が有効なホストでは、カーネルのログ (`dmesg`) にも、`type=1326` の行に番号 (`syscall=`) が残る。一覧は `crates/sandbox-worker/src/worker/seccomp.rs` にある。
+
+「seccomp を適用できない」という `engine_error` は、カーネルかコンテナの設定が seccomp を禁止していることを表す。Docker と Podman の既定の設定では使える。
 
 ## ライセンス
 
