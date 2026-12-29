@@ -42,7 +42,7 @@ final class LimitTest extends VmTestCase
         self::sh($session, 'sleep 1.5');
         [$worker] = self::children();
         // 閉じても呼んでもいないのに終わり、回収されるのを待っている
-        while (!str_contains((string) file_get_contents("/proc/{$worker}/stat"), ') Z ')) {
+        while (self::isRunning($worker)) {
             self::assertLessThan(4500, (hrtime(true) - $start) / 1e6);
             usleep(10_000);
         }

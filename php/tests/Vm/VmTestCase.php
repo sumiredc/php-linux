@@ -73,4 +73,14 @@ abstract class VmTestCase extends TestCase
 
         return $pids === '' ? [] : array_map(intval(...), explode(' ', $pids));
     }
+
+    /**
+     * ワーカーが、回収を待つだけの状態になるまで true。最初のスレッドが先に終わることがあるため、残りがないことも
+     * 確かめる。回収は .so がする。
+     */
+    protected static function isRunning(int $worker): bool
+    {
+        return count((array) scandir("/proc/{$worker}/task")) > 3
+            || !str_contains((string) file_get_contents("/proc/{$worker}/stat"), ') Z ');
+    }
 }

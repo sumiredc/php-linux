@@ -250,9 +250,11 @@ fn a_session_ends_at_its_deadline() {
 }
 
 /// 終わって、まだ回収されていない状態になるまで待つ。
+/// ワーカーの終了を待つ。回収はしない。最初のスレッドが先に終わることがあるため、残りがないことも確かめる。
 fn wait_for_zombie(pid: i32) {
+    let threads = || fs::read_dir(format!("/proc/{pid}/task")).unwrap().count();
     let stat = || fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    while !stat().contains(") Z ") {
+    while threads() > 1 || !stat().contains(") Z ") {
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -479,9 +481,10 @@ fn exec_measured(session: &Session, request: &Value) -> (Outcome, u64) {
 
 /// ワーカーの RSS の上限 (PRD §5.3)
 #[track_caller]
-fn assert_rss(peak: u64, memory_mb: u64) {
+fn assert_rss(peak: u64, memory_mb: u64, jit: bool) {
+    let jit = if jit { 96 } else { 0 };
     assert!(
-        peak > 0 && peak <= memory_mb + 64,
+        peak > 0 && peak <= memory_mb + 64 + jit,
         "RAM {memory_mb} MiB に対して {peak} MiB"
     );
 }
@@ -500,27 +503,38 @@ fn fork_bombs_end_the_vm() {
     let library = install.load();
     // RAM の多くに 1 度触れておく
     let touch = "mkdir /m; mount -t tmpfs -o size=1g t /m; dd if=/dev/zero of=/m/f bs=1M count=30; rm /m/f;";
-    for (memory_mb, user, script) in [
+    for (memory_mb, user, jit, script) in [
         // 増える側が fork に失敗し続けても、一番外のシェルが先に終わることはない
-        (64, "user", "b() { b | b & }; b; sleep 1000".to_owned()),
-        (128, "user", "b() { b | b & }; b; sleep 1000".to_owned()),
+        (
+            64,
+            "user",
+            false,
+            "b() { b | b & }; b; sleep 1000".to_owned(),
+        ),
+        (
+            128,
+            "user",
+            true,
+            "b() { b | b & }; b; sleep 1000".to_owned(),
+        ),
         // 終わったまま回収されないプロセスだけが増える
-        (64, "user", ZOMBIES.to_owned()),
+        (64, "user", false, ZOMBIES.to_owned()),
         // root で、プロセス数の上限を外してから
         (
             64,
             "root",
+            true,
             format!("{touch} echo $$ >/sys/fs/cgroup/cgroup.procs; while :; do sleep 1000 & done"),
         ),
     ] {
-        let session = library.open(&json!({"memory_limit_mb": memory_mb}));
+        let session = library.open(&json!({"memory_limit_mb": memory_mb, "jit": jit}));
         let session = session.ok().unwrap();
         let request = json!({"command": ["sh", "-c", script], "user": user});
         let start = Instant::now();
         let (outcome, peak) = exec_measured(&session, &request);
         eprintln!("{memory_mb} MiB: {:?}、RSS {peak} MiB", start.elapsed());
         outcome.assert_dead("engine_error", TOO_MANY);
-        assert_rss(peak, memory_mb);
+        assert_rss(peak, memory_mb, jit);
         assert_eq!(children(), Vec::<i32>::new());
         let next = library.open(&json!({})).ok().unwrap();
         next.sh("true", b"").assert_success();
@@ -585,17 +599,20 @@ fn respawned_processes_are_limited_too() {
 fn running_out_of_memory_does_not_hang() {
     let install = Install::real();
     let library = install.load();
-    let exec = |script: &str| {
-        let session = library.open(&json!({"memory_limit_mb": 64})).ok().unwrap();
+    let exec = |script: &str, jit: bool| {
+        let session = library
+            .open(&json!({"memory_limit_mb": 64, "jit": jit}))
+            .ok()
+            .unwrap();
         let request = json!({"command": ["sh", "-c", script]});
         let start = Instant::now();
         let (outcome, peak) = exec_measured(&session, &request);
         eprintln!("{:?}、RSS {peak} MiB: {}", start.elapsed(), outcome.meta);
-        assert_rss(peak, 64);
+        assert_rss(peak, 64, jit);
         (session, outcome)
     };
     // 大きなプロセスだけが止められ、VM は使い続けられる
-    let (session, outcome) = exec("exec tail /dev/zero");
+    let (session, outcome) = exec("exec tail /dev/zero", true);
     assert_eq!(outcome.status(), "signaled", "{}", outcome.meta);
     assert_eq!(outcome.meta["signal"], 9);
     assert_eq!(outcome.meta["session_alive"], true);
@@ -604,7 +621,7 @@ fn running_out_of_memory_does_not_hang() {
     // ファイルで埋めると、止めても空かない
     let fill =
         "for d in /tmp /work /dev/shm; do dd if=/dev/zero of=$d/f bs=64k; done; tail /dev/zero";
-    let (_session, outcome) = exec(fill);
+    let (_session, outcome) = exec(fill, false);
     outcome.assert_dead("engine_error", "");
     assert_eq!(children(), Vec::<i32>::new());
 }

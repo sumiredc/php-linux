@@ -145,6 +145,15 @@ mod linked {
 
     /// 特権で読んだ、ワーカーの環境変数、作業ディレクトリ、fd (`ci/inspect-process.pl`)
     fn inspect(pid: u32) -> BTreeMap<String, String> {
+        inspect_with(pid, &[])
+    }
+
+    /// メモリの写像。値は「権限 名前」
+    fn inspect_maps(pid: u32) -> BTreeMap<String, String> {
+        inspect_with(pid, &["maps"])
+    }
+
+    fn inspect_with(pid: u32, options: &[&str]) -> BTreeMap<String, String> {
         let mut command = match std::env::var_os("SANDBOX_PRIVILEGED_PERL") {
             Some(perl) => Command::new(perl),
             None => {
@@ -154,7 +163,12 @@ mod linked {
             }
         };
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/inspect-process.pl");
-        let output = command.arg(script).arg(pid.to_string()).output().unwrap();
+        let output = command
+            .arg(script)
+            .arg(pid.to_string())
+            .args(options)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout)
             .unwrap()
@@ -216,6 +230,15 @@ mod linked {
             session_timeout_ms,
             idle_timeout_ms,
             jit: false,
+        })
+    }
+
+    fn open_with_jit(memory_limit_mb: u32) -> Request {
+        Request::Open(Open {
+            memory_limit_mb,
+            session_timeout_ms: 600_000,
+            idle_timeout_ms: 120_000,
+            jit: true,
         })
     }
 
@@ -1065,6 +1088,14 @@ mod linked {
             let (soft, hard) = worker.limits("Max address space");
             assert_eq!(soft, hard);
             assert_eq!((soft - 65536) >> 20, 8192 + stacks + 256);
+            if cfg!(target_arch = "x86_64") {
+                let with_jit = Worker::silent().open(&open_with_jit(memory_mb));
+                let data = guest + stacks + 256 + 32;
+                assert_eq!(with_jit.limits("Max data size"), mib(data));
+                let (jit, _) = with_jit.limits("Max address space");
+                assert_eq!(jit - soft, 96 << 20);
+                with_jit.close();
+            }
             let output = worker.run("awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo");
             let total: u32 = output.text().0.trim().parse().unwrap();
             assert!(total <= memory_mb && total > memory_mb / 2, "{total}");
@@ -1182,6 +1213,81 @@ mod linked {
         // カーネルは動いていない
         assert!(!message.contains("コンソール"), "{message}");
         worker.expect_exit(exit_status::ENGINE);
+    }
+
+    /// 実行できるメモリは、実行ファイルとライブラリの他には、JIT のコード領域だけ。
+    #[test]
+    fn only_the_jit_has_executable_memory() {
+        const CODE: &str = "/memfd:php-linux-jit (deleted)";
+        for request in [open(128), open_with_jit(128)] {
+            let mut worker = Worker::silent().open(&request);
+            assert_eq!(worker.run("echo ok").text(), ("ok\n", "", &SUCCESS));
+            let pid = worker.child.id();
+            let found = inspect_maps(pid);
+            let maps: Vec<_> = found
+                .values()
+                .map(|value| value.split_once(' ').unwrap())
+                .collect();
+            assert!(maps.len() > 10, "{maps:?}");
+            let mut code = Vec::new();
+            for (permissions, name) in maps {
+                if name == CODE {
+                    code.push(permissions);
+                } else if permissions.contains('x') {
+                    assert!(!permissions.contains('w'), "{permissions} {name}");
+                    let is_file = name.starts_with('/') && !name.ends_with("(deleted)");
+                    let is_kernel = ["[vdso]", "[vsyscall]"].contains(&name);
+                    assert!(is_file || is_kernel, "{permissions} {name}");
+                }
+            }
+            code.sort_unstable();
+            let with_code =
+                matches!(&request, Request::Open(open) if open.jit) && cfg!(target_arch = "x86_64");
+            let expected: &[&str] = if with_code { &["r-xs", "rw-s"] } else { &[] };
+            assert_eq!(code, expected);
+            // fd は残らない
+            assert!(inspect(pid).values().all(|target| target != CODE));
+            worker.close();
+        }
+    }
+
+    /// 黙って JIT なしにはしない。
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_jit_without_executable_memory_is_an_error() {
+        type Change = fn(&mut Command);
+        // memfd がない、noexec、メモリ不足
+        let changes: [(&str, Change); 3] = [
+            ("memfd", |command| {
+                deny(command, libc::SYS_memfd_create, (1, 0, false), libc::ENOSYS);
+            }),
+            ("実行用", |command| {
+                let shared = (3, libc::MAP_SHARED as u32, true);
+                deny(command, libc::SYS_mmap, shared, libc::EPERM);
+            }),
+            ("実行用", |command| {
+                let shared = (3, libc::MAP_SHARED as u32, true);
+                deny(command, libc::SYS_mmap, shared, libc::ENOMEM);
+            }),
+        ];
+        for (expected, change) in changes {
+            let mut worker = Worker::with_changes(alpine().into(), change);
+            (&worker.socket).write_all(&preamble()).unwrap();
+            worker.send(&open_with_jit(128));
+            let message = worker.engine_failure();
+            assert!(
+                message.contains(&format!("JIT のコード領域を確保できない ({expected})")),
+                "{message}"
+            );
+            // カーネルは動いていない
+            assert!(!message.contains("コンソール"), "{message}");
+            worker.expect_exit(exit_status::ENGINE);
+
+            // JIT を使わなければ、確保しようとしない
+            let mut worker = Worker::opened_with(128, change);
+            assert_eq!(worker.run("echo ok").text(), ("ok\n", "", &SUCCESS));
+            worker.close();
+        }
     }
 
     /// 中身は `worker::seccomp` のテストで確かめる。

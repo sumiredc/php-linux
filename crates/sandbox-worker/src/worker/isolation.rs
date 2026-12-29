@@ -18,6 +18,9 @@ use std::ffi::{c_char, c_int, c_uint};
 use std::os::fd::{AsRawFd, RawFd};
 use std::{env, fs, io};
 
+use crate::memory::RESERVE_BYTES;
+use crate::vm::{TASK_BYTES, max_tasks};
+
 const MIB: u64 = 1024 * 1024;
 
 /// 標準入出力 3、通信路、イメージ、`Event` 2 つ、vsock の接続ごとに 1 つ (最大 16) で 23。残りは余裕
@@ -65,7 +68,7 @@ pub(super) fn discard_standard_streams() -> io::Result<()> {
 /// rlimit をかける。後から緩められないように、ハードリミットも下げる。
 ///
 /// `memory` は、このワーカーが使ってよい量。以後は、スレッドを増やせず、ファイルにも書けない。
-pub(super) fn limit_resources(memory: &MemoryBudget) -> io::Result<()> {
+pub(crate) fn limit_resources(memory: &MemoryBudget) -> io::Result<()> {
     let limits = [
         // 予備。PR_SET_DUMPABLE でも止まる
         ("CORE", libc::RLIMIT_CORE, 0),
@@ -89,13 +92,17 @@ pub(super) fn limit_resources(memory: &MemoryBudget) -> io::Result<()> {
 
 /// ワーカーが使うメモリの内訳 (バイト)。PRD §5.3 の「ゲスト RAM + タスクのスタック + JIT のコード領域 +
 /// 固定分」。
-pub(super) struct MemoryBudget {
+pub(crate) struct MemoryBudget {
     /// ゲストの RAM
-    pub(super) guest: u64,
+    guest: u64,
     /// タスクのスタック。上限の数まで作った場合
-    pub(super) stacks: u64,
+    stacks: u64,
     /// アクセスできないまま予約したアドレス空間。ゲストの RAM もこの中にある
-    pub(super) reserved: u64,
+    reserved: u64,
+    /// JIT のコード領域、表、ブロックの記録
+    jit: u64,
+    /// `jit` のうち、非共有で書き込める分
+    jit_data: u64,
 }
 
 impl MemoryBudget {
@@ -103,12 +110,23 @@ impl MemoryBudget {
     /// アドレス空間が 105 MiB (大半は malloc の予約) だった
     const FIXED: u64 = 256 * MIB;
 
+    pub(crate) fn new(memory_mb: u32, jit: bool) -> Self {
+        let jit = |bytes: usize| if jit { bytes as u64 } else { 0 };
+        Self {
+            guest: u64::from(memory_mb) * MIB,
+            stacks: (max_tasks(memory_mb) * TASK_BYTES) as u64,
+            reserved: RESERVE_BYTES as u64,
+            jit: jit(sandbox_jit::MEMORY_BYTES),
+            jit_data: jit(sandbox_jit::DATA_BYTES),
+        }
+    }
+
     fn data(&self) -> u64 {
-        self.guest + self.stacks + Self::FIXED
+        self.guest + self.stacks + self.jit_data + Self::FIXED
     }
 
     fn address_space(&self) -> u64 {
-        self.reserved + self.stacks + Self::FIXED
+        self.reserved + self.stacks + self.jit + Self::FIXED
     }
 }
 
@@ -244,6 +262,8 @@ mod tests {
             guest: 64 * MIB,
             stacks: 80 * MIB,
             reserved: 1024 * MIB,
+            jit: 0,
+            jit_data: 0,
         };
         limit_resources(&budget).unwrap();
         // 引き継いだ上限より緩めない

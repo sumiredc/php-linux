@@ -12,6 +12,7 @@
 
 mod asm;
 mod decode;
+pub mod stubs;
 #[cfg(test)]
 mod tests;
 
