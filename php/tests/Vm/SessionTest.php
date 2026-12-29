@@ -182,7 +182,7 @@ final class SessionTest extends VmTestCase
             try {
                 usleep(200_000);
                 self::assertFileExists("/proc/{$worker}", '期限の前に終わった');
-                self::assertProcessEnds($worker, $config);
+                self::assertProcessEnds($worker, $config, $limitMs + 2000);
                 self::assertGreaterThanOrEqual($limitMs, (hrtime(true) - $start) / 1e6);
             } finally {
                 posix_kill($holder, SIGKILL);

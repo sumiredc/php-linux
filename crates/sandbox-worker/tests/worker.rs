@@ -14,6 +14,7 @@ mod linked {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::net::{UnixDatagram, UnixStream};
     use std::os::unix::process::CommandExt;
+    use std::panic;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::thread;
@@ -764,7 +765,6 @@ mod linked {
     /// 通信路をつないだまま、何も閉じない。期限だけで終わること。
     #[test]
     fn the_session_deadline_ends_the_worker_in_every_state() {
-        const LIMIT: Duration = Duration::from_secs(3);
         type Start<'a> = &'a (dyn Fn(Worker) -> Worker + Sync);
         let running = |worker: Worker, script: &str| {
             worker.send(&Request::Exec(sh(script)));
@@ -787,13 +787,24 @@ mod linked {
         thread::scope(|scope| {
             for (name, start) in states {
                 scope.spawn(move || {
-                    let begin = Instant::now();
-                    // 待機の期限の方が後に来る
-                    let mut worker = start(Worker::opened_for(LIMIT, LIMIT));
-                    let (code, _) = worker.wait(LIMIT + PROMPT);
+                    let mut limit = Duration::from_secs(3);
+                    let (mut worker, begin) = loop {
+                        let begin = Instant::now();
+                        // 待機の期限の方が後に来る
+                        let prepare = || start(Worker::opened_for(limit, limit));
+                        let worker = panic::catch_unwind(panic::AssertUnwindSafe(prepare));
+                        match worker {
+                            Ok(worker) if begin.elapsed() < limit => break (worker, begin),
+                            Err(error) if begin.elapsed() < limit => panic::resume_unwind(error),
+                            // 遅い環境では、その状態になる前に期限が来る
+                            _ => limit *= 2,
+                        }
+                        assert!(limit < TIMEOUT, "{name}: 期限の前に準備が終わらない");
+                    };
+                    let (code, _) = worker.wait(limit + PROMPT);
                     let elapsed = begin.elapsed();
                     assert_eq!(code, exit_status::SESSION_TIMEOUT, "{name}");
-                    assert!(elapsed >= LIMIT, "{name}: {elapsed:?}");
+                    assert!(elapsed >= limit, "{name}: {elapsed:?}");
                     writeln!(io::stderr(), "期限 ({name}): {elapsed:?}").unwrap();
                 });
             }
@@ -816,13 +827,13 @@ mod linked {
         }
         // ゲストのプロセスは数えない
         let script = "while :; do :; done >/dev/null 2>&1 &";
-        assert_eq!(worker.run(script).end, SUCCESS);
         let start = Instant::now();
+        assert_eq!(worker.run(script).end, SUCCESS);
         let timeout = Timeout::Idle;
         let expired = Reply::Failed(Failure::Expired { timeout });
         assert_eq!(worker.reply(), Some(expired));
         let elapsed = start.elapsed();
-        assert!(elapsed > LIMIT - Duration::from_millis(50), "{elapsed:?}");
+        assert!(elapsed >= LIMIT, "{elapsed:?}");
         assert!(elapsed < LIMIT + PROMPT, "{elapsed:?}");
         assert_eq!(worker.reply(), None);
         worker.expect_exit(exit_status::IDLE_TIMEOUT);

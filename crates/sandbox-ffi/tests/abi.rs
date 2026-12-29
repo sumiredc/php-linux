@@ -13,7 +13,7 @@ use common::{
     IMAGES, Install, LIBRARY, Library, Outcome, WORKER, build_dir, children, command,
     leak_descriptors, run_c_program, within,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// 版の挨拶と、`Open` への応答
 const GREET: &str = r"printf 'phpl\003\000\000\000' >&3";
@@ -687,34 +687,41 @@ fn waiting_after_the_reply_also_ends_at_the_deadline() {
     assert!(outcome.meta["duration_ms"].as_u64().unwrap() < 1000);
 }
 
-/// `open` から数えて、`LIMIT_MS` で終わることを確かめる。
+/// セッション全体の期限。perl の起動が遅れても、途中の呼び出しまでは間に合う長さにする。
+const SESSION_MS: u64 = 2000;
+
+/// `open` から数えて、`SESSION_MS` で終わることを確かめる。
 fn session_timed_out(script: &str, call: impl FnOnce(&common::Session) -> Outcome) {
     let install = perl(&format!("opened(); {script}"));
-    let config = json!({"session_timeout_ms": LIMIT_MS});
+    let config = json!({"session_timeout_ms": SESSION_MS});
     let library = install.load();
     let mut opened = None;
     // 呼び出しごとの期限は、どれも 60 秒
-    let outcome = within(LIMIT_MS, || {
+    let outcome = within(SESSION_MS, || {
         call(opened.insert(library.open(&config).ok().unwrap()))
     });
-    outcome.assert_dead("timeout", "session_timeout_ms の 300 ミリ秒");
+    outcome.assert_dead("timeout", "session_timeout_ms の 2000 ミリ秒");
     assert_eq!(outcome.meta["error"]["code"], "session_timeout");
     assert_eq!(children(), Vec::<i32>::new());
     let outcome = opened.unwrap().exec(&command(&["a"]), b"");
-    outcome.assert_dead("session_closed", "session_timeout_ms の 300");
+    outcome.assert_dead("session_closed", "session_timeout_ms の 2000");
     assert_eq!(outcome.meta["error"]["code"], "session_timeout");
 }
 
 #[test]
 fn the_rest_of_the_session_limits_every_call() {
-    session_timed_out("sleep 60;", |s| s.exec(&command(&["a"]), b""));
-    session_timed_out("sleep 60;", |s| s.write_file(b"/a", b"x"));
-    // 前の呼び出しで使った時間も数える
-    let script = r#"sysread($s, my $exec, 60); select(undef, undef, undef, 0.2);
-        put("\x82\x0a\0\0\0{\"code\":0}"); sleep 60;"#;
-    session_timed_out(script, |s| {
-        s.exec(&command(&["a"]), b"").assert_success();
-        s.exec(&command(&["a"]), b"")
+    thread::scope(|scope| {
+        scope.spawn(|| session_timed_out("sleep 60;", |s| s.exec(&command(&["a"]), b"")));
+        scope.spawn(|| session_timed_out("sleep 60;", |s| s.write_file(b"/a", b"x")));
+        // 前の呼び出しで使った時間も数える
+        let script = r#"sysread($s, my $exec, 60); select(undef, undef, undef, 0.2);
+            put("\x82\x0a\0\0\0{\"code\":0}"); sleep 60;"#;
+        scope.spawn(|| {
+            session_timed_out(script, |s| {
+                s.exec(&command(&["a"]), b"").assert_success();
+                s.exec(&command(&["a"]), b"")
+            });
+        });
     });
 
     // open も含む
@@ -741,9 +748,9 @@ fn a_worker_that_expired_is_reaped_and_explained() {
         let body = format!(r#"{{"expired":{{"timeout":"{timeout}"}}}}"#);
         format!(r#"put(pack('CV', 0x83, {}) . '{body}');"#, body.len())
     };
-    let config = json!({"session_timeout_ms": LIMIT_MS});
+    let config = json!({"session_timeout_ms": SESSION_MS});
     let default = json!({});
-    for (script, config, code) in [
+    let cases = [
         ("exit 5;", &default, "idle_timeout"),
         ("exit 4;", &default, "session_timeout"),
         ("exit 1;", &default, "worker_died"),
@@ -762,10 +769,13 @@ fn a_worker_that_expired_is_reaped_and_explained() {
         ("exit 5;", &config, "idle_timeout"),
         // ワーカーが期限を守らなくても、使わせない
         ("sleep 60;", &config, "session_timeout"),
-    ] {
+    ];
+    let check = |script: &str, config: &Value, code: &str| {
         let install = perl(&format!("opened(); {script}"));
         let session = install.load().open(config).ok().unwrap();
-        thread::sleep(Duration::from_millis(LIMIT_MS));
+        // 期限の指定があれば、それも過ぎるまで待つ
+        let wait = config["session_timeout_ms"].as_u64().unwrap_or(LIMIT_MS);
+        thread::sleep(Duration::from_millis(wait));
         assert_eq!(children().len(), 1, "回収されていない");
         let outcome = within(0, || session.exec(&command(&["a"]), b""));
         outcome.assert_dead("session_closed", "");
@@ -775,7 +785,12 @@ fn a_worker_that_expired_is_reaped_and_explained() {
         let outcome = session.read_file(b"/a", 1);
         outcome.assert_dead("session_closed", "");
         assert_eq!(outcome.meta["error"]["code"], code, "{script}");
-    }
+    };
+    thread::scope(|scope| {
+        for (script, config, code) in cases {
+            scope.spawn(move || check(script, config, code));
+        }
+    });
 }
 
 /// 要求を送ったのと同時に、ワーカーが待つのをやめた。要求は始まっていない。

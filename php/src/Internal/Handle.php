@@ -14,20 +14,17 @@ use FFI\CData;
  * 閉じていない物の一覧を持ち、`register_shutdown_function` で閉じる。
  *
  * 一覧は、`Vm` や `Session` ではなくこのオブジェクトを持つ。前者を持つと `__destruct` が動かなくなる。`WeakMap` で
- * 持つと、致命的エラーの後にローカル変数を片付ける版の PHP で、閉じる前に一覧から消える。
+ * 持ってはいけない。致命的エラーの後は、`__destruct` を呼ばずにローカル変数が片付けられ、閉じる前に一覧から消える。
  *
  * @internal
  */
 final class Handle
 {
-    /** 致命的エラーの後で、閉じる処理が使うメモリ */
-    private const int RESERVE = 64 * 1024;
-
     /** @var array<int, self> 閉じていない物。キーは `spl_object_id` */
     private static array $open = [];
 
-    /** `RESERVE` バイトの文字列。使うときに空ける。null なら、`closeAll()` を登録していない */
-    private static ?string $reserve = null;
+    /** `closeAll()` を、このリクエストの終わりに呼ぶように登録したか */
+    private static bool $registered = false;
 
     /** `sandbox_session *`。`sandbox_open` が書き込み、開けなければ NULL。閉じたら null */
     private ?CData $session;
@@ -38,9 +35,9 @@ final class Handle
     public function __construct(private readonly FFI $ffi)
     {
         $this->session = $ffi->new('sandbox_session *');
-        if (self::$reserve === null) {
-            self::$reserve = str_repeat("\0", self::RESERVE);
+        if (!self::$registered) {
             register_shutdown_function(self::closeAll(...));
+            self::$registered = true;
         }
         self::$open[spl_object_id($this)] = $this;
     }
@@ -53,9 +50,10 @@ final class Handle
     public function close(): void
     {
         $this->freeResult();
-        // 先に手放し、二重に閉じないようにする
-        [$session, $this->session] = [$this->session, null];
-        if ($session !== null && !FFI::isNull($session)) {
+        if ($this->session !== null && !FFI::isNull($this->session)) {
+            // 関数から戻った直後には、シグナルハンドラーの例外や max_execution_time のエラーが割り込む。手放してから
+            // 閉じるまでの間に、他の関数を呼ばない
+            [$session, $this->session] = [$this->session, null];
             $this->ffi->sandbox_close($session);
         }
         unset(self::$open[spl_object_id($this)]);
@@ -71,8 +69,8 @@ final class Handle
 
     public function freeResult(): void
     {
-        [$result, $this->result] = [$this->result, null];
-        if ($result !== null) {
+        if ($this->result !== null) {
+            [$result, $this->result] = [$this->result, null];
             $this->ffi->sandbox_result_free($result);
         }
     }
@@ -80,7 +78,7 @@ final class Handle
     private static function closeAll(): void
     {
         // 1 つのプロセスが続けてリクエストを処理する環境では、次に開くときに登録し直す
-        self::$reserve = null;
+        self::$registered = false;
         // ハンドラーの例外で、残りを閉じずに終わらせない
         Vm::withoutSignalHandlers(static function (): void {
             foreach (self::$open as $handle) {

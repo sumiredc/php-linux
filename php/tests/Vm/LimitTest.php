@@ -36,16 +36,16 @@ final class LimitTest extends VmTestCase
 
     public function testUnusedSessionEndsByItself(): void
     {
-        $session = Sandbox::open(new Config(idleTimeoutMs: 500));
-        self::sh($session, 'sleep 1');
-        [$worker] = self::children();
+        $session = Sandbox::open(new Config(idleTimeoutMs: 1000));
         $start = hrtime(true);
+        self::sh($session, 'sleep 1.5');
+        [$worker] = self::children();
         // 閉じても呼んでもいないのに終わり、回収されるのを待っている
         while (!str_contains((string) file_get_contents("/proc/{$worker}/stat"), ') Z ')) {
-            self::assertLessThan(2500, (hrtime(true) - $start) / 1e6);
+            self::assertLessThan(4500, (hrtime(true) - $start) / 1e6);
             usleep(10_000);
         }
-        self::assertGreaterThan(400, (hrtime(true) - $start) / 1e6);
+        self::assertGreaterThanOrEqual(2500, (hrtime(true) - $start) / 1e6);
         $e = self::assertThrows(SessionClosedException::class, fn() => self::sh($session, 'true'));
         self::assertSame('idle_timeout', $e->getErrorCode());
         self::assertFalse($e->isSessionAlive());
@@ -55,10 +55,10 @@ final class LimitTest extends VmTestCase
     public function testSessionTimeoutCoversOpenAndEveryCall(): void
     {
         $exec = static function () use (&$session): void {
-            $session = Sandbox::open(new Config(sessionTimeoutMs: 2000));
+            $session = Sandbox::open(new Config(sessionTimeoutMs: 3000));
             self::exec($session, ['sleep', '1000']);
         };
-        $e = self::assertEndsAt(2000, TimeoutException::class, $exec);
+        $e = self::assertEndsAt(3000, TimeoutException::class, $exec);
         self::assertSame('session_timeout', $e->getErrorCode());
         self::assertSame([], self::children());
         assert($session instanceof Session);

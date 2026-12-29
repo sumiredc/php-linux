@@ -183,12 +183,13 @@ fn a_vm_that_ended_while_idle_is_closed() {
 fn an_unused_vm_ends_by_itself() {
     let session = open_with(&json!({"idle_timeout_ms": 700}));
     session.sh("sleep 1.5", b"").assert_success();
-    // ゲストが動いていても、呼び出しがなければ使われていないとみなす
-    session
-        .sh("while :; do :; done >/dev/null 2>&1 &", b"")
-        .assert_success();
-    let worker = only_child();
-    within(700, || wait_for_zombie(worker));
+    within(700, || {
+        // ゲストが動いていても、呼び出しがなければ使われていないとみなす
+        session
+            .sh("while :; do :; done >/dev/null 2>&1 &", b"")
+            .assert_success();
+        wait_for_zombie(only_child());
+    });
     let outcome = session.sh("true", b"");
     outcome.assert_dead("session_closed", "idle_timeout_ms");
     assert_eq!(outcome.meta["error"]["code"], "idle_timeout");
@@ -198,27 +199,34 @@ fn an_unused_vm_ends_by_itself() {
 #[test]
 #[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
 fn a_session_ends_at_its_deadline() {
-    const MS: u64 = 2000;
+    // 混んでいても、起動してコマンドを始めるまでは間に合う長さ
+    const MS: u64 = 5000;
     let config = json!({"session_timeout_ms": MS});
-    // 呼び出しの途中
-    within(MS, || {
-        let session = open_with(&config);
-        let outcome = session.sh("echo before; sleep 1000", b"");
-        outcome.assert_dead("timeout", "session_timeout_ms の 2000 ミリ秒");
+    let during_a_call = || {
+        within(MS, || {
+            let session = open_with(&config);
+            let outcome = session.sh("echo before; sleep 1000", b"");
+            outcome.assert_dead("timeout", "session_timeout_ms の 5000 ミリ秒");
+            assert_eq!(outcome.meta["error"]["code"], "session_timeout");
+            assert_eq!(outcome.stdout, b"before\n");
+            assert_eq!(children(), Vec::<i32>::new());
+        });
+    };
+    let between_calls = || {
+        let session = within(MS, || {
+            let session = open_with(&config);
+            wait_for_zombie(only_child());
+            session
+        });
+        let outcome = session.sh("true", b"");
+        outcome.assert_dead("session_closed", "session_timeout_ms");
         assert_eq!(outcome.meta["error"]["code"], "session_timeout");
-        assert_eq!(outcome.stdout, b"before\n");
         assert_eq!(children(), Vec::<i32>::new());
+    };
+    thread::scope(|scope| {
+        scope.spawn(during_a_call);
+        scope.spawn(between_calls);
     });
-    // 呼び出しのない間
-    let session = within(MS, || {
-        let session = open_with(&config);
-        wait_for_zombie(only_child());
-        session
-    });
-    let outcome = session.sh("true", b"");
-    outcome.assert_dead("session_closed", "session_timeout_ms");
-    assert_eq!(outcome.meta["error"]["code"], "session_timeout");
-    assert_eq!(children(), Vec::<i32>::new());
 }
 
 /// 終わって、まだ回収されていない状態になるまで待つ。

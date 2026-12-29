@@ -88,15 +88,15 @@ echo Sandbox::run(['id'])->stdout;
 使い終わったら、`finally` で `close()` する。忘れても、次のどれかで VM は終わる。
 
 1. `Session` への参照がなくなったとき。例外と `exit()` を含む。
-2. PHP のリクエストの終わり。メモリ不足や `max_execution_time` などの致命的エラーでも、残っている VM を全て閉じる。自分の shutdown 関数で `Session` を使うなら、最初の `Sandbox::open()` より先に登録する。
+2. PHP のリクエストの終わり。メモリ不足や `max_execution_time` などの致命的エラーでも、残っている VM を全て閉じる。自分の shutdown 関数では `Session` を使わない。ここで閉じた後かもしれず、途中で失敗すると残る (下記)。
 3. PHP のプロセスの終わり。SIGKILL でも、VM は切断に気付いて終わる。
 4. `idleTimeoutMs` と `sessionTimeoutMs`。PHP の状態に関わらず、VM のプロセスが自分で終わる。
 
-次の環境では 2 が動かないことがあり、1 が働かなければ 4 まで残る。`close()` を必ず呼び、`idleTimeoutMs` を短くする。
+次の場合は 2 が動かないことがあり、1 が働かなければ 4 まで残る。`close()` を必ず呼び、`idleTimeoutMs` を短くする。
 
 - **1 つの PHP のプロセスが、続けてリクエストやジョブを処理する環境** (Octane、Swoole、RoadRunner、キューのワーカー)。リクエストごとには動かない。
-- **FrankenPHP の worker モード**。`frankenphp_handle_request()` が戻っても動かず、ワーカーのスクリプトが終わるとき (致命的エラーと `exit()` を含む) にまとめて動く。リクエストの処理の中だけで使う変数に入れた `Session` は、処理が終わると閉じる。static 変数などに入れた物は残る。FrankenPHP 1.14.3 (PHP 8.3.38) で確認した。worker モードでなければ、リクエストごとに動く。
-- **先に登録した shutdown 関数が、致命的エラーの後に例外や `exit()` で終わったとき**。PHP が残りの shutdown 関数を呼ばない。
+- **FrankenPHP の worker モード**。`frankenphp_handle_request()` が戻っても動かず、ワーカーのスクリプトが終わるとき (致命的エラーと `exit()` を含む) にまとめて動く。リクエストの処理の中だけで使う変数に入れた `Session` は、処理が終わると閉じる。static 変数などに入れた物は残る。`max_execution_time` を実時間で数えるため、`exec()` の途中で過ぎやすい。そのとき VM は閉じるが、受け取る前の出力のメモリ (最大で `outputLimitBytes` ほど) は、FrankenPHP が終わるまで残る。`timeoutMs` を `max_execution_time` より短くする。FrankenPHP 1.14.3 (PHP 8.3.38) で確認した。worker モードでなければ、リクエストごとに動く。
+- **shutdown 関数かデストラクターが、致命的エラー、例外、`exit()` で終わったとき**。PHP が、残りの shutdown 関数やデストラクターを呼ばずに終わることがある。リクエストが正常に終わった後でも起きる。
 - **終わらない再帰による `memory_limit` の超過**。古い PHP (8.3.14 で確認) は、shutdown 関数を呼ぶメモリも使い切る。
 
 ### イメージ

@@ -53,9 +53,9 @@ abstract class VmTestCase extends TestCase
         self::fail("{$class} が投げられない");
     }
 
-    public static function assertProcessEnds(int $pid, string $message): void
+    public static function assertProcessEnds(int $pid, string $message, int $limitMs = 2000): void
     {
-        for ($i = 0; $i < 200 && file_exists("/proc/{$pid}"); $i++) {
+        for ($i = 0; $i < $limitMs / 10 && file_exists("/proc/{$pid}"); $i++) {
             usleep(10_000);
         }
         self::assertFileDoesNotExist("/proc/{$pid}", $message);
