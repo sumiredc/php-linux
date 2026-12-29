@@ -132,6 +132,18 @@ fn uses_plain_base(word: u32) -> bool {
         || word & 0x3b20_0c00 == 0x3820_0000
 }
 
+/// [`uses_plain_base`] の命令が書く範囲
+fn plain_base(word: u32, registers: &[u64; 32]) -> Effect {
+    Effect::Store {
+        target: Target {
+            address: registers[(word >> 5 & 31) as usize],
+            bytes: 64,
+            write: true,
+        },
+        used: field(word, 5),
+    }
+}
+
 fn effect(pc: u64, word: u32, insn: Option<&Insn>, registers: &[u64; 32]) -> Effect {
     const IC_IVAU: u32 = 0xd50b_7520;
     if word & !31 == IC_IVAU {
@@ -151,19 +163,27 @@ fn effect(pc: u64, word: u32, insn: Option<&Insn>, registers: &[u64; 32]) -> Eff
             op: ExclusiveOp::Load,
             ..
         }) => return Effect::None,
-        Some(Insn::Exclusive { .. } | Insn::Atomic { .. } | Insn::CompareSwap { .. }) | None
-            if uses_plain_base(word) =>
-        {
-            let target = Target {
-                address: registers[(word >> 5 & 31) as usize],
-                bytes: 64,
-                write: true,
-            };
-            let used = field(word, 5);
-            return Effect::Store { target, used };
-        }
+        None if uses_plain_base(word) => return plain_base(word, registers),
         None if is_access(word) => return Effect::Unknown,
-        _ => return Effect::None,
+        None => return Effect::None,
+        Some(Insn::Exclusive { .. } | Insn::Atomic { .. } | Insn::CompareSwap { .. }) => {
+            return plain_base(word, registers);
+        }
+        // 命令を足したときに見落とさないように、書かない物も並べる
+        Some(
+            Insn::Data(_)
+            | Insn::Address { .. }
+            | Insn::Branch { .. }
+            | Insn::BranchIf { .. }
+            | Insn::CompareBranch { .. }
+            | Insn::TestBranch { .. }
+            | Insn::BranchRegister { .. }
+            | Insn::Syscall
+            | Insn::Nop
+            | Insn::ReadSystem { .. }
+            | Insn::WriteSystem { .. }
+            | Insn::ClearExclusive,
+        ) => return Effect::None,
     };
     match insn.and_then(|insn| target(registers, pc, insn)) {
         Some(target) => Effect::Store { target, used },

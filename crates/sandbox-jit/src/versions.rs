@@ -27,6 +27,8 @@ const HEADS: usize = 1 << 12;
 struct Version {
     /// 仮想ページ番号
     page: u64,
+    /// 最後に調べたときの、ページの線形アドレス
+    linear: u64,
     /// 表の同じ場所の、次に古い版。0 はなし
     older: u16,
     /// 変換した命令のビット。他の語が変わっても、ブロックはそのまま使える
@@ -81,7 +83,8 @@ impl Versions {
     }
 
     /// `page` は今 `number` の版を持つ。
-    fn learn(&mut self, state: &mut State, page: u64, number: u16) {
+    fn learn(&mut self, state: &mut State, page: u64, number: u16, linear: u64) {
+        self.versions[usize::from(number) - 1].linear = linear;
         let index = state::epoch_entry(page);
         if state.epochs[index] == 0 {
             self.known.push(index as u32);
@@ -113,7 +116,7 @@ impl Versions {
             left -= 1;
             let content = &self.contents[Self::range(number)];
             if content.as_flattened() == now.as_flattened() {
-                self.learn(state, page, number);
+                self.learn(state, page, number, linear);
                 return Some(number);
             }
             if found.is_none() && version.same_code(content, now) {
@@ -123,7 +126,7 @@ impl Versions {
         let number = found?;
         // 次は、まとめて比べるだけで済む
         self.contents[Self::range(number)].copy_from_slice(now);
-        self.learn(state, page, number);
+        self.learn(state, page, number, linear);
         Some(number)
     }
 
@@ -142,12 +145,13 @@ impl Versions {
         let head = &mut self.heads[Self::head(page)];
         self.versions.push(Version {
             page,
+            linear,
             older: *head,
             covered: [0; PAGE_WORDS / 64],
         });
         let number = self.versions.len() as u16;
         *head = number;
-        self.learn(state, page, number);
+        self.learn(state, page, number, linear);
         Some(number)
     }
 
@@ -155,6 +159,18 @@ impl Versions {
     pub fn words(&self, number: u16, pc: u64) -> Words {
         let start = (pc / 4) as usize % PAGE_WORDS;
         Words::new(&self.contents[Self::range(number)][start..])
+    }
+
+    /// 分かっているページの、`pc` からの命令 ([`Versions::words`] の範囲) が、今のメモリでも写しと同じか。
+    ///
+    /// ページテーブルはたどらない。貼り替えにはフラッシュが伴い、そのときに分からなくなる。
+    pub fn is_current(&self, guest: &Guest, number: u16, pc: u64) -> bool {
+        let start = (pc / 4) as usize % PAGE_WORDS;
+        let range = start..PAGE_WORDS.min(start + MAX_INSNS);
+        let linear = self.versions[usize::from(number) - 1].linear;
+        let old = &self.contents[Self::range(number)][range.clone()];
+        let now = guest.contents(linear);
+        now.is_some_and(|now| now[range].as_flattened() == old.as_flattened())
     }
 
     /// `pc` から `insns` 個の命令を変換した。

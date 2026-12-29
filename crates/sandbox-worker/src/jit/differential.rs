@@ -1096,6 +1096,139 @@ fn links_follow_every_change() {
     });
 }
 
+/// 256 MiB 離れたページと版の欄を分け合い、その間にフラッシュなしで変わっても、別の版のブロックとはつながらない。
+/// つながると、同じページの中の連結に見え、後でフラッシュしても外れない。
+#[test]
+fn pages_sharing_an_entry_do_not_mix_versions() {
+    const FAR: u64 = LOW + (1 << 28);
+    const VALUE: u32 = 0xd280_0000; // movz x0, #0
+    check(|lab| {
+        let value = |value: u32| VALUE | value << 5;
+        for invalidate in [false, true] {
+            lab.compare(&format!("IC IVAU {invalidate}"), |lab, jit| {
+                // 21 は、他に使わないデータのページ
+                lab.put(lab.page(TABLES + 1) + 8 * 130, lab.entry(21, PTE_VALID));
+                lab.put(lab.page(21), lab.entry(CODE + 2, ALL));
+                lab.code(0, 0, &[0xb400_0209, SVC]); // cbz x9, 64 バイト先
+                lab.code(0, 16, &[value(1), SVC]);
+                lab.code(0, 32, &[value(7), SVC]);
+                lab.code(1, 0, &[b(-1024)]);
+                lab.code(1, 8, &[0xd50b_7524, SVC]); // ic ivau, x4
+                lab.code(2, 0, &[SVC]);
+                lab.put(lab.regs(0) + 8 * 9, 0);
+                lab.put(lab.regs(0) + 8 * 4, LOW + 64);
+                lab.flush();
+                let run = |pc, budget| {
+                    lab.set_pc(0, pc);
+                    lab.run(jit, 0, budget)
+                };
+                // 0 番のページの先頭まで、別のページからつなぎ、そこから先はつながない
+                run(LOW + 128, 9);
+                run(LOW + 4096, 2);
+                run(LOW + 4096, 2);
+                run(FAR, 9);
+                // 変換した所も変えて、別の版にする
+                lab.code(0, 16, &[value(2)]);
+                lab.code(0, 32, &[value(8)]);
+                run(LOW + 64, 9);
+                run(LOW + 4096, 9);
+                lab.code(0, 16, &[value(3)]);
+                lab.code(0, 32, &[value(7)]); // 元の版に戻る
+                if invalidate {
+                    run(LOW + 4096 + 32, 9);
+                } else {
+                    lab.flush();
+                }
+                // フラッシュの前の見え方は決まっていないため、後だけを比べる
+                let seen = [LOW + 4096, LOW, LOW + 64].map(|pc| run(pc, 9));
+                assert!(seen.iter().all(|seen| seen.regs[0] == 3), "{jit} {seen:x?}");
+                seen.into()
+            });
+        }
+        lab.finish();
+    });
+}
+
+/// 分かっているページの、動いたことのない所にカーネルが書いたコードは、フラッシュしなくても、書いたとおりに動く。
+/// そこからゲストが別のコードを書き換えても、見落とさない。
+#[test]
+fn code_written_before_its_first_run_is_followed() {
+    const TARGET: u64 = LOW + 2 * 4096;
+    const VALUE: u32 = 0xd280_0000; // movz x0, #0
+    check(|lab| {
+        for old in [0, UNTRANSLATED, NOP, SVC] {
+            for new in [
+                &[UNTRANSLATED, 0xb900_0083, SVC][..], // str w3, [x4]
+                &[0xb900_0083, SVC],
+                &[0x885f_7c8c, 0x880e_7c83, SVC], // ldxr w12, [x4]; stxr w14, w3, [x4]
+                &[VALUE | 9 << 5, SVC],
+            ] {
+                lab.compare(&format!("{old:#x} {new:x?}"), |lab, jit| {
+                    lab.code(0, 0, &[SVC]);
+                    lab.code(0, 32, &[old; 4]);
+                    lab.code(2, 0, &[VALUE | 1 << 5, SVC]);
+                    lab.put(lab.regs(0) + 8 * 4, TARGET);
+                    lab.put(lab.regs(0) + 8 * 3, u64::from(VALUE | 5 << 5));
+                    lab.flush();
+                    let run = |pc| {
+                        lab.set_pc(0, pc);
+                        lab.run(jit, 0, 9)
+                    };
+                    let mut all = vec![run(TARGET), run(LOW)];
+                    lab.code(0, 32, new);
+                    all.extend([LOW + 128, TARGET, LOW, TARGET].map(run));
+                    let expected = if new.len() == 2 && new[0] != 0xb900_0083 {
+                        1
+                    } else {
+                        5
+                    };
+                    assert_eq!(all[5].regs[0], expected, "{jit}");
+                    all
+                });
+            }
+        }
+        lab.finish();
+    });
+}
+
+/// 機械語が途中の 1 命令だけを kwemu に任せるときも、今の命令を見る。前の命令で判断すると、ゲストのストアを見落とす。
+///
+/// 実行済みの所をフラッシュせずに書き換えるため、新旧のどちらが動くかは決まっていない。書いたとおりに動くかだけを見る。
+#[test]
+fn single_steps_follow_the_current_code() {
+    const TARGET: u64 = LOW + 2 * 4096;
+    const VALUE: u32 = 0xd280_0000; // movz x0, #0
+    check(|lab| {
+        lab.reset();
+        lab.code(0, 0, &[0x889f_fc83, SVC]); // stlr w3, [x4]
+        lab.code(2, 0, &[VALUE | 1 << 5, SVC]);
+        lab.map(0, 8, lab.entry(DATA, RW));
+        for (register, value) in [
+            (3, u64::from(VALUE | 5 << 5)),
+            (4, LOW + 8 * 4096),
+            (5, TARGET),
+        ] {
+            lab.put(lab.regs(0) + 8 * register, value);
+        }
+        lab.flush();
+        let run = |pc| {
+            lab.set_pc(0, pc);
+            lab.run(true, 0, 9)
+        };
+        for pc in [LOW, LOW, TARGET, TARGET] {
+            assert_eq!(run(pc).kind, KIND_SYSCALL);
+        }
+        // 揃っていない STLR は、機械語では終えられない
+        lab.code(0, 0, &[0xb900_00a3]); // str w3, [x5]
+        lab.put(lab.regs(0) + 8 * 4, LOW + 8 * 4096 + 1);
+        run(LOW);
+        let written = lab.word(lab.page(CODE + 2)) as u32 >> 5 & 0xffff;
+        assert!(!TRANSLATES || written == 5);
+        assert_eq!(run(TARGET).regs[0], u64::from(written));
+        lab.finish();
+    });
+}
+
 /// どの種類の書き込みも、変換したコードに届けば、古い機械語を残さない。
 #[test]
 fn every_store_replaces_translated_code() {

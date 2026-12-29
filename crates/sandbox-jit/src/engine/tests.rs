@@ -965,3 +965,28 @@ fn unannounced_code_is_not_kept() {
     machine.run(PC0 + 8, 100);
     assert_eq!(machine.x0(), 1);
 }
+
+/// 拒否したブロックは、間接分岐でも見つからない。記録の番地には、次に置いた別のブロックがある。
+#[test]
+fn refused_blocks_are_not_reached_by_branches() {
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    machine.engine.sabotage = Some(|translation| {
+        if translation.insns == 3 {
+            translation.code.push(0);
+        }
+    });
+    machine.code(0, &[NOP, BR]);
+    machine.code(16, &[NOP, NOP, SVC]); // 拒否する
+    machine.code(32, &[movz(9), SVC]); // 直後に置かれる
+    machine.put(REGS + 8, PC0 + 64);
+    for pc in [PC0 + 64, PC0 + 128, PC0 + 64] {
+        machine.run(pc, 9);
+    }
+    machine.put(REGS, 0);
+    for _ in 0..3 {
+        let (actual, stats) = machine.counted(PC0, 9);
+        assert_eq!(actual, end(KIND_SYSCALL, PC0 + 76, 4, 5));
+        assert_eq!((stats.translated, stats.kwemu), (2, 3));
+        assert_eq!(machine.x0(), 0);
+    }
+}

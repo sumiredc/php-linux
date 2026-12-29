@@ -75,6 +75,8 @@ mod linked {
             kwemu_per_round: || common_kwemu(1, 6),
             ..Case::new("rewrite")
         },
+        // カーネルが書いた後の動き方は、機械語の割合では決まらない
+        Case::new("read"),
         Case {
             // 有効な拡張か kwemu の版で値が変わる ID レジスタ 3 つと、FPCR と FPSR の読み書き 14 個
             kwemu_per_round: || common_kwemu(4, 3 + 14),

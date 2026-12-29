@@ -27,6 +27,10 @@ fn stretches_end_where_translated_code_can_run() {
     assert_eq!(count(&[UNTRANSLATED, CBZ, UNTRANSLATED], Untranslated), 1);
     assert_eq!(count(&[UNTRANSLATED, CBZ, UNTRANSLATED], Cold), 2);
     assert_eq!(count(&[NOP, B, UNTRANSLATED], Cold), 2);
+    // 行き先の分からない分岐の後には、別のコードがあるかもしれない
+    for branch in [0xd61f_0020, 0xd63f_0020, 0xd65f_03c0] {
+        assert_eq!(count(&[UNTRANSLATED, branch, UNTRANSLATED], Cold), 2);
+    }
     assert_eq!(count(&[NOP], Untranslated), 1);
     assert_eq!(count(&[UNTRANSLATED; 64], Untranslated), 64);
 }
@@ -121,6 +125,12 @@ fn stores_wait_for_their_addresses() {
         (0x4e08_3c02, STORE, 1),       // mov x2, v0.d[0]
         (0xd538_0602, STORE, 1),       // mrs x2, id_aa64isar0_el1
         (NOP, STORE, 2),
+        // add x2, x2, #16 の後の、stxr、cas、st1、ldadd、ldxr
+        (0x9100_4042, 0x8805_7c41, 1),
+        (0x9100_4042, 0xc8a3_7c41, 1),
+        (0x9100_4042, 0x4c00_2040, 1),
+        (0x9100_4042, 0xb823_0041, 1),
+        (0x9100_4042, 0x885f_7c41, 2),
     ] {
         let mut stores = 0;
         let stretch = stretch(PC, &[first, store], Extent::Cold, &registers(), |_| {

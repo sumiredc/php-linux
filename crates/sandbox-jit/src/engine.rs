@@ -27,8 +27,9 @@
 //! 機械語の領域、記録、版のどれかが一杯になったら、ジャンプキャッシュも含めて全て捨てる。版の番号を使い回すのは、
 //! このときだけ。
 //!
-//! カーネルがフラッシュせずに書いたコードや項目は、フラッシュか IC IVAU まで、見えることも見えないこともある。
-//! kwemu でも決まっておらず (`kw_emu.h`)、JIT の有無で変わりうる。
+//! カーネルがフラッシュせずに書いたコードは、変換した所なら、フラッシュか IC IVAU まで前のまま動きうる。kwemu でも
+//! 決まっておらず (`kw_emu.h`)、JIT の有無で変わりうる。まだ変換していない所は、今のメモリと比べてから動かすため、
+//! 書いたとおりに動く ([`Engine::read`])。
 //!
 //! # 出来事
 //!
@@ -45,6 +46,7 @@ use crate::contract::*;
 use crate::guest::{Guest, Words, untag};
 use crate::insn::Insn;
 use crate::lend::{Extent, stretch, translatable};
+use crate::state;
 use crate::tlb::{Tlb, target};
 use crate::versions::Versions;
 use crate::x86::translate as host;
@@ -227,6 +229,12 @@ impl Engine {
         let Some(linear) = guest.code_page(pc) else {
             return Place::Unreadable;
         };
+        if state.epochs[state::epoch_entry(page)] != 0 {
+            // 別のページが欄を使い、`page` を忘れていた。`page` の前の版のブロックへは、まだ別のページからつながっている。
+            // そこから進むと、これから覚える版のブロックを、同じページの中の連結としてつなぎ、以後は外れない
+            self.area.unlink_far();
+        }
+        let state = self.area.state();
         self.tlb.execute(state, linear);
         match self.versions.recall(state, guest, page, linear) {
             Some(version) => Place::Known(version),
@@ -234,13 +242,21 @@ impl Engine {
         }
     }
 
-    /// `pc` からの命令。`place` は [`Engine::look_up`] の結果
-    fn words(&self, guest: &Guest, pc: u64, place: Place) -> Option<Words> {
-        match place {
-            Place::Known(version) => Some(self.versions.words(version, pc)),
-            Place::New(_) => guest.code(pc),
-            Place::Unreadable => None,
+    /// `pc` のページと、`pc` からの命令。
+    ///
+    /// 分かっているページでも、カーネルは、フラッシュせずに書ける (read(2) など)。kwemu が初めて動かす命令は今のメモリの
+    /// 物なので、写しと違えば、ページを調べ直す。写しのまま進むと、前の内容を変換し、ゲストのストアも見落とす。
+    fn read(&mut self, guest: &Guest, pc: u64) -> (Place, Option<Words>) {
+        let place = self.look_up(guest, pc);
+        let Place::Known(version) = place else {
+            return (place, guest.code(pc));
+        };
+        if self.versions.is_current(guest, version, pc) {
+            return (place, Some(self.versions.words(version, pc)));
         }
+        self.doubt();
+        // 調べ直した版は、今の内容と同じ
+        (self.look_up(guest, pc), guest.code(pc))
     }
 
     /// どのページの内容も、変わったかもしれない。確かめ直すまで、機械語はどのページにも進まない。
@@ -254,8 +270,7 @@ impl Engine {
 
     /// `run.pc` の 1 命令を、kwemu に任せる。
     fn lend_one(&mut self, guest: &Guest, run: &mut Run) -> Next {
-        let place = self.look_up(guest, run.pc);
-        let words = self.words(guest, run.pc, place);
+        let (_, words) = self.read(guest, run.pc);
         self.lend(guest, run, words.as_ref(), Extent::One)
     }
 
@@ -294,8 +309,7 @@ impl Engine {
 
     /// `run.pc` の読み書きのために、TLB を補充する。kwemu に任せるなら false
     fn fill(&mut self, guest: &Guest, run: &Run) -> bool {
-        let place = self.look_up(guest, run.pc);
-        let Some(words) = self.words(guest, run.pc, place) else {
+        let (_, Some(words)) = self.read(guest, run.pc) else {
             return false;
         };
         let state = self.area.state();
@@ -349,9 +363,10 @@ impl Engine {
             if let Code::Whole { .. } = block.code {
                 self.area.state().cache_jump(run.pc, block.address);
             }
-            return self.choose(index, version, run);
+            return self.choose(guest, index, version, run);
         }
-        let Some(words) = self.words(guest, run.pc, place) else {
+        let (place, words) = self.read(guest, run.pc);
+        let Some(words) = words else {
             return Plan::Kwemu(None, Extent::Cold);
         };
         if translatable(words.as_slice()[0]).is_none() {
@@ -375,7 +390,7 @@ impl Engine {
     }
 
     /// 残りが足りれば `index` のブロックを、途中で尽きるなら、1 命令ごとに引く版を選ぶ。
-    fn choose(&mut self, index: u32, version: u16, run: &Run) -> Plan {
+    fn choose(&mut self, guest: &Guest, index: u32, version: u16, run: &Run) -> Plan {
         let Block { code, insns, .. } = *self.blocks.get(index);
         match code {
             Code::Whole { .. } if u64::from(insns) <= run.left => return Plan::Block(index),
@@ -394,7 +409,7 @@ impl Engine {
             | Code::Refused => {}
             Code::Metered => unreachable!("番地では引けない"),
         }
-        Plan::Kwemu(Some(self.versions.words(version, run.pc)), Extent::Cold)
+        Plan::Kwemu(self.read(guest, run.pc).1, Extent::Cold)
     }
 
     /// `run.pc` から始まるブロックを変換して置く。先頭の命令は、変換できること。`words` は `version` の内容。

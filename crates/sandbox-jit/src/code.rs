@@ -691,7 +691,7 @@ mod tests {
     fn far_links_are_undone() {
         for overflow in [false, true] {
             let mut area = CodeArea::new().unwrap();
-            let pcs = [PC + 8, PC + 4096, PC - 4, PC + 4092, PC + (1 << 40)];
+            let pcs = [PC + 4096, PC + 8, PC - 4, PC + 4092, PC + (1 << 40)];
             for pc in pcs {
                 // SAFETY: 動かさない
                 unsafe { area.place_unverified(PC, &linked(pc)) }.unwrap();
@@ -713,15 +713,15 @@ mod tests {
             area.unlink_far();
             assert_eq!(area.state().linked_count, 0);
             let left: Vec<_> = area.links().map(|(_, _, linked)| linked).collect();
-            assert_eq!(left, [true, false, false, true, false], "{overflow}");
+            assert_eq!(left, [false, true, false, true, false], "{overflow}");
             // 捨てた後に同じ番号を使うと、前の種類は残らない
             area.clear();
-            for pc in [PC + 4096, PC + 8] {
+            for pc in [PC + 8, PC + 4096] {
                 // SAFETY: 動かさない
                 unsafe { area.place_unverified(PC, &linked(pc)) }.unwrap();
             }
             let far: Vec<_> = area.links().map(|(_, far, _)| far).collect();
-            assert_eq!(far, [true, false]);
+            assert_eq!(far, [false, true]);
         }
     }
 
