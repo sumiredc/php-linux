@@ -5,9 +5,9 @@
 
 use crate::decode::decode;
 use crate::features::Features;
+use crate::host::translate as host;
 use crate::insn::{Access, AccessOp, AddressMode, Data, DataRegisters, ExclusiveOp, Insn, Reg};
 use crate::tlb::{Target, target};
-use crate::x86::translate as host;
 
 /// CRC32 も LSE も解読せず、kwemu に任せる。有効でない拡張の命令は `KW_EV_ILLEGAL` になるため、有効と仮定しては
 /// ならない。有効な拡張は、kwemu にゲストの ID_AA64ISAR0_EL1 と ID_AA64ISAR1_EL1 を読ませれば分かるが、まだ読んで

@@ -10,7 +10,7 @@
 //! 場所に書き直す。
 //!
 //! 書き込み用の写しの番地は、[`CodeArea`] だけが持つ。[`State`]、連結の表、機械語には書かず、機械語に入るときの
-//! 汎用レジスタにも残さない (XMM は [`host::enter`] の説明にある)。ただし、2 つの写しの距離は推測できるため、安全は
+//! 汎用レジスタにも残さない (残る物は [`host::enter`] の説明にある)。ただし、2 つの写しの距離は推測できるため、安全は
 //! これに頼らない。守るのは、検証器が確かめるメモリアクセスの範囲。
 //!
 //! メモリは、触れた所から使われる。ホストのメモリがそこで尽きると、ゲストの RAM と同じく、プロセスが止められる。
@@ -23,9 +23,9 @@ use std::ptr::{self, NonNull};
 
 use crate::block::{ExitReason, MAX_CODE, MAX_INSNS, Stub, Translation};
 use crate::blocks::Limits;
+use crate::host::stubs::{self as host, Common, FILLER};
+use crate::host::verify::{Reason, Refusal, verify};
 use crate::state::{self, LINKED_ENTRIES, LinkSlot, State};
-use crate::x86::stubs::{self as host, Common};
-use crate::x86::verify::{Reason, Refusal, verify};
 
 const MIB: usize = 1 << 20;
 
@@ -52,13 +52,17 @@ const _: () = assert!(TABLE_BYTES + Limits::DEFAULT.bytes() + 2 * MIB <= DATA_BY
 /// ブロックの先頭を揃える大きさ
 const ALIGN: usize = 16;
 
-/// ブロックの間を埋める INT3
-const BREAKPOINT: u8 = 0xcc;
-
 /// 使う大きさ。終わりの分岐の直後への投機実行が、次に置くブロックや、捨てたブロックの残りへ進まないように、必ず
-/// 1 バイト以上の INT3 で区切る
+/// 1 つ以上の [`FILLER`] (実行すると止まる命令) で区切る
 fn footprint(code: &[u8]) -> usize {
-    (code.len() + 1).next_multiple_of(ALIGN)
+    (code.len() + FILLER.len()).next_multiple_of(ALIGN)
+}
+
+/// [`footprint`] まで [`FILLER`] で埋める。
+fn pad(code: &mut Vec<u8>) {
+    let end = footprint(code);
+    // 先頭は ALIGN に揃うため、命令の境目も合う
+    code.extend((code.len()..end).map(|at| FILLER[at % FILLER.len()]));
 }
 
 /// `at` に 4 バイトを書く。範囲の外なら、何もせずに false を返す
@@ -134,7 +138,7 @@ impl CodeArea {
             fresh: false,
         };
         let mut common = area.common.code.clone();
-        common.resize(footprint(&common), BREAKPOINT);
+        pad(&mut common);
         area.write(0, &common);
         area.clear();
         let quiet = 0;
@@ -218,10 +222,9 @@ impl CodeArea {
         let next = start + footprint(&translation.code);
         let mut code = translation.code;
         for stub in &translation.stubs {
-            // 領域は 2 GiB より小さく、必ず届く
-            let target = self.common.offset(stub.stub) as i32;
-            let relative = target - (start + stub.at + 4) as i32;
-            let written = put(&mut code, stub.at, relative as u32);
+            let target = self.common.offset(stub.stub) as i64;
+            let offset = target - (start + stub.at) as i64;
+            let written = host::aim_stub(&mut code, stub.at, offset);
             debug_assert!(written, "検証器が、範囲の外の StubRef を通した");
         }
         let unlinked = self.address(self.common.offset(Stub::Unlinked));
@@ -239,7 +242,7 @@ impl CodeArea {
                 self.far[index] |= bit;
             }
         }
-        code.resize(next - start, BREAKPOINT);
+        pad(&mut code);
         self.write(start, &code);
         (self.used, self.links_used) = (next, links.end as usize);
         Placed {
@@ -382,6 +385,8 @@ impl CodeArea {
         unsafe {
             let target = self.writable.base.as_ptr().add(offset);
             ptr::copy_nonoverlapping(code.as_ptr(), target, code.len());
+            let executable = self.executable.base.as_ptr().add(offset);
+            host::publish(target, executable, code.len());
         }
     }
 }
@@ -447,12 +452,9 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     use super::*;
-    use crate::block::{LinkRef, StubRef};
-    use crate::x86::asm::Assembler;
-    use crate::x86::registers::{ARGUMENT, BUDGET, STATE};
-    use crate::x86::{AluOp, Cond, Inst, Mem, Scale, Width};
+    use crate::block::LinkRef;
 
-    /// 共通コードのテスト (`x86/stubs/tests.rs`) も使う
+    /// 共通コードのテスト (`stubs/tests.rs`) も使う
     impl CodeArea {
         pub fn entry(&self) -> u64 {
             self.address(self.common.entry)
@@ -475,6 +477,11 @@ mod tests {
                 let far = self.far[slot / 64] >> (slot % 64) & 1 == 1;
                 (link, far, link.code != unlinked)
             })
+        }
+
+        /// 機械語を、残りが `left` バイトになるまで使ったことにする。
+        pub fn fill(&mut self, left: usize) {
+            self.used = CODE_BYTES - left;
         }
 
         /// 次に使う連結の番号を進める。
@@ -625,8 +632,20 @@ mod tests {
         }
     }
 
-    /// 1 命令を課金し、`pc` へ連結で進むブロック
+    /// 1 命令を課金し、`pc` へ進むブロック。連結はまだない (#63)
+    #[cfg(target_arch = "aarch64")]
     fn linked(pc: u64) -> Translation {
+        host::jump_to(pc)
+    }
+
+    /// 1 命令を課金し、`pc` へ連結で進むブロック
+    #[cfg(target_arch = "x86_64")]
+    fn linked(pc: u64) -> Translation {
+        use crate::block::StubRef;
+        use crate::x86::asm::Assembler;
+        use crate::x86::registers::{ARGUMENT, BUDGET, STATE};
+        use crate::x86::{AluOp, Cond, Inst, Mem, Scale, Width};
+
         let mut asm = Assembler::default();
         asm.emit(Inst::AluImmediate {
             width: Width::W64,
@@ -664,15 +683,18 @@ mod tests {
         }
     }
 
-    /// 検証器を通って置いたブロックが、連結の表を通って、書いた pc へ進む。
+    /// 検証器を通って置いたブロックが、書いた pc へ進む。x86_64 では、連結の表を通る。
     #[test]
     fn a_verified_block_runs() {
         let mut area = CodeArea::new().unwrap();
         let word = 0_u32;
         area.state().interrupt_word = &raw const word as u64;
         for (number, pc) in [PC + 8, PC + 16].into_iter().enumerate() {
-            let placed = area.place(PC, &linked(pc), false).unwrap();
-            assert_eq!(placed.links, number as u32..number as u32 + 1);
+            let block = linked(pc);
+            let placed = area.place(PC, &block, false).unwrap();
+            let links = block.links.len() as u32;
+            let first = number as u32 * links;
+            assert_eq!(placed.links, first..first + links);
             // SAFETY: 確かめたブロックで、割り込みのワードは読める
             let left = unsafe { area.run(placed.code, 10) };
             let state = area.state();
@@ -688,6 +710,7 @@ mod tests {
 
     /// 外すのは、控えてある別のページへの連結だけ。控えきれなければ、全てを調べる。
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn far_links_are_undone() {
         for overflow in [false, true] {
             let mut area = CodeArea::new().unwrap();
@@ -744,8 +767,9 @@ mod tests {
         // 書き込む場所の嘘。範囲の外でも panic しない
         let good = linked(PC + 8);
         let end = good.code.len();
+        let link = good.links.first();
         for at in (0..end + 8).chain([usize::MAX - 4, usize::MAX - 3, usize::MAX]) {
-            if at != good.links[0].at {
+            if link.is_some_and(|link| at != link.at) {
                 let reason = refused(&|t| t.links[0].at = at);
                 assert!(at < end - 3 || reason == Reason::LinkRef, "{at}");
             }
@@ -754,24 +778,25 @@ mod tests {
             }
         }
         // 2 つが重なり、後の番号が前の番号を壊す
-        for distance in 0..4 {
-            refused(&|t| {
-                let LinkRef { at, pc } = t.links[0];
-                t.links.push(LinkRef {
-                    at: at + distance,
-                    pc,
+        if let Some(LinkRef { at, pc }) = link.copied() {
+            for distance in 0..4 {
+                refused(&|t| {
+                    t.links.push(LinkRef {
+                        at: at + distance,
+                        pc,
+                    });
                 });
-            });
+            }
         }
         assert_eq!(refused(&|t| t.metered = true), Reason::Shape);
         assert_eq!(refused(&|t| t.insns = 2), Reason::Charge);
         // 空の領域にも入らない物は、「一杯」ではない
         assert_eq!(
-            refused(&|t| t.code.resize(CODE_BYTES + 1, BREAKPOINT)),
+            refused(&|t| t.code.resize(CODE_BYTES + 1, FILLER[0])),
             Reason::Shape
         );
         assert_eq!(
-            refused(&|t| t.links = vec![t.links[0]; LINKS + 1]),
+            refused(&|t| t.links = vec![LinkRef { at: 0, pc: PC }; LINKS + 1]),
             Reason::LinkRef
         );
     }
@@ -779,11 +804,16 @@ mod tests {
     #[test]
     fn a_full_area_is_not_a_refusal() {
         let mut area = CodeArea::new().unwrap();
-        area.skip_links(LINKS);
-        let placed = area.place(PC, &linked(PC + 8), false);
-        assert_eq!(placed, Err(Unplaced::Full));
-        area.clear();
-        assert!(area.place(PC, &linked(PC + 8), false).is_ok());
+        let block = linked(PC + 8);
+        let fill: [fn(&mut CodeArea); 2] = [|area| area.fill(ALIGN), |area| area.skip_links(LINKS)];
+        let kinds = if block.links.is_empty() { 1 } else { 2 };
+        for fill in &fill[..kinds] {
+            fill(&mut area);
+            let placed = area.place(PC, &block, false);
+            assert_eq!(placed, Err(Unplaced::Full));
+            area.clear();
+            assert!(area.place(PC, &block, false).is_ok());
+        }
     }
 
     /// 終わりの分岐の直後への投機実行は、隣のブロックにも、捨てたブロックの残りにも進まない。
@@ -802,8 +832,8 @@ mod tests {
             unsafe { area.executable.base.as_ptr().add(at).read() }
         };
         area.clear();
-        assert_eq!(byte(&area, area.used - 1), BREAKPOINT);
-        for len in 1..=2 * ALIGN {
+        assert_eq!(Some(&byte(&area, area.used - 1)), FILLER.last());
+        for len in (1..=2 * ALIGN).filter(|len| len.is_multiple_of(FILLER.len())) {
             let start = area.used;
             let mut block = filler(len, 0);
             block.code.fill(0xc3);
@@ -812,7 +842,7 @@ mod tests {
             assert!(placed.code >= old.code);
             assert_eq!(byte(&area, start + len - 1), 0xc3);
             for at in start + len..area.used {
-                assert_eq!(byte(&area, at), BREAKPOINT);
+                assert_eq!(byte(&area, at), FILLER[at % FILLER.len()]);
             }
             assert!(start + len < area.used);
         }

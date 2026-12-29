@@ -9,13 +9,16 @@ use std::time::Duration;
 use std::{io, process, thread};
 
 use super::*;
-use crate::block::{Site, Stub, StubRef};
 use crate::guest::Permission;
 use crate::lend::decoded;
 use crate::state;
-use crate::x86::asm::Assembler;
-use crate::x86::registers::{ARGUMENT, BUDGET as BUDGET_REGISTER};
-use crate::x86::{AluOp, Cond, Inst, Width};
+
+/// 途中で戻るブロックを、x86_64 の機械語で書く。aarch64 の検証器は、[`Stub::Miss`] と [`Stub::Step`] をまだ通さない (#63)
+#[cfg(target_arch = "x86_64")]
+mod leaving;
+
+/// 直接の分岐を、連結の表でつなぐか。aarch64 では、まだジャンプキャッシュだけを使う (#63)
+const LINKS_BLOCKS: bool = cfg!(target_arch = "x86_64");
 
 const NOP: u32 = 0xd503_201f;
 const SVC: u32 = 0xd400_0001;
@@ -338,7 +341,12 @@ fn a_full_code_area_starts_over() {
     machine.code(0, &[NOP, NOP, b(-2)]);
     let empty = machine.engine.area.next();
     machine.run(PC0, 6);
-    machine.engine.area.skip_links(crate::code::LINKS - 1);
+    // aarch64 のブロックは、まだ連結を使わない
+    if LINKS_BLOCKS {
+        machine.engine.area.skip_links(crate::code::LINKS - 1);
+    } else {
+        machine.engine.area.fill(64);
+    }
     // 1 命令ごとに引く版が入らない所と、新しいブロックが入らない所
     machine.rewrite(0, &[NOP, NOP, b(2)]);
     machine.rewrite(4, &[SVC]);
@@ -383,84 +391,14 @@ fn refused_blocks_run_in_kwemu() {
     }
 }
 
-/// 全て課金した後、`insn` 番目の命令から `stub` で戻るブロック
-fn leaving(insns: usize, metered: bool, insn: usize, stub: Stub) -> Translation {
-    let mut asm = Assembler::default();
-    let mut sites = Vec::new();
-    let mut budget = Vec::new();
-    let charges = if metered { insn + 1 } else { 1 };
-    for number in 0..charges {
-        if metered {
-            let at = asm.position();
-            sites.push(Site { at, insn: number });
-        }
-        budget.push((asm.position(), 0));
-        asm.emit(Inst::AluImmediate {
-            width: Width::W64,
-            op: AluOp::Sub,
-            dst: BUDGET_REGISTER,
-            imm: if metered { 1 } else { insns as i32 },
-        });
-        budget[number].1 = asm.jump_if(Cond::Sign);
-    }
-    let mut stubs = Vec::new();
-    let mut leave = |asm: &mut Assembler, start, stub| {
-        let address = asm.code_address(ARGUMENT);
-        asm.patch(address, start);
-        let at = asm.jump();
-        stubs.push(StubRef { at, stub });
-    };
-    let site = asm.position();
-    sites.push(Site { at: site, insn });
-    leave(&mut asm, site, stub);
-    for (start, jump) in budget {
-        asm.patch(jump, asm.position());
-        leave(&mut asm, start, Stub::Budget);
-    }
-    Translation {
-        code: asm.finish(),
-        insns,
-        metered,
-        stubs,
-        sites,
-        links: Vec::new(),
-    }
-}
-
-/// 途中で戻るブロックは、終えた命令だけを数え、その命令を kwemu が進める。1 つも進まずに戻る物ばかりでも、
-/// 命令数の上限で止まる。
-#[test]
-fn blocks_that_leave_early_still_progress() {
-    for (insn, stub) in [
-        (0, Stub::Miss),
-        (0, Stub::Step),
-        (1, Stub::Miss),
-        (2, Stub::Step),
-    ] {
-        let mut machine = Machine::new(1, Limits::DEFAULT);
-        machine.engine.sabotage = Some(match (insn, stub) {
-            (0, Stub::Miss) => |t| *t = leaving(t.insns, t.metered, 0, Stub::Miss),
-            (0, _) => |t| *t = leaving(t.insns, t.metered, 0, Stub::Step),
-            (1, _) => |t| *t = leaving(t.insns, t.metered, 1.min(t.insns - 1), Stub::Miss),
-            _ => |t| *t = leaving(t.insns, t.metered, 2.min(t.insns - 1), Stub::Step),
-        });
-        machine.code(0, &[NOP, NOP, NOP, b(-3)]);
-        for budget in 1..50 {
-            let expected = end(KIND_BUDGET, PC0 + 4 * (budget % 4), 0, budget);
-            let (actual, stats) = machine.counted(PC0, budget);
-            assert_eq!(actual, expected, "{insn} {stub:?}");
-            assert_eq!(stats.refused, 0);
-            assert_eq!(stats.kwemu > 0, budget > insn);
-        }
-    }
-}
-
 /// LDR X6, [X8] と STR X6, [X8]
 const LOAD: u32 = 0xf940_0106;
 const STORE: u32 = 0xf900_0106;
 
-/// 読み書きも機械語だけで動く。補充できない番地では、その命令だけを kwemu に任せる。
+/// 読み書きも機械語だけで動く。補充できない番地では、その命令だけを kwemu に任せる。aarch64 では、まだ全て kwemu に
+/// 任せる (#63)
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn accesses_run_as_machine_code() {
     let mut machine = Machine::new(2, Limits::DEFAULT);
     let entry = (PAGES + 4096) >> 12 << 10 | LEAF | PTE_WRITE | PTE_DIRTY;
@@ -499,22 +437,10 @@ fn accesses_run_as_machine_code() {
     assert_eq!(machine.stats.get().refused, 0);
 }
 
-/// 補充しても外れ続けるブロックは、同じ所を繰り返さず、1 命令ずつ進む。
-#[test]
-fn repeated_misses_still_progress() {
-    let mut machine = Machine::new(1, Limits::DEFAULT);
-    machine.engine.sabotage = Some(|t| *t = leaving(t.insns, t.metered, 0, Stub::Miss));
-    machine.code(0, &[LOAD, LOAD, LOAD, b(-3)]);
-    machine.put(REGS + 8 * 8, PC0);
-    let (actual, stats) = ends(|| machine.counted(PC0, 50));
-    assert_eq!(actual, end(KIND_BUDGET, PC0 + 4 * (50 % 4), 0, 50));
-    assert_eq!((stats.translated, stats.kwemu, stats.refused), (0, 50, 0));
-}
-
 /// 側出口は、飛ばした命令を数えない。
 #[test]
 fn side_exits_count_only_retired_instructions() {
-    use crate::x86::translate::tests::with_side_exit;
+    use crate::host::translate::tests::with_side_exit;
     for (x0, whole, pc) in [(0, 6, 6), (1, 4, 6)] {
         let mut machine = Machine::new(1, Limits::DEFAULT);
         // 2 番目から 4 番目へ飛ぶ。kwemu の代わりは飛ばないため、機械語だけを見る
@@ -735,8 +661,9 @@ fn chained_blocks_do_not_return() {
     }
     // 直接の分岐は 3 か所。間接の分岐は、連結の表を使わない
     let linked = machine.engine.area.links().filter(|link| link.2);
-    assert_eq!(linked.count(), 3);
-    assert_eq!(machine.stats.get().linked, 3);
+    let expected = if LINKS_BLOCKS { 3 } else { 0 };
+    assert_eq!(linked.count(), expected as usize);
+    assert_eq!(machine.stats.get().linked, expected);
 }
 
 /// つないだ輪も、命令数がどこで尽きても、その命令で止まる。
@@ -934,7 +861,7 @@ fn random_changes_match_a_model() {
         }
         let stats = machine.stats.get();
         assert_eq!((stats.kwemu, stats.refused), (0, 0));
-        assert!(stats.linked > 300, "{stats:?}");
+        assert!(stats.linked > 300 || !LINKS_BLOCKS, "{stats:?}");
         assert_eq!(resets > 10, limits.versions < 100, "{resets}");
     }
 }

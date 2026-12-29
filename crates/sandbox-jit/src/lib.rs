@@ -3,39 +3,37 @@
 //! カーネルとはワーカー (`sandbox-worker`) がつなぐ。変換できる命令は機械語で、他は元の `kw_run` (kwemu) で動かす
 //! (`engine.rs`)。
 //!
-//! 機械語を動かせるのは、x86_64 の Linux だけ。aarch64 では何も確保せず、全て kwemu に任せる。対応を足すときは、
-//! `code.rs` が使う共通コードと出入口 (`x86/stubs.rs`)、検証器 (`x86/verify.rs`)、`engine.rs` が使う変換器
-//! (`x86/translate.rs`) に当たる物を CPU ごとに選ぶ。
+//! 機械語を動かせるのは、x86_64 と aarch64 の Linux。CPU ごとの物は、[`x86`] と [`arm64`] にある。同じ形の `stubs`
+//! (共通コードと出入口)、`translate` (変換器)、`verify` (検証器) を持ち、他の所は [`host`] を通して使う。どちらも
+//! 両方の CPU でコンパイルし、機械語を動かさないテストは両方で動かす。
 
 #![expect(
     dead_code,
     reason = "解読器、符号化、検証器には、変換器がまだ使わない物がある"
 )]
 
+mod arm64;
 mod block;
-#[cfg(target_arch = "x86_64")]
 mod blocks;
-#[cfg(target_arch = "x86_64")]
 mod code;
 pub mod contract;
 mod decode;
-#[cfg(target_arch = "x86_64")]
 mod engine;
 mod features;
 mod guest;
 mod insn;
-#[cfg(target_arch = "x86_64")]
 mod lend;
 mod state;
-#[cfg(target_arch = "x86_64")]
 mod tlb;
-#[cfg(target_arch = "x86_64")]
 mod versions;
 mod x86;
 
-use std::cell::Cell;
+#[cfg(target_arch = "aarch64")]
+use arm64 as host;
 #[cfg(target_arch = "x86_64")]
-use std::cell::RefCell;
+use x86 as host;
+
+use std::cell::{Cell, RefCell};
 use std::io;
 
 pub use guest::Guest;
@@ -45,21 +43,14 @@ pub struct Jit {
     settings: Settings,
     stats: Cell<Stats>,
     /// kwemu を呼ぶ間は借りない ([`Jit::run`])
-    #[cfg(target_arch = "x86_64")]
     engine: RefCell<engine::Engine>,
 }
 
 /// JIT を使う VM の RSS とアドレス空間が、使わない VM より増える量の上限 (バイト)
-#[cfg(target_arch = "x86_64")]
 pub const MEMORY_BYTES: usize = code::MEMORY_BYTES;
-#[cfg(not(target_arch = "x86_64"))]
-pub const MEMORY_BYTES: usize = 0;
 
 /// [`MEMORY_BYTES`] のうち、非共有で書き込める量 (`RLIMIT_DATA` に数えられる)
-#[cfg(target_arch = "x86_64")]
 pub const DATA_BYTES: usize = code::DATA_BYTES;
-#[cfg(not(target_arch = "x86_64"))]
-pub const DATA_BYTES: usize = 0;
 
 /// 変換した結果のうち、使えなくなった物
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +109,6 @@ impl Jit {
         Ok(Self {
             settings,
             stats: Cell::default(),
-            #[cfg(target_arch = "x86_64")]
             engine: RefCell::new(engine::Engine::new(settings, blocks::Limits::DEFAULT)?),
         })
     }
@@ -129,7 +119,6 @@ impl Jit {
     ///
     /// `interrupt_word` は読めること。読めなければ、機械語の中でアクセス違反になる。
     #[doc(hidden)]
-    #[cfg(target_arch = "x86_64")]
     pub unsafe fn probe(&self, interrupt_word: *const u32, pc: u64) -> bool {
         // SAFETY: 呼び出し側の条件による
         unsafe { self.engine.borrow_mut().area.probe(interrupt_word, pc) }
@@ -151,7 +140,6 @@ impl Jit {
     ///
     /// `guest` のメモリは、`kwemu` が使う物と同じで、[`Guest::new`] の条件を満たすこと。
     pub unsafe fn run(&self, guest: &Guest, kwemu: impl Fn() -> u32) -> u32 {
-        #[cfg(target_arch = "x86_64")]
         if self.settings != Settings::NEVER
             && let Some(mut run) = engine::Run::begin(guest, &self.stats)
         {
@@ -173,7 +161,6 @@ impl Jit {
 
     /// 全て `kwemu` に任せ、命令の数だけを数える。条件は [`Jit::run`] と同じ。
     pub fn pass(&self, guest: &Guest, kwemu: impl Fn() -> u32) -> u32 {
-        #[cfg(target_arch = "x86_64")]
         self.engine.borrow_mut().lose_track();
         let before = guest.icount();
         let kind = kwemu();
@@ -188,9 +175,6 @@ impl Jit {
     ///
     /// 機械語は残るが、次に使う前に、今のページテーブルとコードに照らし直す (`engine.rs`)。
     pub fn flush(&self, flush: Flush) {
-        #[cfg(target_arch = "x86_64")]
         self.engine.borrow_mut().flush(flush);
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = flush;
     }
 }

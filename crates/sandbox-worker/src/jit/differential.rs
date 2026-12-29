@@ -308,7 +308,7 @@ fn events_match_kwemu() {
                 }
             }
         }
-        assert!(!TRANSLATES || lab.stats().translated > 10_000);
+        assert!(lab.stats().translated > 10_000);
         lab.finish();
     });
 }
@@ -340,15 +340,16 @@ fn an_interrupt_stops_an_endless_loop() {
             assert_eq!(seen.kind, INTERRUPTED, "{program:x?}");
             assert!(start.elapsed() < Duration::from_secs(10));
             assert_eq!(u64::MAX - seen.cpu[0], seen.cpu[1] - 1000);
-            assert!(!TRANSLATES || lab.stats().kwemu == before.kwemu);
+            assert_eq!(lab.stats().kwemu, before.kwemu);
         }
         lab.put(lab.irq, 0);
         lab.finish();
     });
 }
 
-/// 変換できるホストか。できなければ全て kwemu で動くため、機械語で動いたことは確かめない。結果は同じに比べる。
-const TRANSLATES: bool = cfg!(target_arch = "x86_64");
+/// 読み書きも変換し、ブロックをつなぐホストか。どちらもしなければ、それらが機械語で動いたことは確かめない。
+/// 結果は同じに比べる。
+const MEMORY_AND_LINKS: bool = cfg!(target_arch = "x86_64");
 
 const ROUNDS: u64 = if cfg!(debug_assertions) { 2000 } else { 20_000 };
 
@@ -378,7 +379,7 @@ fn random_kernels_and_guests(lab: &Lab) {
         });
     }
     println!("機械語の命令 {translated}、出来事 {:?}", kinds.get());
-    assert!(!TRANSLATES || translated > 20 * ROUNDS);
+    assert!(translated > 20 * ROUNDS);
     assert!(kinds.get().iter().all(|count| *count > 100));
     lab.finish();
 }
@@ -583,11 +584,9 @@ fn every_translated_form_matches_kwemu() {
         let stats = lab.stats();
         println!("{runs} 回、{stats:?}、出来事 {kinds:?}");
         assert_eq!(stats.refused, 0);
-        if TRANSLATES {
-            assert!(stats.translated - before.translated > runs);
-            // フォールトなどを作るだけで、kwemu は 1 命令も進めない
-            assert_eq!(stats.kwemu, before.kwemu);
-        }
+        assert!(stats.translated - before.translated > runs);
+        // フォールトなどを作るだけで、kwemu は 1 命令も進めない
+        assert_eq!(stats.kwemu, before.kwemu);
         lab.finish();
     });
 }
@@ -795,7 +794,11 @@ fn every_memory_form_matches_kwemu() {
                 let crosses = first % 4096 + word.bytes > 4096;
                 let code = word.store && target < LOW + 8 * 4096;
                 let kwemu = after.kwemu - stats.kwemu;
-                assert!(!TRANSLATES || kwemu == 0 || crosses || code, "{}", name());
+                assert!(
+                    !MEMORY_AND_LINKS || kwemu == 0 || crosses || code,
+                    "{}",
+                    name()
+                );
                 native += u64::from(kwemu == 0 && seen.kind == KIND_SYSCALL);
                 faults += u64::from(seen.kind == KIND_FAULT);
                 runs += 1;
@@ -807,7 +810,7 @@ fn every_memory_form_matches_kwemu() {
         );
         assert_eq!(lab.stats().refused, 0);
         assert!(faults > runs / 10);
-        assert!(!TRANSLATES || native > runs / 3);
+        assert!(!MEMORY_AND_LINKS || native > runs / 3);
         lab.finish();
     });
 }
@@ -916,7 +919,7 @@ fn rewritten_code_matches_kwemu() {
                 all
             });
         }
-        assert!(!TRANSLATES || lab.stats().translated > 10_000);
+        assert!(lab.stats().translated > 10_000);
         lab.finish();
     });
 }
@@ -1066,7 +1069,7 @@ fn links_follow_every_change() {
                                 let ran = seen.kind == KIND_SYSCALL && seen.regs[0] == value;
                                 assert!(ran || seen.kind == KIND_FAULT, "{names:?}: {seen:x?}");
                             }
-                            if jit && TRANSLATES && seen.kind == KIND_SYSCALL && round == 2 {
+                            if jit && MEMORY_AND_LINKS && seen.kind == KIND_SYSCALL && round == 2 {
                                 // 別のページまで、1 度入るだけで進む
                                 assert_eq!(after.entered - before.entered, 1, "{names:?}");
                                 assert_eq!(after.kwemu, before.kwemu);
@@ -1089,9 +1092,9 @@ fn links_follow_every_change() {
                 }
                 all
             });
-            assert!(!TRANSLATES || entered.get() >= 2, "{names:?}");
+            assert!(!MEMORY_AND_LINKS || entered.get() >= 2, "{names:?}");
         }
-        assert!(!TRANSLATES || lab.stats().linked > 500);
+        assert!(!MEMORY_AND_LINKS || lab.stats().linked > 500);
         lab.finish();
     });
 }
@@ -1264,7 +1267,7 @@ fn single_steps_follow_the_current_code() {
         lab.put(lab.regs(0) + 8 * 4, LOW + 8 * 4096 + 1);
         run(LOW);
         let written = lab.word(lab.page(CODE + 2)) as u32 >> 5 & 0xffff;
-        assert!(!TRANSLATES || written == 5);
+        assert!(!MEMORY_AND_LINKS || written == 5);
         assert_eq!(run(TARGET).regs[0], u64::from(written));
         lab.finish();
     });
@@ -1347,7 +1350,7 @@ fn every_store_replaces_translated_code() {
                     });
                 }
             }
-            assert!(!TRANSLATES || lab.stats().linked > 40);
+            assert!(!MEMORY_AND_LINKS || lab.stats().linked > 40);
             lab.finish();
         });
         assert_eq!(exit, Exit::Halt(Halt::Halt));
@@ -1428,7 +1431,7 @@ fn stores_from_unreadable_pages_replace_translated_code() {
                 all
             });
         }
-        assert!(!TRANSLATES || lab.stats().linked > 0);
+        assert!(!MEMORY_AND_LINKS || lab.stats().linked > 0);
         lab.finish();
     });
 }
@@ -1601,7 +1604,7 @@ fn sequences_of_accesses_match_kwemu() {
         }
         println!("機械語の命令 {native}、{:?}", lab.stats());
         assert_eq!(lab.stats().refused, 0);
-        assert!(!TRANSLATES || native > MEMORY_ROUNDS * 256 * 8);
+        assert!(!MEMORY_AND_LINKS || native > MEMORY_ROUNDS * 256 * 8);
         lab.finish();
     });
 }
