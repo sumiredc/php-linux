@@ -459,7 +459,6 @@ fn side_exits_count_only_retired_instructions() {
     }
 }
 
-/// カーネルのタスクは、ホスト関数のために 64 KiB のスタックを残す。変換と検証は、そこに収まる。
 /// レジスタと NZCV と TPIDR は、2 つのタスクで混ざらず、機械語の書いた値が `kw_regs` に戻る。
 #[test]
 fn state_of_each_task_is_kept() {
@@ -503,6 +502,7 @@ fn state_of_each_task_is_kept() {
     }
 }
 
+/// カーネルのタスクは、ホスト関数のために 64 KiB のスタックを残す。変換と検証は、そこに収まる。
 #[test]
 fn translating_fits_in_a_small_stack() {
     let small = thread::Builder::new().stack_size(STACK);

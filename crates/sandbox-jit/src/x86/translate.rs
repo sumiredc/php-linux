@@ -34,7 +34,7 @@ pub use flags::{pack_flags, unpack_flags};
 pub fn supports(insn: &Insn) -> bool {
     match insn {
         Insn::Data(data) => match data {
-            // カーネルが有効にしたかを知る手段がなく、解読の時点でも通していない (`crate::engine` の FEATURES)
+            // 有効な拡張をまだ調べていないため、解読の時点でも通していない (`crate::engine` の FEATURES)
             Data::Crc32 { .. } => false,
             _ => true,
         },

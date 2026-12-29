@@ -10,6 +10,8 @@ images/fetch.sh
 # PHP のイメージと Composer の取得は待つだけなので、他の検査の裏で済ませる
 ci/php-docker.sh --vm composer install --no-interaction --no-progress &
 prepare=$!
+# 途中で失敗しても、裏のコンテナを残さない。終了コードは変えない
+trap 'wait' EXIT
 ci/worker.sh
 ci/ffi.sh
 wait "$prepare"
