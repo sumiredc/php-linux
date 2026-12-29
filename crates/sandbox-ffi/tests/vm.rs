@@ -593,35 +593,35 @@ fn respawned_processes_are_limited_too() {
     assert_eq!(children(), Vec::<i32>::new());
 }
 
-/// 期限を待たずに終わる。
+/// 64 MiB の VM で `script` を動かす。
+fn exhaust(script: &str, jit: bool) -> (Session, Outcome) {
+    let session = open_with(&json!({"memory_limit_mb": 64, "jit": jit}));
+    let request = json!({"command": ["sh", "-c", script]});
+    let start = Instant::now();
+    let (outcome, peak) = exec_measured(&session, &request);
+    eprintln!("{:?}、RSS {peak} MiB: {}", start.elapsed(), outcome.meta);
+    assert_rss(peak, 64, jit);
+    (session, outcome)
+}
+
+/// 大きなプロセスだけが止められ、期限を待たずに終わる。VM は使い続けられる。
 #[test]
 #[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
-fn running_out_of_memory_does_not_hang() {
-    let install = Install::real();
-    let library = install.load();
-    let exec = |script: &str, jit: bool| {
-        let session = library
-            .open(&json!({"memory_limit_mb": 64, "jit": jit}))
-            .ok()
-            .unwrap();
-        let request = json!({"command": ["sh", "-c", script]});
-        let start = Instant::now();
-        let (outcome, peak) = exec_measured(&session, &request);
-        eprintln!("{:?}、RSS {peak} MiB: {}", start.elapsed(), outcome.meta);
-        assert_rss(peak, 64, jit);
-        (session, outcome)
-    };
-    // 大きなプロセスだけが止められ、VM は使い続けられる
-    let (session, outcome) = exec("exec tail /dev/zero", true);
+fn a_process_that_uses_all_memory_is_killed() {
+    let (session, outcome) = exhaust("exec tail /dev/zero", true);
     assert_eq!(outcome.status(), "signaled", "{}", outcome.meta);
     assert_eq!(outcome.meta["signal"], 9);
     assert_eq!(outcome.meta["session_alive"], true);
     round_trip(&session, "/work/f", b"after");
-    drop(session);
-    // ファイルで埋めると、止めても空かない
+}
+
+/// ファイルで埋めると、止めても空かない。これも期限を待たない。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn memory_filled_with_files_ends_the_vm() {
     let fill =
         "for d in /tmp /work /dev/shm; do dd if=/dev/zero of=$d/f bs=64k; done; tail /dev/zero";
-    let (_session, outcome) = exec(fill, false);
+    let (_session, outcome) = exhaust(fill, false);
     outcome.assert_dead("engine_error", "");
     assert_eq!(children(), Vec::<i32>::new());
 }

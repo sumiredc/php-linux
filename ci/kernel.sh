@@ -7,6 +7,10 @@ cd "$(dirname "$0")/.."
 kernel/check.sh
 kernel/test.sh
 images/fetch.sh
+# PHP のイメージと Composer の取得は待つだけなので、他の検査の裏で済ませる
+ci/php-docker.sh --vm composer install --no-interaction --no-progress &
+prepare=$!
 ci/worker.sh
 ci/ffi.sh
+wait "$prepare"
 ci/php-docker.sh --vm

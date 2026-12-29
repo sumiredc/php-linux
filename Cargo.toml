@@ -9,3 +9,7 @@ edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/sumiredc/php-linux"
 publish = false
+
+# 変換と検証は、最適化しないと 7 倍ほど遅く、テストの大半の時間になる。検査 (桁あふれなど) は残る
+[profile.dev.package.sandbox-jit]
+opt-level = 1
