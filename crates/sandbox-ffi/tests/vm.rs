@@ -114,12 +114,12 @@ fn a_worker_killed_during_a_command_is_an_engine_error() {
 #[test]
 #[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
 fn a_worker_that_breaks_out_is_killed_by_seccomp() {
-    for name in ["php-linux-worke", "control"] {
+    for name in ["php-linux-worke", "control", "deadline"] {
         let session = open();
         let worker = only_child();
         let tasks = fs::read_dir(format!("/proc/{worker}/task")).unwrap();
         let tasks: Vec<_> = tasks.map(|task| task.unwrap().path()).collect();
-        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks.len(), 3);
         let is_target =
             |task: &PathBuf| fs::read_to_string(task.join("comm")).unwrap().trim_end() == name;
         let thread = tasks.into_iter().find(is_target).unwrap();
@@ -163,8 +163,9 @@ fn inject_syscall(task: &Path, number: libc::c_long) -> Output {
 #[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
 fn a_vm_that_ended_while_idle_is_closed() {
     let session = open();
-    kill(only_child());
-    thread::sleep(Duration::from_millis(300));
+    let pid = only_child();
+    kill(pid);
+    wait_for_zombie(pid);
     session
         .sh("true", b"")
         .assert_dead("session_closed", "シグナル 9");
@@ -173,11 +174,71 @@ fn a_vm_that_ended_while_idle_is_closed() {
     let session = open();
     let script = "(sleep 0.3; echo c >/proc/sysrq-trigger) &";
     session.root_sh(script).assert_success();
-    thread::sleep(Duration::from_secs(1));
+    wait_for_zombie(only_child());
     session
         .sh("true", b"")
         .assert_dead("session_closed", "カーネルパニック");
     assert_eq!(children(), Vec::<i32>::new());
+}
+
+/// 待機中のワーカーは自分で終わり、呼び出しの間は `idle_timeout_ms` を数えない。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn an_unused_vm_ends_by_itself() {
+    let session = open_with(&json!({"idle_timeout_ms": 700}));
+    session.sh("sleep 1.5", b"").assert_success();
+    within(700, || {
+        // ゲストが動いていても、呼び出しがなければ使われていないとみなす
+        session
+            .sh("while :; do :; done >/dev/null 2>&1 &", b"")
+            .assert_success();
+        wait_for_zombie(only_child());
+    });
+    let outcome = session.sh("true", b"");
+    outcome.assert_dead("session_closed", "idle_timeout_ms");
+    assert_eq!(outcome.meta["error"]["code"], "idle_timeout");
+    assert_eq!(children(), Vec::<i32>::new());
+}
+
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn a_session_ends_at_its_deadline() {
+    // 混んでいても、起動してコマンドを始めるまでは間に合う長さ
+    const MS: u64 = 5000;
+    let config = json!({"session_timeout_ms": MS});
+    let during_a_call = || {
+        within(MS, || {
+            let session = open_with(&config);
+            let outcome = session.sh("echo before; sleep 1000", b"");
+            outcome.assert_dead("timeout", "session_timeout_ms の 5000 ミリ秒");
+            assert_eq!(outcome.meta["error"]["code"], "session_timeout");
+            assert_eq!(outcome.stdout, b"before\n");
+            assert_eq!(children(), Vec::<i32>::new());
+        });
+    };
+    let between_calls = || {
+        let session = within(MS, || {
+            let session = open_with(&config);
+            wait_for_zombie(only_child());
+            session
+        });
+        let outcome = session.sh("true", b"");
+        outcome.assert_dead("session_closed", "session_timeout_ms");
+        assert_eq!(outcome.meta["error"]["code"], "session_timeout");
+        assert_eq!(children(), Vec::<i32>::new());
+    };
+    thread::scope(|scope| {
+        scope.spawn(during_a_call);
+        scope.spawn(between_calls);
+    });
+}
+
+/// 終わって、まだ回収されていない状態になるまで待つ。
+fn wait_for_zombie(pid: i32) {
+    let stat = || fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    while !stat().contains(") Z ") {
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -413,17 +474,6 @@ fn assert_rss(peak: u64, memory_mb: u64) {
 const ZOMBIES: &str =
     "z() { for i in 1 2 3 4 5 6 7 8 9; do : & done; exec sleep 1000; }; while :; do z & done";
 
-/// ワーカーが自分で終わるのを待つ。回収はライブラリに任せる。
-fn wait_for_the_worker() {
-    let pid = only_child() as libc::id_t;
-    // SAFETY: siginfo_t は全て 0 でもよい。waitid が書き込むのは info だけ
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let options = libc::WEXITED | libc::WNOWAIT;
-        assert_eq!(libc::waitid(libc::P_PID, pid, &mut info, options), 0);
-    }
-}
-
 const TOO_MANY: &str = "プロセスとスレッドの数が、上限を超えた";
 
 /// 増え方が違っても、どれも VM ごと破棄し、すぐに次の VM を使える。
@@ -465,7 +515,7 @@ fn fork_bombs_end_the_vm() {
     session
         .sh("(sleep 0.3; b() { b | b & }; b) >/dev/null 2>&1 &", b"")
         .assert_success();
-    wait_for_the_worker();
+    wait_for_zombie(only_child());
     session
         .sh("true", b"")
         .assert_dead("session_closed", TOO_MANY);

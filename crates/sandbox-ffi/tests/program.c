@@ -101,7 +101,7 @@ static void errors(void) {
     CHECK(has(sandbox_open("{}", 2, NULL), invalid));
 
     const char *configs[] = {"", "{", "[]", "{\"x\":1}", "{\"jit\":true}", "{\"timeout_ms\":1}",
-                             "{\"boot_timeout_ms\":0}", "{\"session_timeout_ms\":1}",
+                             "{\"boot_timeout_ms\":0}", "{\"session_timeout_ms\":0}",
                              "{\"image\":\"/a\"}"};
     for (size_t i = 0; i < sizeof configs / sizeof *configs; i++) {
         sandbox_session *session = (sandbox_session *)&fds;

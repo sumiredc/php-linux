@@ -65,7 +65,27 @@ final class Fpm
      */
     public function workers(): array
     {
-        return array_merge(...array_map(self::children(...), self::children(proc_get_status($this->process)['pid'])));
+        return array_merge(...array_map(self::children(...), $this->processes()));
+    }
+
+    /**
+     * リクエストを処理するプロセスの RSS の合計。
+     */
+    public function rssKb(): int
+    {
+        return array_sum(array_map(static function (int $pid): int {
+            $status = (string) file_get_contents("/proc/{$pid}/status");
+
+            return preg_match('/^VmRSS:\s+(\d+) kB$/m', $status, $m) === 1 ? (int) $m[1] : 0;
+        }, $this->processes()));
+    }
+
+    /**
+     * @return list<int>
+     */
+    private function processes(): array
+    {
+        return self::children(proc_get_status($this->process)['pid']);
     }
 
     /**

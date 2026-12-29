@@ -18,6 +18,8 @@ const DEFAULT_MEMORY_MB: u64 = 128;
 /// どの期限にも共通の範囲。1 日まで。0 (無期限) は指定できない
 const TIMEOUT_MS: RangeInclusive<u64> = 1..=24 * 60 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS: u64 = 5000;
+const DEFAULT_SESSION_TIMEOUT_MS: u64 = 600_000;
+const DEFAULT_IDLE_TIMEOUT_MS: u64 = 120_000;
 /// 1 GiB まで。結果は、`.so` と呼び出し元のメモリに置くため
 const OUTPUT_LIMIT: RangeInclusive<u64> = 1..=1 << 30;
 const DEFAULT_OUTPUT_LIMIT: u64 = 8 << 20;
@@ -31,9 +33,6 @@ const MAX_NAME: usize = 255;
 const MAX_TOTAL: usize = u16::MAX as usize;
 const FIXED: usize = 10;
 const ITEM: usize = 3;
-
-/// 仕様にはあるが、まだ実装していないフィールド。黙って無視すると、制限が効いていると誤解させる。
-const OPEN_LATER: &[&str] = &["session_timeout_ms", "idle_timeout_ms"];
 
 /// `sandbox_open` の設定。
 #[derive(Debug)]
@@ -73,10 +72,17 @@ pub(crate) fn open(json: &[u8]) -> Result<Config> {
     let memory_limit_mb = fields.integer("memory_limit_mb", MEMORY_MB, DEFAULT_MEMORY_MB)? as u32;
     let boot_timeout = fields.timeout("boot_timeout_ms")?;
     let io_timeout = fields.timeout("io_timeout_ms")?;
-    fields.finish(OPEN_LATER)?;
+    let session_timeout_ms =
+        fields.integer("session_timeout_ms", TIMEOUT_MS, DEFAULT_SESSION_TIMEOUT_MS)?;
+    let idle_timeout_ms = fields.integer("idle_timeout_ms", TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS)?;
+    fields.finish()?;
     Ok(Config {
         image,
-        vm: Open { memory_limit_mb },
+        vm: Open {
+            memory_limit_mb,
+            session_timeout_ms,
+            idle_timeout_ms,
+        },
         boot_timeout,
         io_timeout,
     })
@@ -113,7 +119,7 @@ pub(crate) fn exec(json: &[u8]) -> Result<ExecRequest> {
     let timeout = fields.timeout("timeout_ms")?;
     let output_limit =
         fields.integer("output_limit_bytes", OUTPUT_LIMIT, DEFAULT_OUTPUT_LIMIT)? as usize;
-    fields.finish(&[])?;
+    fields.finish()?;
     check(&exec)?;
     Ok(ExecRequest {
         exec,
@@ -234,12 +240,9 @@ impl Fields {
     }
 
     /// 残っているフィールドを断る。
-    fn finish(self, later: &[&str]) -> Result<()> {
+    fn finish(self) -> Result<()> {
         match self.0.keys().next() {
             None => Ok(()),
-            Some(name) if later.contains(&name.as_str()) => {
-                Err(format!("{name} には、まだ対応していない"))
-            }
             Some(name) => Err(format!("未知のフィールド: {name:?}")),
         }
     }
@@ -286,9 +289,6 @@ mod tests {
         refused(open(json!({"image": 1})), "image が文字列");
         refused(open(json!({"jit": true})), "jit には、まだ");
         refused(open(json!({"jit": 0})), "jit が真偽値");
-        for name in OPEN_LATER {
-            refused(open(json!({*name: 5000})), &format!("{name} には、まだ"));
-        }
         refused(
             open(json!({"memory_mb": 1})),
             "未知のフィールド: \"memory_mb\"",
@@ -309,6 +309,12 @@ mod tests {
         let config = open(json!({})).unwrap();
         assert_eq!(config.boot_timeout, Duration::from_secs(5));
         assert_eq!(config.io_timeout, Duration::from_secs(5));
+        assert_eq!(config.vm.session_timeout_ms, 600_000);
+        assert_eq!(config.vm.idle_timeout_ms, 120_000);
+        let config = json!({"session_timeout_ms": 86_400_000, "idle_timeout_ms": 1});
+        let config = open(config).unwrap();
+        assert_eq!(config.vm.session_timeout_ms, 86_400_000);
+        assert_eq!(config.vm.idle_timeout_ms, 1);
         let config = open(json!({"boot_timeout_ms": 1, "io_timeout_ms": 86_400_000})).unwrap();
         assert_eq!(config.boot_timeout, Duration::from_millis(1));
         assert_eq!(config.io_timeout, Duration::from_secs(86400));
@@ -328,7 +334,12 @@ mod tests {
             json!(86_400_001),
             json!(u64::MAX),
         ] {
-            for name in ["boot_timeout_ms", "io_timeout_ms"] {
+            for name in [
+                "boot_timeout_ms",
+                "io_timeout_ms",
+                "session_timeout_ms",
+                "idle_timeout_ms",
+            ] {
                 let expected = format!("{name} が 1 から 86400000 の整数");
                 refused(open(json!({name: value})), &expected);
             }

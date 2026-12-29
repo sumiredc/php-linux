@@ -8,8 +8,9 @@
 //! - `control`: 通信路。切断、VM の停止、ゲストの出力を 1 つの `poll` で待つ。ゲストが何をして
 //!   いても動き続け、切断されたらプロセスごと終了する
 //!
-//! どちらもカーネルを動かす前に作り、後からは増やさない。期限の監視 (#23) もここに足す。
-//! rlimit をかけた後は増やせない。
+//! - `deadline`: セッションの期限。他のスレッドが何をしていても、過ぎたらプロセスごと終了する
+//!
+//! どれもカーネルを動かす前に作り、後からは増やさない。rlimit をかけた後は増やせない。
 //!
 //! どのスレッドも、[`terminate`] でプロセス全体を直ちに終わらせられる。他のスレッドの終了は
 //! 待たない。
@@ -30,6 +31,7 @@
 //! 文言は、[`Failure::Engine`](sandbox_proto::Failure::Engine) にだけ入れる。
 
 mod control;
+mod deadline;
 mod files;
 mod isolation;
 pub(crate) mod seccomp;
@@ -38,6 +40,7 @@ mod setup;
 use std::fs::File;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::{Arc, OnceLock, mpsc};
+use std::time::Instant;
 use std::{io, mem, panic, ptr, thread};
 
 use sandbox_proto::{IMAGE_FD, WORKER_FD, exit_status};
@@ -49,6 +52,7 @@ use crate::log::log;
 use crate::memory::RESERVE_BYTES;
 use crate::vm::{Config, Exit, Halt, TASK_BYTES, Vm, max_tasks};
 use control::Control;
+use deadline::Watchdog;
 use isolation::MemoryBudget;
 
 /// VM が止まったことを、`control` に伝える。
@@ -60,6 +64,7 @@ struct VmEnd {
 
 /// 通信路が切れるか、VM が止まるまで動かし、プロセスを終了する。
 pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
+    let started = Instant::now();
     exit_on_panic();
     unblock_signals();
     let (socket, image, handle, end) = match prepare() {
@@ -70,8 +75,10 @@ pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
         }
     };
 
+    let socket = Arc::new(socket);
+    let watchdog = Watchdog::start(socket.clone(), started).expect("スレッドを作れない");
     let (start, memory_mb) = mpsc::channel();
-    let mut control = Control::new(socket, handle.clone(), end.clone(), start);
+    let mut control = Control::new(socket, watchdog, handle.clone(), end.clone(), start);
     thread::Builder::new()
         .name("control".into())
         .spawn(move || terminate(control.run()))
@@ -114,7 +121,7 @@ fn run_vm(config: Config, handle: Handle) -> io::Result<Exit> {
     // 2. rlimit。seccomp の後では、prlimit を呼べない
     isolation::limit_resources(&budget)?;
     // 3. seccomp を全スレッドに適用する。スレッドは、作り終えるだけでなく、動き始めていること。control は、
-    //    ここまでに要求を受け取っている
+    //    ここまでに要求を受け取っている。deadline は、作ったときに確かめてある
     seccomp::apply().map_err(|error| {
         io::Error::new(error.kind(), format!("seccomp を適用できない: {error}"))
     })?;

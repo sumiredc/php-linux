@@ -13,9 +13,9 @@ final class RequestTest extends TestCase
 {
     public function testDefaultsAreAccepted(): void
     {
-        // .so がまだ対応していない項目は、既定値のままなら送らない
         self::assertSame(
-            '{"image":null,"memory_limit_mb":128,"boot_timeout_ms":5000,"io_timeout_ms":5000,"jit":false}',
+            '{"image":null,"memory_limit_mb":128,"boot_timeout_ms":5000,"session_timeout_ms":600000,'
+                . '"idle_timeout_ms":120000,"io_timeout_ms":5000,"jit":false}',
             Request::open(new Config()),
         );
         self::assertSame(

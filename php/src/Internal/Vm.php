@@ -8,7 +8,7 @@ use FFI;
 use FFI\CData;
 
 /**
- * 1 つの VM。FFI を使うのは、このクラスだけにする。
+ * 1 つの VM。FFI を使うのは、このクラスと `Handle` だけにする。
  *
  * `CData` は外に出さない。`.so` が返した結果は、PHP の文字列に写してすぐに解放する。
  *
@@ -28,10 +28,12 @@ final class Vm
     /** 直前の呼び出しで分かった状態 */
     private bool $alive = true;
 
-    /**
-     * @param ?CData $session `sandbox_session *`。閉じたら null
-     */
-    private function __construct(private readonly FFI $ffi, private ?CData $session) {}
+    private readonly Handle $handle;
+
+    private function __construct(private readonly FFI $ffi)
+    {
+        $this->handle = new Handle($ffi);
+    }
 
     public function __destruct()
     {
@@ -53,13 +55,12 @@ final class Vm
         $json = self::encode($request, sessionAlive: false);
 
         return self::withoutSignalHandlers(static function () use ($ffi, $json): self {
-            $out = $ffi->new('sandbox_session *');
-            $result = $ffi->sandbox_open($json, strlen($json), FFI::addr($out));
-            // 結果を読む途中で失敗しても閉じるように、先に持ち主を決める
-            $vm = FFI::isNull($out) ? null : new self($ffi, $out);
-            $outcome = self::take($ffi, $result);
+            // 開いた直後に致命的エラーが起きても閉じるように、持ち主を先に作る
+            $vm = new self($ffi);
+            $out = FFI::addr($vm->session());
+            $outcome = $vm->take(static fn(): CData => $ffi->sandbox_open($json, strlen($json), $out));
 
-            return $outcome->status === Status::Ok && $vm !== null ? $vm : throw $outcome->exception();
+            return $outcome->status === Status::Ok ? $vm : throw $outcome->exception();
         });
     }
 
@@ -100,7 +101,7 @@ final class Vm
 
     private function session(): CData
     {
-        return $this->session
+        return $this->handle->session()
             ?? throw Outcome::failure(Status::SessionClosed, 'セッションは close() で閉じてある')->exception();
     }
 
@@ -110,7 +111,7 @@ final class Vm
     private function call(#[\SensitiveParameter] \Closure $call): Outcome
     {
         return self::withoutSignalHandlers(function () use ($call): Outcome {
-            $outcome = self::take($this->ffi, $call());
+            $outcome = $this->take($call);
             $this->alive = $outcome->sessionAlive;
 
             return $outcome;
@@ -119,26 +120,26 @@ final class Vm
 
     public function close(): void
     {
-        // 先に手放し、二重に閉じないようにする
-        [$session, $this->session] = [$this->session, null];
-        if ($session !== null) {
-            $this->ffi->sandbox_close($session);
-        }
+        $this->handle->close();
     }
 
     /**
-     * 結果を PHP の値に写し、解放する。
+     * `.so` を呼び、結果を PHP の値に写して解放する。
+     *
+     * @param \Closure(): CData $call `sandbox_result *` を返す
      */
-    private static function take(FFI $ffi, CData $result): Outcome
+    private function take(#[\SensitiveParameter] \Closure $call): Outcome
     {
+        $result = $call();
+        $this->handle->hold($result);
         try {
             return Outcome::parse(
-                self::bytes($ffi, $result, 'sandbox_result_meta'),
-                self::bytes($ffi, $result, 'sandbox_result_stdout'),
-                self::bytes($ffi, $result, 'sandbox_result_stderr'),
+                self::bytes($this->ffi, $result, 'sandbox_result_meta'),
+                self::bytes($this->ffi, $result, 'sandbox_result_stdout'),
+                self::bytes($this->ffi, $result, 'sandbox_result_stderr'),
             );
         } finally {
-            $ffi->sandbox_result_free($result);
+            $this->handle->freeResult();
         }
     }
 
@@ -179,7 +180,7 @@ final class Vm
      * @param \Closure(): T $call
      * @return T
      */
-    private static function withoutSignalHandlers(#[\SensitiveParameter] \Closure $call): mixed
+    public static function withoutSignalHandlers(#[\SensitiveParameter] \Closure $call): mixed
     {
         if (!function_exists('pcntl_async_signals') || !pcntl_async_signals()) {
             return $call();

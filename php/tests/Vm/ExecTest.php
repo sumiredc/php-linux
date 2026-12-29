@@ -111,9 +111,8 @@ final class ExecTest extends VmTestCase
             new Config(jit: true),
             new Config(bootTimeoutMs: 0),
             new Config(ioTimeoutMs: 0),
-            // まだ対応していない期限を、黙って無視しない
-            new Config(sessionTimeoutMs: 1000),
-            new Config(idleTimeoutMs: 1000),
+            new Config(sessionTimeoutMs: 0),
+            new Config(idleTimeoutMs: 0),
         ] as $config) {
             $e = self::assertThrows(InvalidArgumentException::class, fn() => Sandbox::open($config));
             self::assertFalse($e->isSessionAlive());
