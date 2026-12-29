@@ -480,6 +480,11 @@ fn launch(path: &Path, socket: &OwnedFd, image: &OwnedFd) -> io::Result<libc::pi
                         target,
                     ))?;
                 }
+                // PHP や拡張が close-on-exec なしで開いた fd (DB 接続など) を渡さない。ワーカーも自分で閉じる
+                check(libc::posix_spawn_file_actions_addclosefrom_np(
+                    &mut actions,
+                    LAST_FD + 1,
+                ))?;
 
                 // 遮断と無視の設定は exec の後も残る。PHP の設定をワーカーに引き継がせない
                 let mut signals = mem::zeroed();
@@ -492,11 +497,12 @@ fn launch(path: &Path, socket: &OwnedFd, image: &OwnedFd) -> io::Result<libc::pi
                     &mut attributes,
                     &signals,
                 ))?;
-                let flags = libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_SETSIGDEF;
-                check(libc::posix_spawnattr_setflags(
-                    &mut attributes,
-                    flags as libc::c_short,
-                ))?;
+                // 新しいセッションで動かす。同じプロセスグループでは、端末の Ctrl-C がワーカーにも届き、
+                // PHP がシグナルを処理して続ける場合でも VM を失う。PHP が終わったら、切断で終わる
+                let flags = libc::POSIX_SPAWN_SETSIGMASK as libc::c_short
+                    | libc::POSIX_SPAWN_SETSIGDEF as libc::c_short
+                    | libc::POSIX_SPAWN_SETSID;
+                check(libc::posix_spawnattr_setflags(&mut attributes, flags))?;
 
                 check(libc::posix_spawn(
                     &mut pid,
@@ -534,7 +540,13 @@ fn own_pidfd(pid: libc::pid_t) -> io::Result<OwnedFd> {
             // SAFETY: 起動した直後で、上に書いた偶然を除き、PID は自分の子を指す
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
-                while libc::waitpid(pid, ptr::null_mut(), 0) < 0 && interrupted() {}
+                // pidfd がなく poll で待てないため、短い間隔で調べる。0 は、まだ終わっていない
+                let give_up = Instant::now() + KILL_GRACE;
+                while libc::waitpid(pid, ptr::null_mut(), libc::WNOHANG) == 0
+                    && Instant::now() < give_up
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
             Err(error)
         }
@@ -585,14 +597,17 @@ enum End {
 }
 
 /// 終わったワーカーを回収する。他のコードが先に回収していたら `None`。
+///
+/// 終わった後に呼ぶため普通は待たないが、デバッガーが付いていると待つことがあるため、`WNOHANG` を付ける。
 fn reap(pidfd: &OwnedFd) -> Option<End> {
-    let info = wait_child(pidfd, libc::WEXITED).ok()?;
-    // SAFETY: 成功した waitid が埋めている
+    let info = wait_child(pidfd, libc::WEXITED | libc::WNOHANG).ok()?;
+    // SAFETY: 成功した waitid が埋めている。回収できなければ、全て 0 のまま
     let status = unsafe { info.si_status() };
-    Some(match info.si_code {
-        libc::CLD_EXITED => End::Code(status),
-        _ => End::Signal(status),
-    })
+    match info.si_code {
+        0 => None,
+        libc::CLD_EXITED => Some(End::Code(status)),
+        _ => Some(End::Signal(status)),
+    }
 }
 
 fn wait_child(pidfd: &OwnedFd, options: libc::c_int) -> io::Result<libc::siginfo_t> {

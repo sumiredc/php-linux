@@ -144,10 +144,7 @@ final class SessionTest extends VmTestCase
             $worker = (int) $stdout;
             self::assertGreaterThan(0, $worker, $stdout);
             // PHP が破棄できなくても、ワーカーは切断に気付いて自分で終わる
-            for ($i = 0; $i < 200 && file_exists("/proc/{$worker}"); $i++) {
-                usleep(10_000);
-            }
-            self::assertFileDoesNotExist("/proc/{$worker}", $end);
+            self::assertProcessEnds($worker, $end);
         }
     }
 

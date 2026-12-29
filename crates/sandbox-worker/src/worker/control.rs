@@ -266,7 +266,16 @@ impl Control {
         let detail = String::from_utf8_lossy(&streams.diagnostics);
         let detail = detail.trim_end();
         let result = match &end {
-            End::Exited(exit) => files::check(*exit).ok_or_else(|| format!("{exit:?}: {detail}")),
+            // cat は stdin の終わりまで読むため、書き込みの成功より先に StdinEnd が届いている
+            End::Exited(Exit::Code(0)) if !streams.stdin_ended => {
+                Err("内容を受け取り終える前に、成功したと伝えてきた".into())
+            }
+            End::Exited(exit) => {
+                files::check(*exit, detail).ok_or_else(|| format!("{exit:?}: {detail}"))
+            }
+            End::StartFailed(message) if files::is_shortage(message) => {
+                Ok(Err(FileErrorCode::NoSpace))
+            }
             End::StartFailed(message) => Err(message.clone()),
             End::TooLarge => Ok(Err(FileErrorCode::TooLarge)),
         };

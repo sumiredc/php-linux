@@ -8,7 +8,7 @@ use crate::mapping::{self, Mapping};
 pub const WASM_PAGE_SIZE: u64 = 65536;
 const MAX_PAGES: u64 = 65536;
 /// `WASM_RT_MEMORY_RESERVE_BYTES` と同じ値
-const RESERVE_BYTES: usize = (1 << 33) + 65536;
+pub(crate) const RESERVE_BYTES: usize = (1 << 33) + 65536;
 
 /// `wasm_rt_memory_t`。変換後の C が直接読む。
 #[repr(C)]
