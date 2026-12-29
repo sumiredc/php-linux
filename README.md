@@ -76,7 +76,7 @@ echo Sandbox::run(['id'])->stdout;
 
 まだできないこと:
 
-- **信頼できないコードの実行。** ワーカーの権限の制限 (seccomp など) がない。
+- **信頼できないコードの実行。** ワーカーの権限の制限も途中で、seccomp がない。
 - `Config` の `jit`、`sessionTimeoutMs`、`idleTimeoutMs`。既定値から変えると `InvalidArgumentException` になる。既定値のままでも、この 2 つの期限は働かない。
 - PHP-FPM での利用。
 

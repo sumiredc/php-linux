@@ -20,13 +20,16 @@ const NOT_REGULAR: u8 = 67;
 const NO_SPACE: u8 = 68;
 const TOO_LARGE: u8 = 69;
 
-/// `fail 文言 終了コード`。文言から分かる種類を優先する。
+/// `コマンド || fail 文言 終了コード`。コマンドを動かせなかったときは、その終了コード (126 と 127) のまま終わる。
+/// 次に、文言から分かる種類を優先する。
 const FAIL: &str = r#"
 fail() {
+    code=$?
     printf '%s\n' "$1" >&2
+    case $code in 126 | 127) exit "$code" ;; esac
     case $1 in
     *': Permission denied' | *': Operation not permitted' | *': Read-only file system') exit 66 ;;
-    *': No space left on device' | *': Cannot allocate memory' | *': Out of memory') exit 68 ;;
+    *': No space left on device') exit 68 ;;
     esac
     exit "$2"
 }
@@ -35,7 +38,7 @@ fail() {
 /// 引数はパスと上限。通常のファイルと確かめてから開き、FIFO やデバイスでは待たない。
 const READ: &str = r#"
 if [ -f "$1" ]; then
-    size=$(stat -L -c %s -- "$1") || exit 1
+    size=$(stat -L -c %s -- "$1" 2>&1) || fail "$size" 65
     [ "$size" -le "$2" ] || exit 69
     { exec cat; } <"$1"
     exit 66 # 開けなかったときだけ、ここに来る
@@ -57,18 +60,18 @@ dst=./${1##*/}
 mode=644
 if [ -f "$dst" ]; then
     [ -w "$dst" ] || exit 66
-    # /tmp のような所では、他人のファイルを置き換えられない
-    [ ! -k . ] || [ -O . ] || [ -O "$dst" ] || exit 66
-    mode=$(stat -c %a -- "$dst") || exit 1
+    mode=$(stat -c %a -- "$dst" 2>&1) || fail "$mode" 67
     mode=$(printf %o "$((0$mode & 0777))")
 elif [ -e "$dst" ]; then
     exit 67
 fi
 tmp=$(mktemp ./.php-linux.XXXXXX 2>&1) || fail "$tmp" 66
 trap 'rm -f -- "$tmp"' EXIT
-cat >"$tmp" || exit 68
-[ "$(stat -c %s -- "$tmp")" = "$2" ] || exit 68
-why=$(chmod "$mode" "$tmp" 2>&1 && mv -fT -- "$tmp" "$dst" 2>&1) || fail "$why" 68
+cat >"$tmp" || fail 'cannot write' 68
+size=$(stat -c %s -- "$tmp" 2>&1) || fail "$size" 68
+[ "$size" = "$2" ] || exit 68
+# 他に失敗するのは、マウント先になっているなど、置き換えられない物
+why=$(chmod "$mode" "$tmp" 2>&1 && mv -fT -- "$tmp" "$dst" 2>&1) || fail "$why" 67
 trap - EXIT
 "#;
 
@@ -89,8 +92,11 @@ fn command(script: &str, path: &str, number: u64) -> Result<Command, InvalidComm
 }
 
 /// 手順の終わり方を調べる。`None` は、手順がどこかで壊れたことを表す。
-pub(super) fn check(exit: Exit) -> Option<Result<(), FileErrorCode>> {
+pub(super) fn check(exit: Exit, stderr: &str) -> Option<Result<(), FileErrorCode>> {
     let Exit::Code(code) = exit else { return None };
+    if code != 0 && is_shortage(stderr) {
+        return Some(Err(FileErrorCode::NoSpace));
+    }
     Some(Err(match code {
         0 => return Some(Ok(())),
         NOT_FOUND => FileErrorCode::NotFound,
@@ -103,12 +109,26 @@ pub(super) fn check(exit: Exit) -> Option<Result<(), FileErrorCode>> {
     }))
 }
 
+/// プロセスの数かメモリが足りないという文言で終わるか。シェルが fork できないと、手順のどこでも起き、終了コード
+/// では分からない。VM は壊れておらず、プロセスが減れば続けられる。
+pub(super) fn is_shortage(message: &str) -> bool {
+    // 前から順に、EAGAIN、ENOMEM (glibc と musl)、理由を書かない dash
+    [
+        ": Resource temporarily unavailable",
+        ": Cannot allocate memory",
+        ": Out of memory",
+        ": Cannot fork",
+    ]
+    .iter()
+    .any(|end| message.trim_end().ends_with(end))
+}
+
 pub(super) fn describe(code: FileErrorCode) -> &'static str {
     match code {
         FileErrorCode::NotFound => "ファイルがないか、パスの途中がディレクトリではない",
         FileErrorCode::PermissionDenied => "user に権限がない",
         FileErrorCode::NotRegularFile => "読み書きできる通常のファイルではない",
-        FileErrorCode::NoSpace => "ゲストの空き容量が足りず、全てを書けなかった",
+        FileErrorCode::NoSpace => "ゲストの空き容量、メモリ、プロセス数のどれかが足りない",
         FileErrorCode::TooLarge => "ファイルが max_bytes より大きい",
     }
 }
@@ -122,11 +142,24 @@ mod tests {
         let all = format!("{FAIL}{READ}{WRITE}");
         for code in [NOT_FOUND, DENIED, NOT_REGULAR, NO_SPACE, TOO_LARGE] {
             assert!(all.contains(&format!("{code}")), "{code}");
-            assert!(matches!(check(Exit::Code(code)), Some(Err(_))));
+            assert!(matches!(check(Exit::Code(code), ""), Some(Err(_))));
         }
-        assert_eq!(check(Exit::Code(0)), Some(Ok(())));
+        assert_eq!(check(Exit::Code(0), ""), Some(Ok(())));
         for exit in [Exit::Code(2), Exit::Code(127), Exit::Signal(9)] {
-            assert_eq!(check(exit), None);
+            assert_eq!(check(exit, "sh: syntax error"), None);
         }
+    }
+
+    #[test]
+    fn a_shortage_is_not_a_broken_procedure() {
+        for message in [
+            "sh: can't fork: Resource temporarily unavailable\n",
+            "sh: 3: Cannot fork",
+            "x\nsh: cat: Out of memory",
+        ] {
+            let expected = Some(Err(FileErrorCode::NoSpace));
+            assert_eq!(check(Exit::Code(2), message), expected);
+        }
+        assert_eq!(check(Exit::Code(2), "Cannot fork: x"), None);
     }
 }

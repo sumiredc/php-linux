@@ -480,6 +480,11 @@ fn launch(path: &Path, socket: &OwnedFd, image: &OwnedFd) -> io::Result<libc::pi
                         target,
                     ))?;
                 }
+                // PHP や拡張が close-on-exec なしで開いた fd (DB 接続など) を渡さない。ワーカーも自分で閉じる
+                check(libc::posix_spawn_file_actions_addclosefrom_np(
+                    &mut actions,
+                    LAST_FD + 1,
+                ))?;
 
                 // 遮断と無視の設定は exec の後も残る。PHP の設定をワーカーに引き継がせない
                 let mut signals = mem::zeroed();
@@ -492,11 +497,12 @@ fn launch(path: &Path, socket: &OwnedFd, image: &OwnedFd) -> io::Result<libc::pi
                     &mut attributes,
                     &signals,
                 ))?;
-                let flags = libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_SETSIGDEF;
-                check(libc::posix_spawnattr_setflags(
-                    &mut attributes,
-                    flags as libc::c_short,
-                ))?;
+                // 新しいセッションで動かす。同じプロセスグループでは、端末の Ctrl-C がワーカーにも届き、
+                // PHP がシグナルを処理して続ける場合でも VM を失う。PHP が終わったら、切断で終わる
+                let flags = libc::POSIX_SPAWN_SETSIGMASK as libc::c_short
+                    | libc::POSIX_SPAWN_SETSIGDEF as libc::c_short
+                    | libc::POSIX_SPAWN_SETSID;
+                check(libc::posix_spawnattr_setflags(&mut attributes, flags))?;
 
                 check(libc::posix_spawn(
                     &mut pid,

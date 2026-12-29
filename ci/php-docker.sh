@@ -7,8 +7,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 name=php
+options=()
 if [[ ${1-} == --vm ]]; then
   name=php-vm
+  options=(--cap-add SYS_PTRACE) # ci/local.sh と同じ
   shift
 fi
 image=php-linux-ci:$name-8.3
@@ -16,7 +18,7 @@ image=php-linux-ci:$name-8.3
 docker build --quiet --tag "$image" - <"ci/$name.Dockerfile"
 
 # lib/ のヘッダーには .so の絶対パスが入るため、コンテナの中でも同じ場所に置く
-docker run --rm --init \
+docker run --rm --init ${options[@]+"${options[@]}"} \
   --user "$(id -u):$(id -g)" \
   --volume "$PWD:$PWD" --workdir "$PWD" \
   --env HOME=/tmp \
