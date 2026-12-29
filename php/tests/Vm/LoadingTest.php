@@ -18,6 +18,22 @@ final class LoadingTest extends VmTestCase
         self::assertSame([0, "ok\n"], $result);
     }
 
+    public function testPreloadScriptLoadsAllClasses(): void
+    {
+        // FPM での動作は FpmTest で確かめる。ここでは、単独で指定できることと、漏れがないことを見る
+        $root = ChildPhp::root();
+        $code = 'echo implode("\n", opcache_get_status()["preload_statistics"]["classes"]);';
+        [$status, $stdout] = ChildPhp::run($code, options: [
+            '-d', 'opcache.enable_cli=1', '-d', "opcache.preload={$root}/php/preload.php",
+        ]);
+        self::assertSame(0, $status, $stdout);
+        $files = array_map(
+            static fn(string $file) => 'PhpLinux' . str_replace('/', '\\', substr($file, strlen("{$root}/php/src"), -4)),
+            [...(glob("{$root}/php/src/*.php") ?: []), ...(glob("{$root}/php/src/*/*.php") ?: [])],
+        );
+        self::assertEqualsCanonicalizing($files, explode("\n", $stdout));
+    }
+
     public function testDifferentAbiIsRefused(): void
     {
         $root = ChildPhp::copyPackage();
