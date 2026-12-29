@@ -911,6 +911,18 @@ fn other_encodings_are_refused() {
         ("63c1", "REX.W のない movsxd"),
         ("0fae01", "fxsave"),
         ("c5f877", "vzeroupper"),
+        // XMM。残った値はホストの番地かもしれない
+        ("660f6f0439", "movdqa xmm0, [rcx + rdi]"),
+        ("f30f6f0439", "movdqu xmm0, [rcx + rdi]"),
+        ("f30f7f0439", "movdqu [rcx + rdi], xmm0"),
+        ("660f7f0439", "movdqa [rcx + rdi], xmm0"),
+        ("0f100439", "movups xmm0, [rcx + rdi]"),
+        ("66480f7ec0", "movq rax, xmm0"),
+        ("660fd60439", "movq [rcx + rdi], xmm0"),
+        ("0fae0439", "fxsave [rcx + rdi]"),
+        // STLR には使わない
+        ("87040f", "xchg [rdi + rcx], eax"),
+        ("4887040f", "xchg [rdi + rcx], rax"),
     ] {
         assert_eq!(decode(&from_hex(hex), 0), None, "{what}");
     }

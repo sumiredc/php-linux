@@ -89,7 +89,7 @@ pub fn with_side_exit(
 }
 
 /// 変換できる命令の形の数。[`any`] の番号
-const FORMS: usize = 34;
+const FORMS: usize = 39;
 
 /// `form` 番の形の命令。他の欄は `below` (その数より小さい乱数) で決める
 fn any(form: usize, below: &mut dyn FnMut(usize) -> usize) -> Insn {
@@ -282,6 +282,55 @@ fn any(form: usize, below: &mut dyn FnMut(usize) -> usize) -> Insn {
             rn,
             rm,
         },
+        // 読み書き。書き戻しと重なる物と、組の 2 つが同じ読み込みは、解読の時点で kwemu に任せてある
+        33 => {
+            return Insn::ZeroBlock { address: rn };
+        }
+        34..=37 => {
+            let vector = form >= 36;
+            let pair = form % 2 == 1;
+            let size = if vector { below(5) } else { below(4) } as u8;
+            let op = [
+                AccessOp::Store,
+                AccessOp::Load,
+                AccessOp::LoadSigned64,
+                AccessOp::LoadSigned32,
+            ][below(match (vector, size) {
+                (true, _) | (_, 3) => 2,
+                (_, 2) => 3,
+                _ => 4,
+            })];
+            let (first, second) = (below(32) as u8, below(32) as u8);
+            let data = match (vector, pair) {
+                (true, true) => DataRegisters::VectorPair(first, second),
+                (true, false) => DataRegisters::Vector(first),
+                (false, true) => DataRegisters::GeneralPair(rd, rm),
+                (false, false) => DataRegisters::General(rd),
+            };
+            let (base, offset) = (from, below(1 << 12) as i64 - (1 << 11));
+            let address = match below(5) {
+                0 => AddressMode::Offset { base, offset },
+                1 => AddressMode::PreIndex { base, offset },
+                2 => AddressMode::PostIndex { base, offset },
+                3 => AddressMode::Literal { offset },
+                _ => AddressMode::Indexed {
+                    base,
+                    index: ra,
+                    extend: GuestExtend {
+                        signed: sub,
+                        size: if link { 3 } else { 2 },
+                    },
+                    amount: if set_flags { size } else { 0 },
+                },
+            };
+            return Insn::Access(Access {
+                op,
+                size,
+                data,
+                address,
+                aligned: form == 34 && sf,
+            });
+        }
         27 => {
             return Insn::Address {
                 rd,
@@ -388,13 +437,6 @@ fn every_instruction_passes_the_verifier() {
 fn other_instructions_are_left_to_kwemu() {
     let (x0, base) = (Reg::X(0), Reg::X(1));
     let data = DataRegisters::General(x0);
-    let access = Access {
-        op: AccessOp::Load,
-        size: 3,
-        data,
-        address: AddressMode::Offset { base, offset: 0 },
-        aligned: false,
-    };
     let system = |register| {
         [
             Insn::ReadSystem {
@@ -412,8 +454,6 @@ fn other_instructions_are_left_to_kwemu() {
             rn: x0,
             rm: x0,
         }),
-        Insn::Access(access),
-        Insn::ZeroBlock { address: x0 },
         Insn::ClearExclusive,
         Insn::Exclusive {
             op: ExclusiveOp::Load,

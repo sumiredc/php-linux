@@ -43,7 +43,7 @@ const TABLE_BYTES: usize = size_of::<State>() + LINKS * size_of::<LinkSlot>();
 /// JIT を使う VM の RSS とアドレス空間が、使わない VM より増える量の上限
 pub const MEMORY_BYTES: usize = 96 * MIB;
 
-/// そのうち、非共有で書き込める量 (`RLIMIT_DATA` に数えられる)。表の他は、変換したブロックの記録など、
+/// そのうち、非共有で書き込める量 (`RLIMIT_DATA` に数えられる)。表の他は、変換したブロックの記録、実行したページの印など、
 /// 実行ループがヒープに持つ物に使う
 pub const DATA_BYTES: usize = MEMORY_BYTES - 2 * CODE_BYTES;
 

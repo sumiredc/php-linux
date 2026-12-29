@@ -38,3 +38,4 @@ pub const PTE_WRITE: u64 = 1 << 2;
 pub const PTE_EXECUTE: u64 = 1 << 3;
 pub const PTE_USER: u64 = 1 << 4;
 pub const PTE_ACCESSED: u64 = 1 << 6;
+pub const PTE_DIRTY: u64 = 1 << 7;

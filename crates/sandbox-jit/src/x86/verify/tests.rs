@@ -192,6 +192,38 @@ fn memory(metered: bool) -> Program {
     b.finish()
 }
 
+/// V レジスタの読み書き。中身は汎用レジスタで運ぶ
+fn vectors(metered: bool) -> Program {
+    let mut b = Block::new(3, metered);
+    let host = |offset| indexed(Rdi, R8, offset);
+    // ldr q31, [x1]
+    b.mov(Rax, R13);
+    b.tlb(false, 16);
+    b.load(R9, at(STATE, state::VECTOR_REGISTERS));
+    for half in [0, 8] {
+        b.load(Rdx, host(half));
+        b.store(at(R9, 16 * 31 + half), Rdx);
+    }
+    b.next(); // stp s0, s1, [x2]
+    b.mov(Rax, R10);
+    b.tlb(true, 8);
+    b.load(R9, at(STATE, state::VECTOR_REGISTERS));
+    for number in [0, 1] {
+        b.load_part(Size::B4, Rdx, at(R9, 16 * number));
+        b.store_part(Size::B4, host(4 * number), Rdx);
+    }
+    b.next(); // ldr b2, [x3]
+    b.mov(Rax, R11);
+    b.tlb(false, 1);
+    b.load(R9, at(STATE, state::VECTOR_REGISTERS));
+    b.load_part(Size::B1, Rdx, host(0));
+    b.store(at(R9, 32), Rdx);
+    b.imm(Rdx, 0);
+    b.store(at(R9, 40), Rdx);
+    b.jump_to(PC + 12);
+    b.finish()
+}
+
 /// ブロックの中と外への条件分岐
 fn branches(metered: bool) -> Program {
     let mut b = Block::new(6, metered);
@@ -396,9 +428,10 @@ fn unreachable(metered: bool) -> Program {
 
 fn good() -> Vec<(&'static str, Program)> {
     type Make = fn(bool) -> Program;
-    let makers: [(&str, Make); 7] = [
+    let makers: [(&str, Make); 8] = [
         ("integers", integers),
         ("memory", memory),
+        ("vectors", vectors),
         ("branches", branches),
         ("others", others),
         ("repeats", repeats),
@@ -432,7 +465,7 @@ fn handwritten_blocks_are_accepted_and_run_safely() {
         }
         // 途中で戻る道も通っている
         let expected = match name {
-            "memory" => 3, // 終わり、残りの不足、Site
+            "memory" | "vectors" => 3, // 終わり、残りの不足、Site
             "repeats" | "branches" => 3,
             _ => 2,
         };
@@ -1268,7 +1301,7 @@ fn compare_tag(b: &mut Block) {
 fn host_values_stay_out_of_the_guest() {
     use Reason::{GuestAccess, HostFlags, HostValue, ReservedRegister, StateAccess, TlbCheck};
     type Body = fn(&mut Block);
-    let cases: [(&str, Reason, Body); 43] = [
+    let cases: [(&str, Reason, Body); 42] = [
         ("前のブロックの残り", HostValue, |b| {
             b.store(slot(5), Rax)
         }),
@@ -1462,9 +1495,6 @@ fn host_values_stay_out_of_the_guest() {
             compare_with_counter(b);
             b.emit(Inst::ComplementCarry);
         }),
-        ("V レジスタの番地 (まだない)", StateAccess, |b| {
-            b.load(R9, at(STATE, state::VECTOR_REGISTERS));
-        }),
         ("戻る理由の欄", StateAccess, |b| {
             b.store(at(STATE, state::EXIT_REASON), Rbx);
         }),
@@ -1500,6 +1530,129 @@ fn host_values_stay_out_of_the_guest() {
     for (name, reason, body) in cases {
         refused(name, &block(3, body), reason);
     }
+}
+
+/// V レジスタの番地は、決まった距離のアクセスにだけ使える。
+#[test]
+fn vector_registers_are_reached_only_at_fixed_places() {
+    use Reason::{GuestAccess, HostValue, ReservedRegister, StateAccess, VectorAccess};
+    type Body = fn(&mut Block);
+    let cases: [(&str, Reason, Body); 26] = [
+        // 範囲。V0〜V31 の前後には、kw_regs の他の欄と、カーネルのメモリがある
+        ("手前", VectorAccess, |b| b.load(Rax, at(R9, -8))),
+        ("手前への書き込み", VectorAccess, |b| {
+            b.store(at(R9, -1), Rbx);
+        }),
+        ("すぐ後ろ", VectorAccess, |b| b.load(Rax, at(R9, 512))),
+        ("終わりをまたぐ", VectorAccess, |b| {
+            b.load(Rax, at(R9, 505));
+        }),
+        ("終わりをまたぐ書き込み", VectorAccess, |b| {
+            b.store_part(Size::B2, at(R9, 511), Rbx);
+        }),
+        ("大きい変位", VectorAccess, |b| {
+            b.load(Rax, at(R9, i32::MAX));
+        }),
+        ("大きい変位の書き込み", VectorAccess, |b| {
+            b.store(at(R9, i32::MIN), Rbx);
+        }),
+        // ゲストの値を足す
+        ("ゲストの値の番号", VectorAccess, |b| {
+            b.load(Rax, indexed(R9, Rbx, 0));
+        }),
+        (
+            "ゲストの値の番号への書き込み",
+            VectorAccess,
+            |b| {
+                b.store(indexed(R9, Rbx, 0), Rbx);
+            },
+        ),
+        ("0 の番号", VectorAccess, |b| {
+            b.imm(Rax, 0);
+            b.load(Rax, indexed(R9, Rax, 0));
+        }),
+        ("ゲストの値を足した番地", HostValue, |b| {
+            b.alu(W64, Add, R9, Rbx);
+        }),
+        ("定数を足した番地", HostValue, |b| {
+            b.alu_imm(W64, Add, R9, 16);
+        }),
+        ("LEA", HostValue, |b| {
+            b.emit(Inst::Address {
+                dst: Rax,
+                mem: at(R9, 16),
+            });
+        }),
+        ("番号にする", GuestAccess, |b| {
+            b.load(Rax, indexed(Rbx, R9, 0));
+        }),
+        // 番地をゲストに渡す
+        ("ゲストのレジスタへ", HostValue, |b| {
+            b.store(slot(5), R9)
+        }),
+        ("写し", HostValue, |b| b.mov(Rbx, R9)),
+        ("下位 32 ビット", HostValue, |b| b.mov32(Rax, R9)),
+        ("V レジスタへ", HostValue, |b| b.store(at(R9, 0), R9)),
+        ("ゲストのメモリへ", HostValue, |b| {
+            b.mov(Rax, Rbx);
+            b.tlb(true, 8);
+            b.store(indexed(Rdi, R8, 0), R9);
+        }),
+        ("比較", HostValue, |b| b.alu(W64, Cmp, Rbx, R9)),
+        ("分岐先", HostValue, |b| {
+            b.load(ARGUMENT, at(STATE, state::VECTOR_REGISTERS));
+            b.put(Item::Stub(Stub::Dispatch));
+        }),
+        // 他のホストの値を V レジスタに書く
+        ("ページの番地を V レジスタへ", HostValue, |b| {
+            b.mov(Rax, Rbx);
+            b.tlb(false, 8);
+            b.store(at(R9, 0), Rdi);
+        }),
+        (
+            "前のブロックの残りを V レジスタへ",
+            HostValue,
+            |b| {
+                b.store(at(R9, 0), Rdx);
+            },
+        ),
+        // 番地の欄
+        ("欄の半分", StateAccess, |b| {
+            b.load_part(Size::B4, Rax, at(STATE, state::VECTOR_REGISTERS));
+        }),
+        ("欄への書き込み", StateAccess, |b| {
+            b.store(at(STATE, state::VECTOR_REGISTERS), Rbx);
+        }),
+        ("状態の基準にする", ReservedRegister, |b| {
+            b.load(STATE, at(STATE, state::VECTOR_REGISTERS));
+        }),
+    ];
+    for (name, reason, body) in cases {
+        let program = block(3, |b| {
+            b.load(R9, at(STATE, state::VECTOR_REGISTERS));
+            body(b);
+        });
+        refused(name, &program, reason);
+    }
+    // 片方の道だけで読んだ番地
+    let program = block(1, |b| {
+        let over = b.label();
+        b.imm(R9, 0);
+        b.test(W64, Rbx);
+        b.put(Item::JumpIf(Cond::Equal, over));
+        b.load(R9, at(STATE, state::VECTOR_REGISTERS));
+        b.put(Item::Label(over));
+        b.load(Rax, at(R9, 0));
+    });
+    refused("片方の道", &program, GuestAccess);
+    // 端までは使える
+    let program = block(1, |b| {
+        b.load(R9, at(STATE, state::VECTOR_REGISTERS));
+        b.load(Rax, at(R9, 0));
+        b.store(at(R9, 504), Rax);
+        b.store_part(Size::B1, at(R9, 511), Rax);
+    });
+    assert_eq!(program.verify(), Ok(()));
 }
 
 #[test]

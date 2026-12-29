@@ -20,7 +20,7 @@ use crate::vm::{Config, Exit, Halt, Vm};
 #[expect(dead_code, reason = "tests/jit.rs だけが使う物がある")]
 mod random_words;
 
-use random_words::{Random, any_word, integer_word};
+use random_words::{MemoryWord, Random, Registers, any_word, integer_word, memory_word};
 
 thread_local! {
     /// このスレッドで次に起動する、JIT を使う VM で動かす物
@@ -428,13 +428,18 @@ fn random(lab: &Lab, jit: bool, seed: u64) -> Vec<Seen> {
             }
             2 | 3 => {
                 // 貼り替えるか、権限を変える
-                let page = rng.pick(&[0, 1, 2, 3, 4, 5, 511]);
+                let page = rng.pick(&[0, 1, 2, 3, 4, 5, 8, 511]);
                 let flags = if rng.below(3) == 0 {
                     ALL ^ 1 << rng.below(8)
                 } else {
                     ALL
                 };
-                lab.map(space, page, lab.entry(CODE + rng.below(CODE_PAGES), flags));
+                // 5 つ目は DATA
+                lab.map(
+                    space,
+                    page,
+                    lab.entry(CODE + rng.below(CODE_PAGES + 1), flags),
+                );
                 lab.flush_page(if page == 511 { LAST } else { LOW + 4096 * page });
             }
             _ => {}
@@ -495,6 +500,15 @@ fn instruction(rng: &mut Rng) -> u32 {
         23 | 24 => 0xf100_0421,                      // SUBS X1, X1, #1
         25 => rng.pick(&[0xd61f_0040, 0xd63f_0040]), // BR X2、BLR X2
         26 => rng.pick(&[0xb900_0083, 0xb900_00a3]), // STR W3, [X4] か [X5]
+        29 | 31 if rng.below(4) != 0 => {
+            // 番地は X4、X5、X8 から。コードにも書く
+            let registers = Registers {
+                bases: &[4, 5, 8, 8],
+                indexes: &[1],
+                data: &[0, 6, 7, 9, 10, 30, 31],
+            };
+            memory_word(&mut Random(rng.next()), &registers, rng.below(4) != 0).word
+        }
         27 => rng.pick(&[0xd50b_7524, 0xd503_3fdf]), // IC IVAU, X4、ISB
         // CNTVCT、NZCV と TPIDR の読み書き
         28 => rng.pick(&[
@@ -590,6 +604,551 @@ fn random_registers(random: &mut Random, pc: u64) -> Vec<u8> {
     put(NZCV, u64::from(random.below(16)) << 28);
     put(THREAD_POINTER, random.next());
     regs
+}
+
+/// [`map_data`] の後の、ゲストの番地の並び。`LOW` から 4 MiB ずつ離れた 3 か所は、TLB の同じ組に入る
+const REGIONS: [u64; 3] = [LOW, LOW + (4 << 20), LOW + (8 << 20)];
+/// 使える物理ページのうち、コードの後ろの物。22 と 23 は表に使う
+const DATA_PAGES: [u64; 10] = [DATA, 21, 24, 25, 26, 27, 28, 29, 30, 31];
+const RW: u64 = ALL ^ PTE_EXECUTE;
+
+/// 権限の違うデータのページを、[`REGIONS`] の 8 番目から並べる。
+fn map_data(lab: &Lab) {
+    for (index, table) in [(4, 22), (6, 23)] {
+        lab.put(
+            lab.page(TABLES + 1) + 8 * index,
+            lab.entry(table, PTE_VALID),
+        );
+    }
+    let pages = [
+        (8, DATA, RW),
+        (9, 24, ALL),
+        (10, 25, RW ^ PTE_WRITE ^ DIRTY),
+        (11, 26, 0),
+        (12, 27, RW ^ DIRTY),
+        (13, 28, RW ^ PTE_ACCESSED),
+        (14, 29, RW ^ PTE_USER),
+        (15, 30, RW ^ PTE_READ),
+        (16, 31, RW),
+        (17, DATA, RW), // 8 の別名
+        (511, 21, RW),
+    ];
+    for (at, page, flags) in pages {
+        lab.map(0, at, lab.entry(page, flags));
+    }
+    for (table, pages) in [
+        (22, [(8, 24), (9, DATA), (16, 21), (17, 31)]),
+        (23, [(8, 31), (9, 21), (16, 24), (17, 25)]),
+    ] {
+        for (at, page) in pages {
+            lab.put(lab.page(table) + 8 * at, lab.entry(page, RW));
+        }
+    }
+}
+
+/// データの、いろいろな番地。ページの終わりの近くと、使えない番地を多くする
+fn data_address(random: &mut Random) -> u64 {
+    let offset = match random.below(4) {
+        0 => 4096 - 1 - u64::from(random.below(70)),
+        1 => 8 * u64::from(random.below(512)),
+        2 => u64::from(random.below(70)),
+        _ => u64::from(random.below(4096)),
+    };
+    let page = match random.below(16) {
+        0 => return random.next(),
+        1 => return (offset % 128).wrapping_sub(64), // 0 と 2^64 をまたぐ
+        2 => LAST,
+        3 => return (1 << 48) - 1 - offset % 64,
+        4 => (LOW + 8 * 4096) | u64::from(random.below(256)) << 56 | 1 << 48,
+        5 => LOW + 4096 * u64::from(random.below(8)), // コード
+        6..9 => LOW + 4096 * u64::from(8 + random.below(10)),
+        _ => {
+            let page = [8, 9, 16, 17][random.below(4) as usize];
+            REGIONS[random.below(3) as usize] + 4096 * page
+        }
+    };
+    page + offset
+}
+
+/// 1 つの場面で比べる、レジスタの他の物: コードとデータの全てのページ
+struct Contents(Vec<Vec<u8>>);
+
+fn contents_pages() -> impl Iterator<Item = u64> {
+    (CODE..CODE + CODE_PAGES).chain(DATA_PAGES)
+}
+
+impl Contents {
+    fn read(lab: &Lab) -> Self {
+        let read = |page| {
+            let mut bytes = vec![0; 4096];
+            lab.host.memory.read(lab.page(page), &mut bytes).unwrap();
+            bytes
+        };
+        Self(contents_pages().map(read).collect())
+    }
+
+    /// 違うページだけを書き戻す。コードを変えたら true
+    fn write(&self, lab: &Lab, now: &Self) -> bool {
+        let mut code = false;
+        for ((page, old), new) in contents_pages().zip(&self.0).zip(&now.0) {
+            if old != new {
+                lab.host.memory.write(lab.page(page), old).unwrap();
+                code |= page < CODE + CODE_PAGES;
+            }
+        }
+        code
+    }
+}
+
+/// 同じレジスタとメモリから、kwemu と JIT で動かして比べる。メモリは元に戻す。
+fn compare_from(
+    lab: &Lab,
+    regs: &[u8],
+    budget: u64,
+    before: &Contents,
+    name: &dyn Fn() -> String,
+) -> Seen {
+    let [expected, actual] = [false, true].map(|jit| {
+        lab.host.memory.write(lab.regs(0), regs).unwrap();
+        lab.put(lab.cpu + ICOUNT, 1000);
+        let seen = lab.run(jit, 0, budget);
+        let after = Contents::read(lab);
+        if before.write(lab, &after) {
+            lab.flush();
+        }
+        (seen, after)
+    });
+    assert!(
+        expected.0 == actual.0,
+        "{}\n{:x?}\n{:x?}",
+        name(),
+        expected.0,
+        actual.0
+    );
+    for (page, (old, new)) in contents_pages().zip(expected.1.0.iter().zip(&actual.1.0)) {
+        assert!(old == new, "{}: ページ {page} の内容が違う", name());
+    }
+    actual.0
+}
+
+/// 読み書きの全ての形を、番地と権限を変えて 1 つずつ動かす。終えた命令は、ページをまたぐ物とコードに書く物の他は、
+/// 機械語で動く。
+#[test]
+fn every_memory_form_matches_kwemu() {
+    check(|lab| {
+        lab.reset();
+        map_data(lab);
+        let random = &mut Random(0x54);
+        let mut filled = vec![0; 4096];
+        for page in DATA_PAGES {
+            filled.fill_with(|| random.next() as u8);
+            lab.host.memory.write(lab.page(page), &filled).unwrap();
+        }
+        let (mut native, mut faults, mut runs) = (0, 0, 0);
+        for _ in 0..MEMORY_ROUNDS {
+            // それぞれの読み書きの後に SVC を置く
+            let words: Vec<_> = (0..CODE_PAGES * 512)
+                .map(|_| {
+                    // 31 は、番地では SP、データでは XZR。5 は、SP を使えない DC ZVA のため
+                    let base = random.pointer();
+                    let bases = if base == 31 { [31, 5] } else { [base; 2] };
+                    let data: Vec<u32> = (0..32)
+                        .filter(|reg| *reg == 31 || !bases.contains(reg))
+                        .collect();
+                    let registers = Registers {
+                        bases: &bases,
+                        indexes: &indexes(random, &bases),
+                        data: &data,
+                    };
+                    memory_word(random, &registers, false)
+                })
+                .collect();
+            for (page, words) in (0..).zip(words.chunks(512)) {
+                let code: Vec<_> = words.iter().flat_map(|word| [word.word, SVC]).collect();
+                lab.code(page, 0, &code);
+            }
+            lab.flush();
+            let before = Contents::read(lab);
+            for (number, word) in (0..).zip(&words) {
+                let pc = LOW + 8 * number;
+                let mut regs = random_registers(random, pc);
+                fill_vectors(random, &mut regs);
+                let target = match word.base {
+                    Some(_) => data_address(random),
+                    None => pc.wrapping_add_signed(word.offset),
+                };
+                aim(random, &mut regs, word, target);
+                let stats = lab.stats();
+                let name = || format!("{:08x} {target:#x}", word.word);
+                let seen = compare_from(lab, &regs, 100, &before, &name);
+                let after = lab.stats();
+                let first = if word.zero { target & !63 } else { target };
+                let crosses = first % 4096 + word.bytes > 4096;
+                let code = word.store && target < LOW + 8 * 4096;
+                let kwemu = after.kwemu - stats.kwemu;
+                assert!(!TRANSLATES || kwemu == 0 || crosses || code, "{}", name());
+                native += u64::from(kwemu == 0 && seen.kind == KIND_SYSCALL);
+                faults += u64::from(seen.kind == KIND_FAULT);
+                runs += 1;
+            }
+        }
+        println!(
+            "{runs} 回、機械語で終えた {native}、フォールト {faults}、{:?}",
+            lab.stats()
+        );
+        assert_eq!(lab.stats().refused, 0);
+        assert!(faults > runs / 10);
+        assert!(!TRANSLATES || native > runs / 3);
+        lab.finish();
+    });
+}
+
+/// `kinds` 種類の操作を `length` 個並べる、全ての組み合わせ
+fn sequences(kinds: usize, length: u32) -> impl Iterator<Item = Vec<usize>> {
+    (0..kinds.pow(length)).map(move |number| {
+        (0..length)
+            .map(|at| number / kinds.pow(at) % kinds)
+            .collect()
+    })
+}
+
+const STEPS: u32 = if cfg!(debug_assertions) { 3 } else { 4 };
+
+/// 1 ページのコードを、機械語と kwemu で動かし、機械語で書き換える。IC IVAU はどこでも省く。
+///
+/// kwemu は自分の書き込みだけを見て、覚えたコードを捨てる。機械語が黙って書くと、前の命令が動く。
+#[test]
+fn rewritten_code_matches_kwemu() {
+    const STR: u32 = 0xb900_0083; // str w3, [x4]
+    const fn movz(value: u32) -> u32 {
+        0xd280_0000 | value << 5 // movz x0, #value
+    }
+    // 書き換えるページの 2 つの番地。物理ページは CODE + 1
+    const PLAIN: u64 = LOW + 4096;
+    const ALIAS: u64 = LOW + 5 * 4096;
+    check(|lab| {
+        for steps in sequences(16, STEPS) {
+            lab.compare(&format!("{steps:?}"), |lab, jit| {
+                // 書く側。別のページから、いろいろな大きさで書く
+                lab.code(0, 0, &[STR, SVC]);
+                lab.code(0, 8, &[0xad00_0480, SVC]); // stp q0, q1, [x4]
+                lab.code(0, 16, &[0xf940_0086, SVC]); // ldr x6, [x4]
+                // 書き換えられる側。機械語だけの物、kwemu から始まる物、自分のブロックを書き換える物
+                lab.code(1, 0, &[NOP, movz(1), SVC, NOP]);
+                lab.code(1, 8, &[UNTRANSLATED, movz(2), SVC, NOP]);
+                lab.code(1, 16, &[STR, movz(3), SVC, NOP]);
+                // 終わりまで kwemu だけで動く物。書き換えた後も、変換できない命令にする
+                lab.code(1, 24, &[UNTRANSLATED, UNTRANSLATED + 1, 0]);
+                lab.flush();
+                let mut space = 0;
+                let mut all = Vec::new();
+                for (number, step) in (100..).zip(&steps) {
+                    let run = |pc, target| {
+                        lab.set_pc(0, pc);
+                        let word = if target & 0xfff == 100 {
+                            UNTRANSLATED + 1 + number % 16
+                        } else {
+                            movz(number)
+                        };
+                        lab.put(lab.regs(0) + 8 * 3, word.into());
+                        lab.put(lab.regs(0) + 8 * 4, target);
+                        // 16 バイトずつ、同じ命令の並びにする
+                        let word = u64::from(movz(number + 50));
+                        for (at, value) in [word << 32 | u64::from(NOP), u64::from(SVC)]
+                            .into_iter()
+                            .cycle()
+                            .take(4)
+                            .enumerate()
+                        {
+                            let value = if at % 2 == 1 {
+                                value | u64::from(NOP) << 32
+                            } else {
+                                value
+                            };
+                            lab.put(lab.regs(0) + VECTORS + 8 * at as u64, value);
+                        }
+                        lab.run(jit, 0, 100)
+                    };
+                    all.push(match step {
+                        0 => run(PLAIN, 0),
+                        1 => run(ALIAS, 0),
+                        2 => run(PLAIN + 32, 0),
+                        3 => run(LOW, PLAIN + 4),
+                        4 => run(LOW, ALIAS + 4),
+                        5 => run(LOW, ALIAS + 36),
+                        6 => run(LOW + 32, PLAIN + 16 * 2),
+                        7 => run(LOW + 64, PLAIN),
+                        8 => run(PLAIN + 64, PLAIN + 68),
+                        9 => run(PLAIN + 64, ALIAS + 68),
+                        10 => {
+                            lab.flush_page(ALIAS);
+                            continue;
+                        }
+                        11 => {
+                            lab.flush();
+                            continue;
+                        }
+                        12 => run(PLAIN + 96, 0),
+                        13 => run(LOW, PLAIN + 100),
+                        14 => run(LOW, ALIAS + 100),
+                        _ => {
+                            space ^= 1;
+                            lab.enter(space);
+                            continue;
+                        }
+                    });
+                }
+                // 最後に、どの古い物も残っていないか
+                for pc in [PLAIN + 96, ALIAS + 96, PLAIN, ALIAS, PLAIN + 32, PLAIN + 64] {
+                    lab.set_pc(0, pc);
+                    lab.put(lab.regs(0) + 8 * 4, LOW + 8 * 4096);
+                    all.push(lab.run(jit, 0, 100));
+                }
+                all
+            });
+        }
+        assert!(!TRANSLATES || lab.stats().translated > 10_000);
+        lab.finish();
+    });
+}
+
+/// 今の項目では読めない所を kwemu が動かし続け、別のページへ進む。そこも、機械語で書き換えた後に古いままにならない。
+#[test]
+fn pages_reached_through_stale_entries_match_kwemu() {
+    check(|lab| {
+        for removed in [PTE_EXECUTE, PTE_VALID] {
+            lab.compare(&format!("{removed:#x}"), |lab, jit| {
+                let target = LOW + 2 * 4096 + 4;
+                lab.code(0, 0, &[0xb900_0083, SVC]); // str w3, [x4]
+                lab.code(1, 0, &[UNTRANSLATED, b(1023)]);
+                lab.code(2, 0, &[UNTRANSLATED, UNTRANSLATED + 1, 0]);
+                lab.flush();
+                let run = |pc, budget| {
+                    lab.set_pc(0, pc);
+                    lab.put(lab.regs(0) + 8 * 3, u64::from(UNTRANSLATED + 7));
+                    lab.put(lab.regs(0) + 8 * 4, target);
+                    lab.run(jit, 0, budget)
+                };
+                // 書き込み用の表に入れてから、kwemu に項目を覚えさせ、フラッシュせずに外す
+                let mut all = vec![run(LOW, 100)];
+                lab.code(2, 1, &[UNTRANSLATED + 1]);
+                all.push(run(LOW + 4096, 1));
+                lab.map(0, 1, lab.entry(CODE + 1, ALL ^ removed));
+                for pc in [LOW + 4096, LOW, LOW + 2 * 4096] {
+                    all.push(run(pc, 100));
+                }
+                all
+            });
+        }
+        lab.finish();
+    });
+}
+
+/// カーネルが項目と中身を変えながら、1 つのページを読み書きする。
+#[test]
+fn changed_entries_match_kwemu() {
+    const PAGE: u64 = LOW + 8 * 4096;
+    check(|lab| {
+        let states = [
+            (DATA, RW),
+            (21, RW),
+            (DATA, RW ^ PTE_WRITE ^ DIRTY),
+            (DATA, RW ^ DIRTY),
+            (DATA, RW ^ PTE_ACCESSED),
+            (DATA, 0),
+        ];
+        let kinds = 2 + 3 * states.len();
+        for steps in sequences(kinds, STEPS) {
+            lab.compare(&format!("{steps:?}"), |lab, jit| {
+                lab.code(0, 0, &[0xf940_0086, SVC, 0xf900_0083, SVC]); // ldr x6, [x4]; str x3, [x4]
+                lab.put(lab.page(DATA) + 64, 1);
+                lab.put(lab.page(21) + 64, 2);
+                lab.flush();
+                let mut all = Vec::new();
+                for (number, step) in (1000..).zip(&steps) {
+                    let access = |store: u64| {
+                        lab.set_pc(0, LOW + 8 * store);
+                        lab.put(lab.regs(0) + 8 * 3, number);
+                        lab.put(lab.regs(0) + 8 * 4, PAGE + 64);
+                        lab.run(jit, 0, 100)
+                    };
+                    match step.checked_sub(2) {
+                        None => all.push(access(*step as u64)),
+                        Some(change) => {
+                            let (page, flags) = states[change / 3];
+                            lab.map(0, 8, lab.entry(page, flags));
+                            // カーネルが直に書いた物も見える
+                            lab.put(lab.page(DATA) + 64, number + 100);
+                            match change % 3 {
+                                0 => lab.flush_page(PAGE),
+                                1 => lab.flush(),
+                                _ => lab.enter(0),
+                            }
+                            all.push(access(0));
+                        }
+                    }
+                }
+                all
+            });
+        }
+        lab.finish();
+    });
+}
+
+/// フラッシュしない変更。権限を足したなら、フォールトの後すぐに使える。外したなら、フラッシュまでは前のままでもよいが、
+/// 結果は、前か後のどちらかになる。
+#[test]
+fn entries_changed_without_a_flush_are_old_or_new() {
+    const PAGE: u64 = LOW + 8 * 4096;
+    check(|lab| {
+        let weaker = [
+            RW ^ PTE_WRITE ^ DIRTY,
+            RW ^ DIRTY,
+            RW ^ PTE_ACCESSED,
+            RW ^ PTE_USER,
+            0,
+        ];
+        for flags in weaker {
+            for store in [0, 1] {
+                let access = |lab: &Lab, jit| {
+                    lab.set_pc(0, LOW + 8 * store);
+                    lab.put(lab.regs(0) + 8 * 4, PAGE);
+                    lab.run(jit, 0, 100)
+                };
+                let start = |lab: &Lab, flags| {
+                    lab.code(0, 0, &[0xf940_0086, SVC, 0xf900_0083, SVC]);
+                    lab.map(0, 8, lab.entry(DATA, flags));
+                    lab.flush();
+                };
+                lab.compare(&format!("足す {flags:#x} {store}"), |lab, jit| {
+                    start(lab, flags);
+                    let first = access(lab, jit);
+                    lab.map(0, 8, lab.entry(DATA, RW));
+                    vec![first, access(lab, jit), access(lab, jit)]
+                });
+                for jit in [false, true] {
+                    lab.put(lab.cpu + ICOUNT, 1000);
+                    lab.reset();
+                    start(lab, RW);
+                    assert_eq!(access(lab, jit).kind, KIND_SYSCALL);
+                    lab.map(0, 8, lab.entry(DATA, flags));
+                    let stale = access(lab, jit);
+                    assert!([KIND_SYSCALL, KIND_FAULT].contains(&stale.kind));
+                    lab.flush_page(PAGE);
+                    let faults = store == 1
+                        || flags & PTE_READ == 0
+                        || flags != weaker[0] && flags != weaker[1];
+                    let expected = if faults { KIND_FAULT } else { KIND_SYSCALL };
+                    assert_eq!(access(lab, jit).kind, expected, "{flags:#x} {store} {jit}");
+                }
+            }
+        }
+        lab.finish();
+    });
+}
+
+/// 続けた読み書き。前の命令の書き戻しと、残したフラグが、次に正しくつながる。
+#[test]
+fn sequences_of_accesses_match_kwemu() {
+    const LENGTH: usize = 15;
+    check(|lab| {
+        lab.reset();
+        map_data(lab);
+        let random = &mut Random(0x55);
+        let mut native = 0;
+        for _ in 0..MEMORY_ROUNDS {
+            let mut blocks = Vec::new();
+            for page in 0..CODE_PAGES {
+                for block in 0..(1024 / (LENGTH as u64 + 1)) {
+                    // 固定したレジスタが、どの役にもなるように混ぜる
+                    let mut order: Vec<u32> = (0..32).collect();
+                    for at in (1..order.len()).rev() {
+                        order.swap(at, random.below(at as u32 + 1) as usize);
+                    }
+                    // 番地に使う所の 31 は SP、他では XZR になる
+                    let registers = Registers {
+                        bases: &order[..8],
+                        indexes: &order[8..10],
+                        data: &order[10..],
+                    };
+                    let mut regs = random_registers(random, 0);
+                    fill_vectors(random, &mut regs);
+                    for index in registers.indexes {
+                        set_register(&mut regs, *index, u64::from(random.below(16)));
+                    }
+                    for base in registers.bases {
+                        let page = [8, 9, 16, 17][random.below(4) as usize];
+                        let region = REGIONS[random.below(3) as usize];
+                        let offset = u64::from(256 + random.below(3500));
+                        set_register(&mut regs, *base, region + 4096 * page + offset);
+                    }
+                    let words: Vec<_> = (0..LENGTH)
+                        .map(|_| match random.below(4) {
+                            0 => {
+                                let rd = registers.data[random.below(8) as usize];
+                                integer_word(random, if rd == 31 { registers.data[9] } else { rd })
+                            }
+                            _ => memory_word(random, &registers, true).word,
+                        })
+                        .chain([SVC])
+                        .collect();
+                    let index = block * (LENGTH as u64 + 1);
+                    lab.code(page, index, &words);
+                    blocks.push((LOW + 4096 * page + 4 * index, regs, words));
+                }
+            }
+            lab.flush();
+            let before = Contents::read(lab);
+            for (pc, mut regs, words) in blocks {
+                regs[PC as usize..PC as usize + 8].copy_from_slice(&pc.to_le_bytes());
+                for budget in [100, 1 + u64::from(random.below(LENGTH as u32))] {
+                    let stats = lab.stats();
+                    compare_from(lab, &regs, budget, &before, &|| {
+                        format!("{words:08x?} {budget}")
+                    });
+                    native += lab.stats().translated - stats.translated;
+                }
+            }
+        }
+        println!("機械語の命令 {native}、{:?}", lab.stats());
+        assert_eq!(lab.stats().refused, 0);
+        assert!(!TRANSLATES || native > MEMORY_ROUNDS * 256 * 8);
+        lab.finish();
+    });
+}
+
+/// 読み書きの命令を置き直す回数
+const MEMORY_ROUNDS: u64 = if cfg!(debug_assertions) { 1 } else { 12 };
+
+/// `bases` と重ならないレジスタ
+fn indexes(random: &mut Random, bases: &[u32]) -> [u32; 1] {
+    loop {
+        let index = random.below(31);
+        if !bases.contains(&index) {
+            return [index];
+        }
+    }
+}
+
+fn set_register(regs: &mut [u8], register: u32, value: u64) {
+    let at = 8 * register as usize;
+    regs[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn fill_vectors(random: &mut Random, regs: &mut [u8]) {
+    regs[VECTORS as usize..].fill_with(|| random.next() as u8);
+}
+
+/// `word` が `target` に触るように、番地のレジスタを決める。
+fn aim(random: &mut Random, regs: &mut [u8], word: &MemoryWord, target: u64) {
+    let mut index = 0;
+    if let Some(by) = &word.index {
+        index = random.value();
+        set_register(regs, by.register, index);
+    }
+    if let Some(base) = word.base {
+        set_register(regs, base, word.base_for(target, index));
+    }
 }
 
 /// 途中の表の項目が、無効か、大きいページの葉の形なら、その先はたどらない。

@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 
 use super::asm::Assembler;
 use super::registers::{ARGUMENT, BUDGET, REASON, STATE};
-use super::stubs::{field, pointed};
+use super::stubs::{field, indexed, pointed};
 use super::*;
 use crate::block::{ExitReason, LinkRef, MAX_INSNS, Site, Stub, StubRef, Translation};
 use crate::insn::{Data, Insn, Reg, SystemRegister, SystemValue};
@@ -21,6 +21,7 @@ use crate::state;
 
 mod flags;
 mod integer;
+mod memory;
 mod pins;
 
 use flags::{Kind, Test};
@@ -45,7 +46,9 @@ pub fn supports(insn: &Insn) -> bool {
         | Insn::TestBranch { .. }
         | Insn::BranchRegister { .. }
         | Insn::Syscall
-        | Insn::Nop => true,
+        | Insn::Nop
+        | Insn::Access(_)
+        | Insn::ZeroBlock { .. } => true,
         // FPCR と FPSR は、MXCSR と合わせて扱う必要があるため、浮動小数点の演算と一緒に足す
         Insn::ReadSystem { value, .. } => !matches!(
             value,
@@ -54,10 +57,8 @@ pub fn supports(insn: &Insn) -> bool {
         Insn::WriteSystem { register, .. } => {
             !matches!(register, SystemRegister::Fpcr | SystemRegister::Fpsr)
         }
-        // メモリの読み書きは、TLB と一緒に足す。CLREX を含む排他アクセスは、kwemu のモニタを使う
-        Insn::Access(_)
-        | Insn::ZeroBlock { .. }
-        | Insn::Exclusive { .. }
+        // CLREX を含む排他アクセスは、kwemu のモニタを使う
+        Insn::Exclusive { .. }
         | Insn::ClearExclusive
         | Insn::Atomic { .. }
         | Insn::CompareSwap { .. } => false,
@@ -111,6 +112,15 @@ enum Cold {
     },
     /// 割り込みがあった。`pc` へ、共通コードを通って進む (そこで戻る)
     Dispatch { jump: usize, pc: u64 },
+    /// TLB の組の 1 つ目が外れた。2 つ目が合えば `found` に戻る。`tag` は、組の先頭から数えた 1 つ目のタグの位置
+    SecondWay {
+        jump: usize,
+        site: usize,
+        found: usize,
+        tag: i32,
+    },
+    /// 番地が揃っていなかった。kwemu に [`Site`] の命令を任せる
+    Misaligned { jump: usize, site: usize },
 }
 
 pub(super) struct Builder {
@@ -244,6 +254,8 @@ impl Builder {
                 self.asm.set(REASON, ExitReason::Syscall as u64);
                 self.jump_stub(Stub::Exit);
             }
+            Insn::Access(access) => self.access(access),
+            Insn::ZeroBlock { address } => self.zero_block(address),
             Insn::ReadSystem { rt, value } => self.read_system(rt, value),
             Insn::WriteSystem { rt, register } => {
                 self.read(Gpr::Rax, rt);
@@ -407,7 +419,9 @@ impl Builder {
         while let Some(cold) = self.cold.pop_front() {
             let (Cold::Budget { jump, .. }
             | Cold::SideExit { jump, .. }
-            | Cold::Dispatch { jump, .. }) = cold;
+            | Cold::Dispatch { jump, .. }
+            | Cold::SecondWay { jump, .. }
+            | Cold::Misaligned { jump, .. }) = cold;
             self.asm.patch_here(jump);
             match cold {
                 Cold::Budget { start, .. } => self.leave_at(start, Stub::Budget),
@@ -426,6 +440,10 @@ impl Builder {
                     self.asm.set(ARGUMENT, pc);
                     self.jump_stub(Stub::Dispatch);
                 }
+                Cold::SecondWay {
+                    site, found, tag, ..
+                } => self.second_way(site, found, tag),
+                Cold::Misaligned { site, .. } => self.leave_at(site, Stub::Step),
             }
         }
         Translation {

@@ -76,6 +76,8 @@ pub struct Input {
     fields: [u64; 4],
     entries: Vec<Entry>,
     pages: Vec<Vec<u8>>,
+    /// V0〜V31
+    vectors: Vec<u8>,
     interrupt: u32,
     /// 残りと関係なく、進んだ命令の数だけで決まる値
     retired: u64,
@@ -133,6 +135,7 @@ impl Input {
                     page
                 })
                 .collect(),
+            vectors: (0..512).map(|_| rng.next() as u8).collect(),
             interrupt: u32::from(rng.below(4) == 0),
             retired: rng.next() >> 20,
             entries,
@@ -166,6 +169,8 @@ pub struct Machine<'a> {
     /// ページの番地
     hosts: Vec<u64>,
     interrupt_word: u64,
+    /// V0 の番地
+    vectors: u64,
     /// 照合が一致した TLB と、読み書きの別
     matched: HashSet<(usize, bool)>,
     initial: [u64; 16],
@@ -644,6 +649,7 @@ impl<'a> Machine<'a> {
                 .map(|(page, _)| place(&mut rng, 0x60 + page as u64))
                 .collect(),
             interrupt_word: place(&mut rng, 0x53) + 0x124,
+            vectors: place(&mut rng, 0x54) + 0x120,
             matched: HashSet::new(),
             initial: registers,
             budget,
@@ -915,6 +921,9 @@ impl<'a> Machine<'a> {
         if address == state(state::INTERRUPT_WORD) && size == Size::B8 {
             return Ok(self.interrupt_word);
         }
+        if address == state(state::VECTOR_REGISTERS) && size == Size::B8 {
+            return Ok(self.vectors);
+        }
         if address == state(state::COUNTER) && size == Size::B8 {
             return Ok(self.counter);
         }
@@ -953,6 +962,19 @@ impl<'a> Machine<'a> {
 
     fn memory(&mut self, at: usize, address: u64, size: Size, store: Option<u64>) -> Outcome<u64> {
         let bytes = usize::from(size.bytes());
+        // 番地が決まった距離なので、予測が外れた先でも、必ず範囲の中になる
+        let vector = address.wrapping_sub(self.vectors) as usize;
+        if vector < 512 && vector + bytes <= 512 {
+            let register = &mut self.input.vectors[vector..vector + bytes];
+            let mut value = [0; 8];
+            value[..bytes].copy_from_slice(register);
+            if let Some(store) = store
+                && !self.speculative
+            {
+                register.copy_from_slice(&store.to_le_bytes()[..bytes]);
+            }
+            return Ok(u64::from_le_bytes(value));
+        }
         let slack = if self.speculative { SLACK } else { 0 };
         let within = |host: u64| {
             let offset = address.wrapping_sub(host);
@@ -986,7 +1008,7 @@ impl<'a> Machine<'a> {
 }
 
 /// 終わり、進んだ数、ゲストの状態。FLAGS は、意味のあるビットだけ
-type Visible = (End, i64, [u64; 32], [u64; 4], Vec<Vec<u8>>);
+type Visible = (End, i64, [u64; 32], [u64; 4], Vec<Vec<u8>>, Vec<u8>);
 
 fn visible(machine: Machine, end: End) -> Visible {
     let used = machine.budget - machine.cpu.get(Gpr::R14) as i64;
@@ -994,10 +1016,11 @@ fn visible(machine: Machine, end: End) -> Visible {
         registers,
         mut fields,
         pages,
+        vectors,
         ..
     } = machine.input;
     fields[1] &= !0xffff | 0xc101;
-    (end, used, registers, fields, pages)
+    (end, used, registers, fields, pages, vectors)
 }
 
 /// 1 つの入力で動かし、決まりを破らないことを確かめる

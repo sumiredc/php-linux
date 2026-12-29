@@ -25,6 +25,8 @@ mod features;
 mod guest;
 mod insn;
 mod state;
+#[cfg(target_arch = "x86_64")]
+mod tlb;
 mod x86;
 
 use std::cell::Cell;
@@ -163,6 +165,8 @@ impl Jit {
 
     /// 全て `kwemu` に任せ、命令の数だけを数える。条件は [`Jit::run`] と同じ。
     pub fn pass(&self, guest: &Guest, kwemu: impl Fn() -> u32) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        self.engine.borrow_mut().lose_track();
         let before = guest.icount();
         let kind = kwemu();
         let mut stats = self.stats.get();
@@ -174,6 +178,11 @@ impl Jit {
 
     /// kwemu のフラッシュが済んだ後に呼ぶ。
     ///
-    /// 変換した物は、動かす前に毎回、今のページテーブルとコードに照らすため、捨てる物はない (`engine.rs`)。
-    pub fn flush(&self, _flush: Flush) {}
+    /// 機械語は、動かす前に毎回、今のページテーブルとコードに照らすため、捨てるのは TLB だけになる (`tlb.rs`)。
+    pub fn flush(&self, flush: Flush) {
+        #[cfg(target_arch = "x86_64")]
+        self.engine.borrow_mut().flush(flush);
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = flush;
+    }
 }

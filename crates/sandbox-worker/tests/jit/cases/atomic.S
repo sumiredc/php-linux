@@ -83,6 +83,14 @@
 	subs	x28, x28, #1
 	b.ne	1b
 2:	ldar	x14, [x6]
+	mov	x28, #RETRY
+1:	ldxr	x19, [x0]		// a plain store to the same place does too
+	str	x6, [x0]
+	stxr	w20, x1, [x0]		// passes
+	cbz	w20, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	ldr	x21, [x0]
 	// LDAPR, which kwemu runs as LDAR (of every size; no feature)
 	.inst	0xf8bfc00f		// ldapr x15, [x0]
 	.inst	0xb8bfc010		// ldapr w16, [x0]

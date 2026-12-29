@@ -428,6 +428,62 @@ fn blocks_that_leave_early_still_progress() {
     }
 }
 
+/// LDR X6, [X8] と STR X6, [X8]
+const LOAD: u32 = 0xf940_0106;
+const STORE: u32 = 0xf900_0106;
+
+/// 読み書きも機械語だけで動く。補充できない番地では、その命令だけを kwemu に任せる。
+#[test]
+fn accesses_run_as_machine_code() {
+    let mut machine = Machine::new(2, Limits::DEFAULT);
+    let entry = (PAGES + 4096) >> 12 << 10 | LEAF | PTE_WRITE | PTE_DIRTY;
+    machine.put(TABLES + 12288 + 8, entry);
+    machine.code(0, &[LOAD, STORE, NOP, b(-3)]);
+    let data = PC0 + 4096;
+    machine.put(REGS + 8 * 8, data + 8);
+    assert_eq!(machine.counted(PC0, 100).1.kwemu, 0);
+    // フラッシュの後も、1 度の補充で続く
+    for flush in [
+        Flush::All,
+        Flush::AddressSpace(TABLES),
+        Flush::Range {
+            start: data,
+            end: data + 1,
+        },
+    ] {
+        machine.engine.flush(flush);
+        assert_eq!(machine.counted(PC0, 100).1.kwemu, 0);
+    }
+    // ページをまたぐ。kwemu の代わりは、何もせずに進める
+    machine.put(REGS + 8 * 8, data + 4092);
+    assert_eq!(machine.counted(PC0, 100).1.kwemu, 50);
+    // 実行したページへの書き込みだけを任せる
+    machine.put(REGS + 8 * 8, data + 16);
+    machine.code(1024, &[SVC]);
+    assert_eq!(machine.run(data, 9).kind, KIND_SYSCALL);
+    assert_eq!(machine.counted(PC0, 100).1.kwemu, 25);
+    machine.engine.flush(Flush::All);
+    assert_eq!(machine.counted(PC0, 100).1.kwemu, 0);
+    // 別の道で kwemu が動いた後は、全体のフラッシュまで書かない
+    machine.engine.lose_track();
+    assert_eq!(machine.counted(PC0, 100).1.kwemu, 25);
+    machine.engine.flush(Flush::All);
+    assert_eq!(machine.counted(PC0, 100).1.kwemu, 0);
+    assert_eq!(machine.stats.get().refused, 0);
+}
+
+/// 補充しても外れ続けるブロックは、同じ所を繰り返さず、1 命令ずつ進む。
+#[test]
+fn repeated_misses_still_progress() {
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    machine.engine.sabotage = Some(|t| *t = leaving(t.insns, t.metered, 0, Stub::Miss));
+    machine.code(0, &[LOAD, LOAD, LOAD, b(-3)]);
+    machine.put(REGS + 8 * 8, PC0);
+    let (actual, stats) = machine.counted(PC0, 50);
+    assert_eq!(actual, end(KIND_BUDGET, PC0 + 4 * (50 % 4), 0, 50));
+    assert_eq!((stats.translated, stats.kwemu, stats.refused), (0, 50, 0));
+}
+
 /// 側出口は、飛ばした命令を数えない。
 #[test]
 fn side_exits_count_only_retired_instructions() {
@@ -515,13 +571,17 @@ fn translating_fits_in_a_small_stack() {
             assert_eq!(machine.run(PC0, budget).retired, budget);
         }
         // 機械語の長い命令、途中の分岐、フラグの書き出しが続くブロック:
-        // adcs x9, x10, x11; rbit x9, x10; sdiv x9, x10, x11; ccmp x9, x10, #5, hi; tbz x9, #3, +32
+        // adcs x9, x10, x11; rbit x9, x10; sdiv x9, x10, x11; ccmp x9, x10, #5, hi; tbz x9, #3, +32;
+        // stp q0, q1, [x9], #32; ldar x9, [x10]; dc zva, x9
         let long = [
             0xba0b_0149,
             0xdac0_0149,
             0x9acb_0d49,
             0xfa4a_8125,
             0x3618_0109,
+            0xac81_0520,
+            0xc8df_fd49,
+            0xd50b_7429,
         ];
         for word in long {
             machine.code(0, &[word; 64]);
