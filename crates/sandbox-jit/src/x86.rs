@@ -19,6 +19,13 @@ mod tests;
 pub mod translate;
 pub mod verify;
 
+use crate::features::Features;
+
+/// ゲストで有効な拡張 `guest` のうち、変換してよい物。どれも、ホストの拡張を使わずに変換する
+pub fn usable(guest: Features) -> Features {
+    guest
+}
+
 /// 汎用レジスタ。符号の番号は [`asm`] と [`decode`] が別々に持つ
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gpr {

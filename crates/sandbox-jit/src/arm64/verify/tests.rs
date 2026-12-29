@@ -1,5 +1,5 @@
-//! 拒否の例は、go-linux の `verify_test.go` のうち、メモリ、連結、浮動小数点、アトミックに依らない物を全て移した
-//! (`LICENSE-go-linux`)。
+//! 拒否の例は、go-linux の `verify_test.go` のうち、浮動小数点に依らない物を全て移した (`LICENSE-go-linux`)。メモリの形は
+//! [`memory`]、連結と付随情報は [`links`] にある。通した変種が安全なことは、[`machine`] で確かめる。
 
 use super::super::asm::{encode, shifted};
 use super::super::stubs::jump_to;
@@ -7,8 +7,12 @@ use super::super::translate::tests::{Rng, decoded, random_block, with_side_exit}
 use super::super::translate::translate;
 use super::*;
 use crate::block::{LinkRef, Site, StubRef};
+use crate::features::Features;
 use crate::insn::{LogicOp, UnaryOp};
 
+mod links;
+mod machine;
+mod memory;
 #[cfg(target_arch = "aarch64")]
 mod run;
 
@@ -48,7 +52,12 @@ impl Edit {
     }
 
     fn check_as(&self, metered: bool) -> Result<(), Refusal> {
-        verify(PC, &self.finish(), metered, 0..0)
+        // 変換器は、最初の番号から入れておく
+        verify(PC, &self.finish(), metered, 0..self.links())
+    }
+
+    fn links(&self) -> u32 {
+        self.translation.links.len() as u32
     }
 
     fn finish(&self) -> Translation {
@@ -95,6 +104,12 @@ impl Edit {
         edit.words.splice(2..2, words);
         for stub in &mut edit.translation.stubs {
             stub.at += 4 * insns.len();
+        }
+        for link in &mut edit.translation.links {
+            link.at += 4 * insns.len();
+        }
+        for site in &mut edit.translation.sites {
+            site.at += 4 * insns.len();
         }
         let exit = edit.stub(Stub::Budget) - 1;
         edit.put(1, if_exhausted(1, exit));
@@ -241,7 +256,12 @@ fn changes_of_the_model_are_refused() {
     refused("SP を読む", Reason::ReservedRegister, {
         add_sub(false, X0, Reg::Sp, 0)
     });
-    for offset in [state::EXIT_PC, state::LINKED_COUNT, state::VECTOR_REGISTERS] {
+    for offset in [
+        state::EXIT_REASON,
+        state::EXIT_PC,
+        state::LINK_SLOT,
+        state::LINKED_COUNT,
+    ] {
         let insn = load(SCRATCH[3], offset);
         refused("状態の、許していない欄を読む", Reason::Access, insn);
     }
@@ -291,7 +311,8 @@ fn changes_of_the_model_are_refused() {
             e.put(at - 1, insn);
         });
     }
-    base.refused(
+    // br x0
+    Edit::of(&[0xd61f_0000], false).refused(
         "ホストの値で次へ進む",
         Reason::ReservedRegister,
         |e| {
@@ -308,7 +329,7 @@ fn changes_of_the_model_are_refused() {
             },
         );
     });
-    base.refused("止めてある間接分岐", Reason::Undecodable, |e| {
+    base.refused("止めてある間接分岐", Reason::IndirectBranch, |e| {
         e.put(
             2,
             Insn::BranchRegister {
@@ -346,9 +367,13 @@ fn exits_pass_what_the_run_loop_expects() {
         e.put(at - 2, constant(X0, 0));
     });
     for stub in [Stub::Miss, Stub::Step, Stub::Unlinked] {
-        base.refused("まだ使わない共通コード", Reason::StubRef, |e| {
-            e.translation.stubs[0].stub = stub;
-        });
+        base.refused(
+            "番地のない共通コード",
+            Reason::StubArgument,
+            |e| {
+                e.translation.stubs[0].stub = stub;
+            },
+        );
     }
     base.refused(
         "理由のない所から Budget へ",
@@ -378,7 +403,7 @@ fn metered_blocks_charge_each_instruction() {
     let budget = base.stubs(Stub::Budget);
     let last = budget[4];
 
-    base.refused("払い戻し", Reason::Charge, |e| {
+    base.refused("課金の代わりの払い戻し", Reason::Site, |e| {
         e.put(e.meter(1), add_sub(false, BUDGET, BUDGET, 1));
     });
     base.refused("課金の列にない払い戻し", Reason::Refund, |e| {
@@ -396,13 +421,13 @@ fn metered_blocks_charge_each_instruction() {
             e.put(last - 1, address(last - 1, target));
         });
     }
-    base.refused("課金を 1 つ省く", Reason::Charge, |e| {
+    base.refused("課金を 1 つ省く", Reason::Site, |e| {
         let at = e.meter(2);
         e.words[at..at + 2].fill(0xd280_001f); // movz xzr, #0
     });
     base.refused(
         "別の所で作った番地で、出口に入る",
-        Reason::BudgetExit,
+        Reason::Unreachable,
         |e| {
             let at = e.meter(3) + 2;
             e.put(at, address(at, 0));
@@ -455,15 +480,19 @@ fn refunds_are_less_than_the_charge() {
         "本体から budget の出口へ",
         Reason::BudgetExit,
         |e| {
-            e.put(2, if_zero(true, X0, 2, exit));
+            e.put(3, if_zero(true, X0, 3, exit));
         },
     );
-    base.refused(
+    // cbz x0, .+8; nop; add x1, x1, #1; add x1, x1, #1; svc #0
+    let longer = Edit::of(&[0xb400_0040, NOP, 0x9100_0421, 0x9100_0421, SVC], false);
+    longer.refused(
         "番地を作って、出口の分岐へ",
         Reason::BudgetExit,
         |e| {
-            e.put(2, address(2, 0));
-            e.put(3, if_zero(true, X0, 3, exit + 1));
+            let at = e.find(0, 0x9100_0421);
+            let exit = e.stub(Stub::Budget);
+            e.put(at, address(at, 0));
+            e.put(at + 1, if_zero(true, X0, at + 1, exit));
         },
     );
     base.refused(
@@ -511,7 +540,7 @@ fn metadata_is_not_trusted() {
     assert_eq!(metered.check_as(false), shape(0));
     assert_eq!(whole.check_as(true), shape(0));
 
-    metered.refused("始めの課金が site にない", Reason::Site, |e| {
+    metered.refused("始めの課金が site にない", Reason::Charge, |e| {
         e.translation.sites.remove(0);
         for site in &mut e.translation.sites {
             site.insn -= 1;
@@ -527,7 +556,7 @@ fn metadata_is_not_trusted() {
     metered.refused("多すぎる", Reason::Site, |e| {
         e.translation.sites.push(Site { at: 40, insn: 4 });
     });
-    metered.refused("命令の数が多い", Reason::Site, |e| {
+    metered.refused("命令の数が多い", Reason::StubArgument, |e| {
         e.translation.insns += 1
     });
     for at in [1, 2, 4 * metered.words.len(), usize::MAX, usize::MAX - 3] {
@@ -535,12 +564,13 @@ fn metadata_is_not_trusted() {
             e.translation.sites[3].at = at;
         });
     }
-    metered.refused("課金でない所", Reason::Refund, |e| {
+    metered.refused("課金でない所", Reason::Charge, |e| {
         e.translation.sites[3].at += 8;
     });
-    whole.refused("使わない site", Reason::Site, |e| {
-        e.translation.sites.push(Site { at: 8, insn: 0 });
-    });
+    // 誰も指さない site は、害がない (x86_64 も通す)
+    let mut unused = whole.clone();
+    unused.translation.sites.push(Site { at: 8, insn: 0 });
+    assert_eq!(unused.check(), Ok(()));
     for insns in [0, MAX_INSNS + 1] {
         whole.refused("命令の数", Reason::Shape, |e| {
             e.translation.insns = insns
@@ -560,8 +590,6 @@ fn metadata_is_not_trusted() {
     whole.refused("連結", Reason::LinkRef, |e| {
         e.translation.links.push(LinkRef { at: 0, pc: PC });
     });
-    let numbered = verify(PC, &whole.finish(), false, 0..1);
-    assert_eq!(numbered.unwrap_err().reason, Reason::LinkRef);
 
     let length = 4 * whole.words.len();
     for at in (0..length + 8).chain([usize::MAX - 3, usize::MAX]) {
@@ -594,10 +622,10 @@ fn loops_check_the_interrupt() {
             e.put(3, constant(REASON, 5));
         },
     );
-    base.refused("番地の試験で戻る", Reason::Interrupt, |e| {
+    base.refused("番地の試験で戻る", Reason::HostValue, |e| {
         e.put(3, constant(X0, 0));
     });
-    base.refused("64 ビットの試験", Reason::Interrupt, |e| {
+    base.refused("64 ビットの試験", Reason::HostValue, |e| {
         e.put(4, if_zero(true, REASON, 4, 0));
     });
     base.refused("割り込みがあれば戻る", Reason::Interrupt, |e| {
@@ -622,9 +650,8 @@ fn loops_check_the_interrupt() {
     });
     base.refused(
         "割り込みを確かめない側から出る",
-        Reason::HostValue,
+        Reason::StubArgument,
         |e| {
-            // 先頭へ戻らない試験には、ゲストの値しか使えない
             e.put(4, if_zero(false, REASON, 4, 5));
         },
     );
@@ -714,6 +741,16 @@ fn host_values_stay_out_of_the_guest() {
                     rd: first,
                     value: 0,
                     shift: 0,
+                }),
+            ),
+            (
+                "CRC32 へ",
+                Insn::Data(Data::Crc32 {
+                    castagnoli: false,
+                    size: 3,
+                    rd: X0,
+                    rn: X0,
+                    rm: first,
                 }),
             ),
             (
@@ -1063,12 +1100,22 @@ fn only_the_listed_fields_are_accessed() {
         let slot = (offset + 256) / 8;
         let aligned = offset % 8 == 0;
         let homed = matches!(slot, 0..=15 | 19..=23 | 30);
-        let guest = aligned && (slot < 32 && !homed || offset == state::THREAD_POINTER);
+        let others = [
+            state::THREAD_POINTER,
+            state::MONITOR_ADDRESS,
+            state::MONITOR_SIZE,
+        ];
+        let guest = aligned && (slot < 32 && !homed || others.contains(&offset));
         let mut edit = base.clone();
         edit.put(at, store(X3, offset));
         assert_eq!(edit.check().is_ok(), guest, "{offset}");
         edit.put(at, load(SCRATCH[2], offset));
-        let read_only = [state::COUNTER, state::INTERRUPT_WORD].contains(&offset);
+        let read_only = [
+            state::COUNTER,
+            state::INTERRUPT_WORD,
+            state::VECTOR_REGISTERS,
+        ]
+        .contains(&offset);
         assert_eq!(edit.check().is_ok(), guest || read_only, "{offset}");
         for size in 0..3 {
             refused("一部だけ", access(AccessOp::Store, size, X3, STATE, offset));
@@ -1077,8 +1124,15 @@ fn only_the_listed_fields_are_accessed() {
     }
     let sp = state::register(Reg::Sp).unwrap();
     for op in [AccessOp::Load, AccessOp::Store] {
-        refused("ゲストの値を番地にする", access(op, 3, X3, X1, 0));
-        refused("ゲストの値を番地にする", access(op, 2, X3, X1, 0));
+        for size in 0..4 {
+            base.refused(
+                "ゲストの値を番地にする",
+                Reason::GuestAccess,
+                |e| {
+                    e.put(at, access(op, size, X3, X1, 0));
+                },
+            );
+        }
         let pair = DataRegisters::GeneralPair(X3, X1);
         let address = AddressMode::Offset {
             base: STATE,
@@ -1124,7 +1178,6 @@ fn other_words_are_refused() {
         (0x9000_0011, Reason::Undecodable),      // adrp x17, .
         (0x1000_0000, Reason::Undecodable),      // adr x0, .
         (0x1000_0011 | 1 << 29, Reason::Target), // adr x17, .+1
-        (0x9ac3_4c20, Reason::Undecodable),      // crc32x w0, w1, x3
         (0xf820_0020, Reason::Undecodable),      // ldadd x0, x0, [x1]
         (0xc85f_7c20, Reason::Undecodable),      // ldxr x0, [x1]
         (0x9400_0001, Reason::Barrier),          // bl .+4
@@ -1139,6 +1192,10 @@ fn other_words_are_refused() {
     ] {
         base.refused(&format!("{word:#x}"), reason, |e| e.words[at] = word);
     }
+    // CRC32 は、ホストにあれば通る
+    let mut edit = base.clone();
+    edit.words[at] = 0x9ac3_4c20; // crc32x w0, w1, x3
+    assert_eq!(edit.check().is_ok(), extensions() != Features::NONE);
     // BL は、止めてあっても通さない
     let jump = base.stub(Stub::Budget);
     base.refused("BL", Reason::Undecodable, |e| {
@@ -1151,7 +1208,7 @@ fn other_words_are_refused() {
 fn speculation_past_a_jump_is_stopped() {
     let base = Edit::of(&[0xb400_0040, NOP, NOP], false);
     let jumps: Vec<_> = (0..base.words.len())
-        .filter(|at| base.words[*at] >> 26 == 5)
+        .filter(|at| base.words[*at] >> 26 == 5 || base.words[*at] & !0x3e0 == 0xd61f_0000)
         .collect();
     assert_eq!(jumps.len(), 3);
     for at in jumps {
@@ -1197,7 +1254,8 @@ fn any_input_is_refused_or_accepted() {
                 let at = rng.below(changed.code.len());
                 changed.code[at] ^= 1 << rng.below(8);
             }
-            if verify(PC, &changed, changed.metered, 0..0).is_ok() {
+            let links = 0..changed.links.len() as u32;
+            if verify(PC, &changed, changed.metered, links).is_ok() {
                 accepted += 1;
                 assert_forbidden_registers_are_unused(&changed);
             }

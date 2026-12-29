@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::insn::{
-    Access, AccessOp, AddressMode, BitfieldOp, Data, DataRegisters, LogicOp, Operand, Shift,
-    SystemRegister, SystemValue, UnaryOp,
+    Access, AccessOp, AddressMode, BitfieldOp, Data, DataRegisters, Extend, LogicOp, Operand,
+    Shift, SystemRegister, SystemValue, UnaryOp,
 };
 
 #[cfg(test)]
@@ -172,11 +172,78 @@ impl Assembler {
         }));
     }
 
+    /// `[base, index, LSL #amount]`。`amount` は 0 か `size`
+    pub fn indexed(
+        &mut self,
+        op: AccessOp,
+        size: u8,
+        rt: Reg,
+        (base, index): (Reg, Reg),
+        amount: u8,
+    ) {
+        self.emit(Insn::Access(Access {
+            op,
+            size,
+            data: DataRegisters::General(rt),
+            address: AddressMode::Indexed {
+                base,
+                index,
+                extend: Extend {
+                    signed: false,
+                    size: 3,
+                },
+                amount,
+            },
+            aligned: false,
+        }));
+    }
+
+    /// `rn` の `low` ビット目からの `width` ビットを取り出す。
+    pub fn extract(&mut self, op: BitfieldOp, rd: Reg, rn: Reg, low: u32, width: u32) {
+        self.data(Data::Bitfield {
+            sf: true,
+            op,
+            rd,
+            rn,
+            rotate: low as u8,
+            last: (low + width - 1) as u8,
+        });
+    }
+
+    /// `rt` が 0 でなければ分岐する。
+    pub fn jump_if_set(&mut self, sf: bool, rt: Reg) -> usize {
+        self.open(Insn::CompareBranch {
+            sf,
+            nonzero: true,
+            rt,
+            offset: 0,
+        })
+    }
+
+    /// 連結の番号 `index` ([`crate::state::link_index`]) を入れ、位置を返す。番号は後で [`number_link`] が書くため、値に
+    /// よらず、いつも同じ 2 語にする
+    pub fn link_number(&mut self, rd: Reg, index: u32) -> usize {
+        let at = self.position();
+        for word in link_words(rd, index) {
+            self.word(word);
+        }
+        at
+    }
+
     /// 割り込みがなければ、`rt` が 0 になる。
     pub fn read_interrupt(&mut self, rt: Reg) {
         self.load(rt, registers::STATE, crate::state::INTERRUPT_WORD);
         self.load_word(rt, rt);
     }
+}
+
+/// `rd` に連結の番号を入れる、MOVZ と MOVK
+pub fn link_words(rd: Reg, index: u32) -> [u32; 2] {
+    let [low, high] = [index & 0xffff, index >> 16];
+    [
+        0xd280_0000 | low << 5 | number(rd),
+        0xf2a0_0000 | high << 5 | number(rd),
+    ]
 }
 
 pub fn shifted(rm: Reg, shift: Shift, amount: u32) -> Operand {
@@ -289,38 +356,58 @@ fn encode_access(access: Access) -> u32 {
         address,
         ..
     } = access;
-    let load = match op {
-        AccessOp::Load => 1 << 22,
-        AccessOp::Store => 0,
-        _ => panic!("符号化できない読み書き: {access:?}"),
+    let invalid = || -> ! { panic!("符号化できない読み書き: {access:?}") };
+    let op = match (op, size) {
+        (AccessOp::Store, 0..=3) => 0,
+        (AccessOp::Load, 0..=3) => 1,
+        (AccessOp::LoadSigned64, 0..=2) => 2,
+        (AccessOp::LoadSigned32, 0..=1) => 3,
+        _ => invalid(),
     };
     match (data, address) {
-        // LDUR、STUR
         (DataRegisters::General(rt), AddressMode::Offset { base, offset }) => {
-            let word = 0x3800_0000 | u32::from(size) << 30 | load;
-            word | field(offset, 9) << 12 | number_or_sp(base) << 5 | number(rt)
+            let word = u32::from(size) << 30 | op << 22;
+            let place = match offset {
+                // LDUR、STUR
+                -256..256 => 0x3800_0000 | field(offset, 9) << 12,
+                // LDR、STR の、大きさを単位にした距離
+                _ if offset > 0 && offset % (1 << size) == 0 && offset >> size < 1 << 12 => {
+                    0x3900_0000 | ((offset >> size) as u32) << 10
+                }
+                _ => invalid(),
+            };
+            word | place | number_or_sp(base) << 5 | number(rt)
         }
-        // LDP、STP
+        // LDP、STP、LDPSW
         (DataRegisters::GeneralPair(rt, rt2), AddressMode::Offset { base, offset })
-            if size == 3 && offset % 8 == 0 =>
+            if size >= 2 && offset % (1 << size) == 0 && op < 3 =>
         {
-            let word = 0xa900_0000 | load | field(offset / 8, 7) << 15;
+            let (form, load) = match (size, op) {
+                (3, _) => (2, op),
+                (_, 2) => (1, 1),
+                _ => (0, op),
+            };
+            let word = 0x2900_0000 | form << 30 | load << 22 | field(offset >> size, 7) << 15;
             word | number(rt2) << 10 | number_or_sp(base) << 5 | number(rt)
         }
-        // LDR Xt, [Xn, Xm, LSL #3]
+        // [Xn, Xm] と [Xn, Xm, LSL #size]
         (
             DataRegisters::General(rt),
             AddressMode::Indexed {
                 base,
                 index,
-                extend,
-                amount: 3,
+                extend:
+                    Extend {
+                        signed: false,
+                        size: 3,
+                    },
+                amount,
             },
-        ) if size == 3 && extend.size == 3 && !extend.signed => {
-            let word = 0xf820_7800 | load | number(index) << 16;
-            word | number_or_sp(base) << 5 | number(rt)
+        ) if amount == 0 || amount == size => {
+            let word = 0x3820_6800 | u32::from(size) << 30 | op << 22 | number(index) << 16;
+            word | u32::from(amount > 0) << 12 | number_or_sp(base) << 5 | number(rt)
         }
-        _ => panic!("符号化できない読み書き: {access:?}"),
+        _ => invalid(),
     }
 }
 
@@ -544,7 +631,16 @@ fn encode_data(data: Data) -> u32 {
         Data::MultiplyHigh { signed, rd, rn, rm } => {
             0x9b40_7c00 | u32::from(!signed) << 23 | three(rd, rn, rm)
         }
-        Data::Crc32 { .. } => panic!("符号化できない演算: {data:?}"),
+        Data::Crc32 {
+            castagnoli,
+            size,
+            rd,
+            rn,
+            rm,
+        } => {
+            let word = 0x1ac0_4000 | sf(size == 3) | u32::from(castagnoli) << 12;
+            word | u32::from(size) << 10 | three(rd, rn, rm)
+        }
     }
 }
 

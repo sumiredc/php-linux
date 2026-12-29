@@ -13,12 +13,7 @@ use crate::decode::decode;
 use crate::guest::Permission;
 use crate::state;
 
-/// 途中で戻るブロックを、x86_64 の機械語で書く。aarch64 の検証器は、[`Stub::Miss`] と [`Stub::Step`] をまだ通さない (#63)
-#[cfg(target_arch = "x86_64")]
 mod leaving;
-
-/// 直接の分岐を、連結の表でつなぐか。aarch64 では、まだジャンプキャッシュだけを使う (#63)
-const LINKS_BLOCKS: bool = cfg!(target_arch = "x86_64");
 
 const NOP: u32 = 0xd503_201f;
 const SVC: u32 = 0xd400_0001;
@@ -341,12 +336,7 @@ fn a_full_code_area_starts_over() {
     machine.code(0, &[NOP, NOP, b(-2)]);
     let empty = machine.engine.area.next();
     machine.run(PC0, 6);
-    // aarch64 のブロックは、まだ連結を使わない
-    if LINKS_BLOCKS {
-        machine.engine.area.skip_links(crate::code::LINKS - 1);
-    } else {
-        machine.engine.area.fill(64);
-    }
+    machine.engine.area.skip_links(crate::code::LINKS - 1);
     // 1 命令ごとに引く版が入らない所と、新しいブロックが入らない所
     machine.rewrite(0, &[NOP, NOP, b(2)]);
     machine.rewrite(4, &[SVC]);
@@ -395,10 +385,8 @@ fn refused_blocks_run_in_kwemu() {
 const LOAD: u32 = 0xf940_0106;
 const STORE: u32 = 0xf900_0106;
 
-/// 読み書きも機械語だけで動く。補充できない番地では、その命令だけを kwemu に任せる。aarch64 では、まだ全て kwemu に
-/// 任せる (#63)
+/// 読み書きも機械語だけで動く。補充できない番地では、その命令だけを kwemu に任せる。
 #[test]
-#[cfg(target_arch = "x86_64")]
 fn accesses_run_as_machine_code() {
     let mut machine = Machine::new(2, Limits::DEFAULT);
     let entry = (PAGES + 4096) >> 12 << 10 | LEAF | PTE_WRITE | PTE_DIRTY;
@@ -661,9 +649,8 @@ fn chained_blocks_do_not_return() {
     }
     // 直接の分岐は 3 か所。間接の分岐は、連結の表を使わない
     let linked = machine.engine.area.links().filter(|link| link.2);
-    let expected = if LINKS_BLOCKS { 3 } else { 0 };
-    assert_eq!(linked.count(), expected as usize);
-    assert_eq!(machine.stats.get().linked, expected);
+    assert_eq!(linked.count(), 3);
+    assert_eq!(machine.stats.get().linked, 3);
 }
 
 /// つないだ輪も、命令数がどこで尽きても、その命令で止まる。
@@ -861,7 +848,7 @@ fn random_changes_match_a_model() {
         }
         let stats = machine.stats.get();
         assert_eq!((stats.kwemu, stats.refused), (0, 0));
-        assert!(stats.linked > 300 || !LINKS_BLOCKS, "{stats:?}");
+        assert!(stats.linked > 300, "{stats:?}");
         assert_eq!(resets > 10, limits.versions < 100, "{resets}");
     }
 }
