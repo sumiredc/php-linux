@@ -36,6 +36,11 @@ macro_rules! probes_without_a_device {
                 Ok(ENODEV as $type)
             }
         )*}
+
+        /// 名前と関数。`vm/hostile.rs` で使う
+        #[cfg(all(test, kernel_linked))]
+        pub(crate) const PROBES: &[(&str, *const ())] =
+            &[$((stringify!($name), $name as *const ())),*];
     };
 }
 
@@ -64,6 +69,10 @@ macro_rules! absent_functions {
                 Err(Trap::Unreachable)
             }
         )*}
+
+        #[cfg(all(test, kernel_linked))]
+        pub(crate) const ABSENT: &[(&str, *const ())] =
+            &[$((stringify!($name), $name as *const ())),*];
     };
 }
 
@@ -116,4 +125,36 @@ absent_functions! {
     w2c_unkernel_wasm_driver_virtio_set_features
     w2c_unkernel_wasm_driver_virtio_status
     w2c_unkernel_wasm_snapshot_point
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handle::Handle;
+    use crate::memory::Memory;
+    use crate::wasi::Wasi;
+
+    #[test]
+    fn the_stack_trace_is_an_empty_string() {
+        let host = Host::new(
+            Memory::new(1, 1).unwrap(),
+            Handle::new().unwrap(),
+            Wasi::new(Vec::new(), Vec::new()),
+        );
+        let end = host.memory.size();
+        // SAFETY: host は生きている
+        let dump = |buffer, size| unsafe { w2c_unkernel_wasm_dump_stacktrace(&host, buffer, size) };
+        let word = || host.memory.read_u32(end - 4);
+        host.memory.write_u32(end - 4, u32::MAX).unwrap();
+        // 書く場所がないか、範囲の外
+        dump(end - 4, 0);
+        for buffer in [end, 1 << 32, u64::MAX] {
+            dump(buffer, 1);
+            dump(buffer, u64::MAX);
+        }
+        assert_eq!(word(), Ok(u32::MAX));
+        // 大きさを偽られても、1 バイトしか書かない
+        dump(end - 4, u64::MAX);
+        assert_eq!(word(), Ok(0xffff_ff00));
+    }
 }

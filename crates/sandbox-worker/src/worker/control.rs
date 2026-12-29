@@ -5,8 +5,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use sandbox_proto::{
-    Decoder, Error, Exec, Exit, Failure, FileErrorCode, MAX_DATA, Message, Open, ReadFile, Reply,
-    Request, WriteFile, exit_status, preamble,
+    Decoder, Error, Exec, Exit, Failure, FileErrorCode, MAX_DATA, MAX_REPLY_JSON, Message, Open,
+    ReadFile, Reply, Request, WriteFile, exit_status, preamble,
 };
 
 use super::{VmEnd, files, setup};
@@ -24,6 +24,8 @@ const GRACE: Duration = Duration::from_secs(5);
 const SHUTDOWN: Duration = Duration::from_secs(3);
 /// `Failure::Engine` に入れる、パニックの文言とコンソールの末尾それぞれの上限
 const MAX_TEXT: usize = 4096;
+// 不正なバイトは 3 バイトの文字に置き換わる。JSON のエスケープ (2 倍) より大きい
+const _: () = assert!(3 * (2 * MAX_TEXT + 200) <= MAX_REPLY_JSON);
 
 /// 通信路の処理。待つ所は全て [`wait`](Self::wait) を通り、切断を見逃さない。
 pub(super) struct Control {
@@ -266,7 +268,8 @@ impl Control {
         let detail = String::from_utf8_lossy(&streams.diagnostics);
         let detail = detail.trim_end();
         let result = match &end {
-            // cat は stdin の終わりまで読むため、書き込みの成功より先に StdinEnd が届いている
+            // cat は stdin の終わりまで読むため、書き込みの成功より先に StdinEnd が届いている。逆に、届いていても
+            // cat が読んだとは限らない。読まずに終わると、残りは kwtty が捨てる。壊れた cat は、気付ける分だけ止める
             End::Exited(Exit::Code(0)) if !streams.stdin_ended => {
                 Err("内容を受け取り終える前に、成功したと伝えてきた".into())
             }
