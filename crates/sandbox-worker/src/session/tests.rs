@@ -1,5 +1,6 @@
 //! kwtty の代わりに、Unix ソケットの反対側から任意のバイト列を送る。
 
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 
 use super::*;
@@ -40,6 +41,8 @@ fn opened() -> Vec<u8> {
 fn outcome(bytes: &[u8]) -> Result<Event<'static>, ErrorKind> {
     let (mut session, mut guest) = start();
     guest.write_all(bytes).unwrap();
+    // 他のテストが起動した子は、exec するまで fd の写しを持つ。閉じるだけでは、その間は切断が伝わらない
+    guest.shutdown(Shutdown::Both).unwrap();
     drop(guest);
     loop {
         let outcome = match session.poll() {
@@ -344,6 +347,7 @@ fn failed_writes_do_not_hide_the_exit_status() {
     guest
         .write_all(&[opened(), frame(EXIT, &[0, 3, 0])].concat())
         .unwrap();
+    guest.shutdown(Shutdown::Both).unwrap(); // outcome と同じ理由
     drop(guest);
     assert_eq!(session.write_stdin(&[0; 100_000]), MAX_STDIN);
     assert_eq!(session.write_stdin(&[0; 100_000]), 100_000);
