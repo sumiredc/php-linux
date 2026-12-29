@@ -55,6 +55,9 @@
 //!   `Stdin` を読み捨てる。前の入力が次の要求に混ざらないようにするため。
 //! - `ReadFile` が `Failed` で終わったら、それまでの `Stdout` は捨てる。
 //! - [`Failure::Engine`] は要求の処理中でなくても届き、ワーカーはその後に終了する。`StdinEnd` は待たない。
+//! - ワーカーは、[`Open`] で受け取ったセッションの期限を自分で監視し、過ぎたら終了する。要求を待っている間なら
+//!   [`Failure::Expired`] を送ってみるが、待たない。`.so` は、終了コードでも見分ける。要求の処理中に
+//!   `idle_timeout_ms` で終わったと分かったら、その要求は始まっていない。
 //! - この順序に反するフレームも違反として扱う。順序は状態を持つ利用側が検査する。
 //! - 破棄のフレームはない。`.so` が `shutdown(SHUT_RDWR)` し、ワーカーは切断を検知して終了する。
 //!   実行中でも、fork した子プロセスが fd を持ち続けていても伝わる。
@@ -84,13 +87,14 @@ use std::fmt;
 
 pub use decoder::Decoder;
 pub use message::{
-    Exec, Exit, Failure, FileErrorCode, Message, Open, ReadFile, Reply, Request, WriteFile,
+    Exec, Exit, Failure, FileErrorCode, Message, Open, ReadFile, Reply, Request, Timeout, WriteFile,
 };
 
 /// プロトコルの版。互換性のない変更をしたら上げる。起動時に渡す fd の決まりも含む。
 ///
 /// - 2: [`IMAGE_FD`] を足した。版が 1 のワーカーは、これを無視して root の基本シェルで動く
-pub const PROTOCOL_VERSION: u32 = 2;
+/// - 3: [`Open`] にセッションの期限を、[`Failure`] に [`Expired`](Failure::Expired) を足した
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// バイト列のフレームの本体の上限。
 pub const MAX_DATA: usize = 64 * 1024;
@@ -124,6 +128,10 @@ pub mod exit_status {
     pub const PROTOCOL: i32 = 2;
     /// 通信路かイメージが渡されていないなど、起動の仕方が正しくない。
     pub const SETUP: i32 = 3;
+    /// `session_timeout_ms` を過ぎた。起動したのに `Open` が届かないときも含む。
+    pub const SESSION_TIMEOUT: i32 = 4;
+    /// `idle_timeout_ms` の間、要求がなかった。
+    pub const IDLE_TIMEOUT: i32 = 5;
     /// Rust のコードが panic した。
     pub const PANIC: i32 = 101;
 }

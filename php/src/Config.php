@@ -12,8 +12,10 @@ final readonly class Config
     /**
      * @param ?string $image イメージの登録名。null なら既定のイメージ
      * @param int $bootTimeoutMs `Sandbox::open()` の期限。1 から 86400000 (1 日)
-     * @param int $sessionTimeoutMs まだ対応していない。既定値のままでも期限は働かず、変えると例外になる (#23)
-     * @param int $idleTimeoutMs `$sessionTimeoutMs` と同じ
+     * @param int $sessionTimeoutMs セッション全体の期限。`Sandbox::open()` の始まりから数え、過ぎると VM は、
+     *     コマンドの実行中でも終了する。1 から 86400000
+     * @param int $idleTimeoutMs 最後の呼び出しが終わってから、次の呼び出しまでの期限。過ぎると VM は終了する。
+     *     1 から 86400000
      * @param int $ioTimeoutMs `writeFile()` と `readFile()` 1 回の期限。1 から 86400000
      */
     public function __construct(

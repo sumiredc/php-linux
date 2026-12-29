@@ -7,6 +7,8 @@ fn requests() -> Vec<Request> {
     vec![
         Request::Open(Open {
             memory_limit_mb: 128,
+            session_timeout_ms: 600_000,
+            idle_timeout_ms: 120_000,
         }),
         Request::Exec(Exec {
             command: vec!["sh".into(), "-c".into(), "echo \"日本語\"\n\u{1}".into()],
@@ -38,6 +40,12 @@ fn replies() -> Vec<Reply> {
         }),
         Reply::Failed(Failure::Engine {
             message: "panic\n".into(),
+        }),
+        Reply::Failed(Failure::Expired {
+            timeout: Timeout::Session,
+        }),
+        Reply::Failed(Failure::Expired {
+            timeout: Timeout::Idle,
         }),
         Reply::Stdout(vec![0, 0xff]),
         Reply::Stdout(vec![]),
@@ -290,13 +298,14 @@ fn invalid_json_is_rejected() {
         (0x01, b"null"),
         (0x01, b"\xff"),
         (0x01, b"{}"),
-        (0x01, br#"{"memory_limit_mb":128} x"#),
-        (0x01, br#"{"memory_limit_mb":128,"jit":true}"#),
-        (0x01, br#"{"memory_limit_mb":128,"memory_limit_mb":64}"#),
-        (0x01, br#"{"memory_limit_mb":"128"}"#),
-        (0x01, br#"{"memory_limit_mb":128.0}"#),
-        (0x01, br#"{"memory_limit_mb":-1}"#),
-        (0x01, br#"{"memory_limit_mb":4294967296}"#),
+        (0x01, br#"{"memory_limit_mb":128}"#),
+        (0x01, br#"{"memory_limit_mb":128,"session_timeout_ms":1,"idle_timeout_ms":1} x"#),
+        (0x01, br#"{"memory_limit_mb":128,"jit":true,"session_timeout_ms":1,"idle_timeout_ms":1}"#),
+        (0x01, br#"{"memory_limit_mb":128,"memory_limit_mb":64,"session_timeout_ms":1,"idle_timeout_ms":1}"#),
+        (0x01, br#"{"memory_limit_mb":"128","session_timeout_ms":1,"idle_timeout_ms":1}"#),
+        (0x01, br#"{"memory_limit_mb":128.0,"session_timeout_ms":1,"idle_timeout_ms":1}"#),
+        (0x01, br#"{"memory_limit_mb":-1,"session_timeout_ms":1,"idle_timeout_ms":1}"#),
+        (0x01, br#"{"memory_limit_mb":4294967296,"session_timeout_ms":1,"idle_timeout_ms":1}"#),
         (0x02, br#"{"command":["id"],"env":{},"cwd":"/"}"#),
         (0x02, br#"{"command":"id","env":{},"cwd":"/","user":"u"}"#),
         (0x02, br#"{"command":[1],"env":{},"cwd":"/","user":"u"}"#),

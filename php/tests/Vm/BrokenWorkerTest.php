@@ -19,7 +19,7 @@ final class BrokenWorkerTest extends VmTestCase
         open(my $s, '+<&=', 3) or die;
         sub put { syswrite($s, $_[0]) }
         sub frame { put(pack('CV', $_[0], length $_[1]) . $_[1]) }
-        sub opened { sysread($s, my $open, 36); put("phpl\2\0\0\0"); frame(0x81, ''); sysread($s, my $exec, 10) }
+        sub opened { sysread($s, my $head, 13); sysread($s, my $open, unpack('x9 V', $head)); put("phpl\3\0\0\0"); frame(0x81, ''); sysread($s, my $exec, 10) }
 
         PERL;
 

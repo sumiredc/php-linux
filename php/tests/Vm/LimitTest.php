@@ -10,6 +10,7 @@ use PhpLinux\Exception\SandboxException;
 use PhpLinux\Exception\SessionClosedException;
 use PhpLinux\Exception\TimeoutException;
 use PhpLinux\Sandbox;
+use PhpLinux\Session;
 
 /**
  * 期限と出力の上限。どの場合も PHP は生き残り、すぐに次の VM を使える。
@@ -31,6 +32,38 @@ final class LimitTest extends VmTestCase
             self::assertThrows(SessionClosedException::class, fn() => self::sh($session, 'true'));
             self::assertSame("ok\n", self::exec(Sandbox::open(), ['echo', 'ok'])->stdout);
         }
+    }
+
+    public function testUnusedSessionEndsByItself(): void
+    {
+        $session = Sandbox::open(new Config(idleTimeoutMs: 1000));
+        $start = hrtime(true);
+        self::sh($session, 'sleep 1.5');
+        [$worker] = self::children();
+        // 閉じても呼んでもいないのに終わり、回収されるのを待っている
+        while (!str_contains((string) file_get_contents("/proc/{$worker}/stat"), ') Z ')) {
+            self::assertLessThan(4500, (hrtime(true) - $start) / 1e6);
+            usleep(10_000);
+        }
+        self::assertGreaterThanOrEqual(2500, (hrtime(true) - $start) / 1e6);
+        $e = self::assertThrows(SessionClosedException::class, fn() => self::sh($session, 'true'));
+        self::assertSame('idle_timeout', $e->getErrorCode());
+        self::assertFalse($e->isSessionAlive());
+        self::assertSame([], self::children());
+    }
+
+    public function testSessionTimeoutCoversOpenAndEveryCall(): void
+    {
+        $exec = static function () use (&$session): void {
+            $session = Sandbox::open(new Config(sessionTimeoutMs: 3000));
+            self::exec($session, ['sleep', '1000']);
+        };
+        $e = self::assertEndsAt(3000, TimeoutException::class, $exec);
+        self::assertSame('session_timeout', $e->getErrorCode());
+        self::assertSame([], self::children());
+        assert($session instanceof Session);
+        $e = self::assertThrows(SessionClosedException::class, fn() => $session->readFile('/etc/passwd'));
+        self::assertSame('session_timeout', $e->getErrorCode());
     }
 
     public function testRunPassesTheDeadline(): void

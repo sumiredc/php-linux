@@ -14,6 +14,7 @@ mod linked {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::net::{UnixDatagram, UnixStream};
     use std::os::unix::process::CommandExt;
+    use std::panic;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::thread;
@@ -21,7 +22,7 @@ mod linked {
 
     use sandbox_proto::{
         Decoder, Exec, Exit, Failure, FileErrorCode, IMAGE_FD, MAX_DATA, Message, Open, ReadFile,
-        Reply, Request, WORKER_FD, WriteFile, exit_status, preamble,
+        Reply, Request, Timeout, WORKER_FD, WriteFile, exit_status, preamble,
     };
 
     /// 止まったときに、CI の期限を待たずに失敗させる
@@ -206,7 +207,15 @@ mod linked {
     const SUCCESS: Reply = Reply::Exited(Exit::Code(0));
 
     fn open(memory_limit_mb: u32) -> Request {
-        Request::Open(Open { memory_limit_mb })
+        open_for(memory_limit_mb, 600_000, 120_000)
+    }
+
+    fn open_for(memory_limit_mb: u32, session_timeout_ms: u64, idle_timeout_ms: u64) -> Request {
+        Request::Open(Open {
+            memory_limit_mb,
+            session_timeout_ms,
+            idle_timeout_ms,
+        })
     }
 
     fn request(args: &[&str]) -> Exec {
@@ -280,11 +289,19 @@ mod linked {
         }
 
         fn opened_with(memory_mb: u32, change: impl FnOnce(&mut Command)) -> Self {
-            let mut worker = Self::with_changes(alpine().into(), change);
-            (&worker.socket).write_all(&preamble()).unwrap();
-            worker.send(&open(memory_mb));
-            assert_eq!(worker.reply(), Some(Reply::Done));
-            worker
+            Self::with_changes(alpine().into(), change).open(&open(memory_mb))
+        }
+
+        fn opened_for(session_timeout: Duration, idle_timeout: Duration) -> Self {
+            let [session, idle] = [session_timeout, idle_timeout].map(|t| t.as_millis() as u64);
+            Self::silent().open(&open_for(128, session, idle))
+        }
+
+        fn open(mut self, request: &Request) -> Self {
+            (&self.socket).write_all(&preamble()).unwrap();
+            self.send(request);
+            assert_eq!(self.reply(), Some(Reply::Done));
+            self
         }
 
         /// `/proc/<pid>/limits` のソフトリミットとハードリミット
@@ -629,15 +646,13 @@ mod linked {
         worker.close();
     }
 
-    fn blocked_output() -> Worker {
-        let worker = Worker::opened();
+    fn blocked_output(worker: Worker) -> Worker {
         worker.send(&Request::Exec(request(&["yes"])));
         worker.wait_for_blocked_output();
         worker
     }
 
-    fn blocked_stdin() -> Worker {
-        let worker = Worker::opened();
+    fn blocked_stdin(worker: Worker) -> Worker {
         worker.send(&Request::Exec(request(&["sleep", "1000"])));
         worker.fill_stdin();
         worker
@@ -648,8 +663,8 @@ mod linked {
         const WINDOW: Duration = Duration::from_millis(500);
         for (name, worker) in [
             ("待機中", Worker::opened()),
-            ("出力が詰まっている", blocked_output()),
-            ("stdin が詰まっている", blocked_stdin()),
+            ("出力が詰まっている", blocked_output(Worker::opened())),
+            ("stdin が詰まっている", blocked_stdin(Worker::opened())),
         ] {
             // 遅い環境では落ち着くまでに時間がかかる。空回りしていれば、何度測っても減らない
             let measure = || {
@@ -670,7 +685,7 @@ mod linked {
         // spawn が SIGSEGV を止めている。止まったままだと、ゲストの trap で異常終了する
         let worker = Worker::opened();
         let threads = worker.threads("status");
-        assert_eq!(threads.len(), 2);
+        assert_eq!(threads.len(), 3);
         for status in threads {
             let mask = status.lines().find_map(|l| l.strip_prefix("SigBlk:"));
             let mask = u64::from_str_radix(mask.unwrap().trim(), 16).unwrap();
@@ -712,8 +727,12 @@ mod linked {
             }),
             ("実行中", &|| running("sleep 1000", 100)),
             ("計算中", &|| running("while :; do :; done", 200)),
-            ("出力が詰まっている", &blocked_output),
-            ("stdin が詰まっている", &blocked_stdin),
+            ("出力が詰まっている", &|| {
+                blocked_output(Worker::opened())
+            }),
+            ("stdin が詰まっている", &|| {
+                blocked_stdin(Worker::opened())
+            }),
             ("残りの stdin を待っている", &|| {
                 let mut worker = running("exit 0", 0);
                 assert_eq!(worker.reply(), Some(SUCCESS));
@@ -741,6 +760,83 @@ mod linked {
                 });
             }
         });
+    }
+
+    /// 通信路をつないだまま、何も閉じない。期限だけで終わること。
+    #[test]
+    fn the_session_deadline_ends_the_worker_in_every_state() {
+        type Start<'a> = &'a (dyn Fn(Worker) -> Worker + Sync);
+        let running = |worker: Worker, script: &str| {
+            worker.send(&Request::Exec(sh(script)));
+            worker
+        };
+        let states: [(&str, Start); 6] = [
+            ("待機中", &|worker| worker),
+            ("実行中", &|worker| running(worker, "sleep 1000")),
+            ("計算中", &|worker| {
+                running(worker, "while :; do :; done")
+            }),
+            ("出力が詰まっている", &blocked_output),
+            ("stdin が詰まっている", &blocked_stdin),
+            ("残りの stdin を待っている", &|worker| {
+                let mut worker = running(worker, "exit 0");
+                assert_eq!(worker.reply(), Some(SUCCESS));
+                worker
+            }),
+        ];
+        thread::scope(|scope| {
+            for (name, start) in states {
+                scope.spawn(move || {
+                    let mut limit = Duration::from_secs(3);
+                    let (mut worker, begin) = loop {
+                        let begin = Instant::now();
+                        // 待機の期限の方が後に来る
+                        let prepare = || start(Worker::opened_for(limit, limit));
+                        let worker = panic::catch_unwind(panic::AssertUnwindSafe(prepare));
+                        match worker {
+                            Ok(worker) if begin.elapsed() < limit => break (worker, begin),
+                            Err(error) if begin.elapsed() < limit => panic::resume_unwind(error),
+                            // 遅い環境では、その状態になる前に期限が来る
+                            _ => limit *= 2,
+                        }
+                        assert!(limit < TIMEOUT, "{name}: 期限の前に準備が終わらない");
+                    };
+                    let (code, _) = worker.wait(limit + PROMPT);
+                    let elapsed = begin.elapsed();
+                    assert_eq!(code, exit_status::SESSION_TIMEOUT, "{name}");
+                    assert!(elapsed >= limit, "{name}: {elapsed:?}");
+                    writeln!(io::stderr(), "期限 ({name}): {elapsed:?}").unwrap();
+                });
+            }
+        });
+
+        // 起動の途中
+        let mut worker = Worker::greeted();
+        worker.send(&open_for(128, 20, 1));
+        assert_eq!(worker.reply(), None);
+        worker.expect_exit(exit_status::SESSION_TIMEOUT);
+    }
+
+    #[test]
+    fn the_idle_deadline_counts_only_the_time_between_requests() {
+        const LIMIT: Duration = Duration::from_millis(600);
+        let mut worker = Worker::opened_for(TIMEOUT, LIMIT);
+        // 要求が続く間と、期限より長い要求の間は終わらない
+        for script in ["sleep 0.4", "sleep 0.4", "sleep 1.5"] {
+            assert_eq!(worker.run(script).end, SUCCESS);
+        }
+        // ゲストのプロセスは数えない
+        let script = "while :; do :; done >/dev/null 2>&1 &";
+        let start = Instant::now();
+        assert_eq!(worker.run(script).end, SUCCESS);
+        let timeout = Timeout::Idle;
+        let expired = Reply::Failed(Failure::Expired { timeout });
+        assert_eq!(worker.reply(), Some(expired));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= LIMIT, "{elapsed:?}");
+        assert!(elapsed < LIMIT + PROMPT, "{elapsed:?}");
+        assert_eq!(worker.reply(), None);
+        worker.expect_exit(exit_status::IDLE_TIMEOUT);
     }
 
     #[test]
@@ -842,6 +938,16 @@ mod linked {
             let worker = Worker::greeted();
             worker.send(&open(memory_mb));
             refused(worker, "memory_limit_mb");
+        }
+        for (session, idle, expected) in [
+            (0, 1, "session_timeout_ms"),
+            (86_400_001, 1, "session_timeout_ms"),
+            (1, 0, "idle_timeout_ms"),
+            (1, u64::MAX, "idle_timeout_ms"),
+        ] {
+            let worker = Worker::greeted();
+            worker.send(&open_for(128, session, idle));
+            refused(worker, expected);
         }
         for bytes in [&[0x7f, 0, 0, 0, 0][..], &[1, 0xff, 0xff, 0xff, 0xff]] {
             let worker = Worker::greeted();
@@ -1084,7 +1190,7 @@ mod linked {
         let before = filters(&worker)[0];
         worker.send(&open(128));
         assert_eq!(worker.reply(), Some(Reply::Done));
-        assert_eq!(filters(&worker), [before + 1; 2]);
+        assert_eq!(filters(&worker), [before + 1; 3]);
         worker.close();
 
         for errno in [libc::ENOSYS, libc::EINVAL, libc::EPERM] {

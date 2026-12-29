@@ -64,10 +64,14 @@ echo Sandbox::run(['id'])->stdout;
 | `Config` の `bootTimeoutMs` (`open()`) | 5000 | 1〜86400000 | `TimeoutException` |
 | `Config` の `ioTimeoutMs` (`writeFile()` と `readFile()` 1 回) | 5000 | 1〜86400000 | `TimeoutException` |
 | `exec()` の `timeoutMs` | 5000 | 1〜86400000 | `TimeoutException` |
+| `Config` の `sessionTimeoutMs` (`open()` の始まりから、セッション全体) | 600000 | 1〜86400000 | 呼び出し中なら `TimeoutException`、その後は `SessionClosedException` |
+| `Config` の `idleTimeoutMs` (呼び出しが終わってから、次の呼び出しまで) | 120000 | 1〜86400000 | 次の呼び出しが `SessionClosedException` |
 | `exec()` の `outputLimitBytes` (stdout と stderr の合計) | 8 MiB | 1〜1 GiB | `OutputLimitException` |
 
 - 0 (無制限) は指定できない。範囲外は `InvalidArgumentException` になる。
 - 超えると VM ごと破棄する。`exec()` の例外は、上限に収まる分の、それまでの出力を持つ。VM を残したいときは、ゲストの `timeout` コマンドで、内側に短い期限を付ける。
+- 呼び出しの期限は、指定した値と、`sessionTimeoutMs` の残りの短い方になる。`getErrorCode()` は、前者で切れたら `timeout`、後者なら `session_timeout`。
+- `SessionClosedException` の `getErrorCode()` で、VM がない理由が分かる。`idle_timeout`、`session_timeout`、`worker_died` (それ以外で終わった)、`session_closed` (`close()` した後) のどれか。
 - 期限は実時間で数える。過ぎてから戻るまでは、普通は数十ミリ秒、最も長くて約 2 秒 (ワーカーの終了を待つ時間の上限)。
 - 止まらない出力も、上限に達する前に期限が来れば `TimeoutException` になる。JIT のないゲストでは、`yes` が 8 MiB を書くのに 5 秒を超えることがある。
 - 出力は `.so` から PHP の文字列に写すため、最大で `outputLimitBytes` の 2 倍ほどのメモリを使う。その半分は PHP の `memory_limit` に数えられる。
@@ -77,8 +81,23 @@ echo Sandbox::run(['id'])->stdout;
 まだできないこと:
 
 - **信頼できないコードの実行。** タスク数の上限が、まだない。
-- `Config` の `jit`、`sessionTimeoutMs`、`idleTimeoutMs`。既定値から変えると `InvalidArgumentException` になる。既定値のままでも、この 2 つの期限は働かない。
-- 致命的エラーで終わった PHP-FPM のリクエストの、VM の後始末 ([PHP-FPM](#php-fpm) を参照)。
+- `Config` の `jit`。`true` にすると `InvalidArgumentException` になる。
+
+### VM の後始末
+
+使い終わったら、`finally` で `close()` する。忘れても、次のどれかで VM は終わる。
+
+1. `Session` への参照がなくなったとき。例外と `exit()` を含む。
+2. PHP のリクエストの終わり。メモリ不足や `max_execution_time` などの致命的エラーでも、残っている VM を全て閉じる。自分の shutdown 関数では `Session` を使わない。ここで閉じた後かもしれず、途中で失敗すると残る (下記)。
+3. PHP のプロセスの終わり。SIGKILL でも、VM は切断に気付いて終わる。
+4. `idleTimeoutMs` と `sessionTimeoutMs`。PHP の状態に関わらず、VM のプロセスが自分で終わる。
+
+次の場合は 2 が動かないことがあり、1 が働かなければ 4 まで残る。`close()` を必ず呼び、`idleTimeoutMs` を短くする。
+
+- **1 つの PHP のプロセスが、続けてリクエストやジョブを処理する環境** (Octane、Swoole、RoadRunner、キューのワーカー)。リクエストごとには動かない。
+- **FrankenPHP の worker モード**。`frankenphp_handle_request()` が戻っても動かず、ワーカーのスクリプトが終わるとき (致命的エラーと `exit()` を含む) にまとめて動く。リクエストの処理の中だけで使う変数に入れた `Session` は、処理が終わると閉じる。static 変数などに入れた物は残る。`max_execution_time` を実時間で数えるため、`exec()` の途中で過ぎやすい。そのとき VM は閉じるが、受け取る前の出力のメモリ (最大で `outputLimitBytes` ほど) は、FrankenPHP が終わるまで残る。`timeoutMs` を `max_execution_time` より短くする。FrankenPHP 1.14.3 (PHP 8.3.38) で確認した。worker モードでなければ、リクエストごとに動く。
+- **shutdown 関数かデストラクターが、致命的エラー、例外、`exit()` で終わったとき**。PHP が、残りの shutdown 関数やデストラクターを呼ばずに終わることがある。リクエストが正常に終わった後でも起きる。
+- **終わらない再帰による `memory_limit` の超過**。古い PHP (8.3.14 で確認) は、shutdown 関数を呼ぶメモリも使い切る。
 
 ### イメージ
 
@@ -125,8 +144,6 @@ ffi.preload=/srv/php-linux/php_linux_sandbox.ffi.h  ; install.sh で置いたヘ
 **権限。** FPM の実行ユーザーが、`install.sh` で置いたディレクトリの全てのファイルと、登録したイメージを読め、`php-linux-worker` を実行できるようにする。書き込みは許さない。`opcache.preload_user` は、パッケージの `php/` も読めるようにする。
 
 **VM の数。** 1 つの `open()` が 1 つの VM になり、リクエストの間では共有しない。`Session` は、リクエストが終わると閉じる。singleton や static 変数には入れない。Octane や Swoole のようにプロセスが続く環境やキューのワーカーでは、別の利用者やジョブに VM が渡る。clone と serialize、fork した子プロセスからの使用は例外になる。
-
-**致命的エラー。** メモリ不足や `max_execution_time` などの致命的エラーでは、`finally` もデストラクターも動かず、VM は FPM のプロセスが終わるまで残る。自動で閉じる機能ができるまでは、`pm.max_requests` を設定して、残る時間を限る。例外と `exit()` では閉じる。
 
 **メモリ。** VM 1 つで、起動した直後は約 40 MB、最大で `memoryLimitMb` + 約 20 MB を使う (x86_64 での実測)。PHP の `memory_limit` には数えられない。1 リクエストで 1 つを開くなら、`pm.max_children` × (`memoryLimitMb` + 20 MB) を、PHP 自身の分とは別に見込む。既定の 128 MB で 10 プロセスなら、約 1.5 GB。
 

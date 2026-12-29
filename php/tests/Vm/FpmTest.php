@@ -6,6 +6,7 @@ namespace PhpLinux\Tests\Vm;
 
 use PhpLinux\Tests\ChildPhp;
 use PhpLinux\Tests\Fpm;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -132,6 +133,86 @@ final class FpmTest extends TestCase
             $pids[] = $response;
         }
         self::assertLessThan(count($pids), count(array_unique($pids)), '同じプロセスが使われていない');
+    }
+
+    /**
+     * @return iterable<string, array{string, string}> リクエストの終わらせ方と、応答に含まれる文
+     */
+    public static function endings(): iterable
+    {
+        yield '閉じ忘れ' => ['', ''];
+        yield 'exit' => ['exit(1);', ''];
+        yield '例外' => ['throw new Exception("途中の失敗");', '途中の失敗'];
+        yield '大きな確保での memory_limit' => ['str_repeat("a", 1 << 30);', 'Allowed memory size'];
+        yield '小さな確保での memory_limit' => ['while (true) { $all[] = new stdClass(); }', 'Allowed memory size'];
+        yield '再帰での memory_limit' => ['function f() { f(); } f();', 'Allowed memory size'];
+        yield 'max_execution_time' => ['set_time_limit(1); while (true);', 'Maximum execution time'];
+        yield '先に登録した shutdown 関数の exit' => ['', ''];
+    }
+
+    /**
+     * FPM のプロセスは残るため、ワーカーは切断では終わらない。
+     */
+    #[DataProvider('endings')]
+    public function testEveryEndingClosesTheVm(string $end, string $expected): void
+    {
+        $before = str_contains((string) $this->dataName(), 'shutdown') ? 'register_shutdown_function(fn() => exit(1));' : '';
+        // ローカル変数だけにある物と、static 変数に入れてしまった物
+        $response = self::request(<<<PHP
+            final class Holder { public static \$session; }
+            function handle() {
+                \$session = PhpLinux\Sandbox::open();
+                echo 'workers=', trim(file_get_contents('/proc/thread-self/children')), ";\\n";
+                ob_end_flush();
+                flush(); // memory_limit のエラーは、まだ送っていない出力を捨てる
+                {$end}
+            }
+            {$before}
+            Holder::\$session = PhpLinux\Sandbox::open();
+            handle();
+            PHP);
+        self::assertMatchesRegularExpression('/^workers=\d+ \d+;/', $response);
+        self::assertStringContainsString($expected, $response);
+        self::assertSame([], self::$fpm->workers());
+    }
+
+    /**
+     * PHP の文字列に写せなかった結果も、`.so` の側に残さない。
+     */
+    public function testFatalErrorsLeakNoResults(): void
+    {
+        $fail = static function (): void {
+            $response = self::request(<<<'PHP'
+                ini_set('memory_limit', '4M');
+                PhpLinux\Sandbox::run(['head', '-c', '3000000', '/dev/zero'], timeoutMs: 60_000);
+                PHP);
+            self::assertStringContainsString('Allowed memory size', $response);
+            self::assertSame([], self::$fpm->workers());
+        };
+        for ($i = 0; $i < self::CHILDREN + 1; $i++) {
+            $fail();
+        }
+        $before = self::$fpm->rssKb();
+        for ($i = 0; $i < 5; $i++) {
+            $fail();
+        }
+        self::assertLessThan(8192, self::$fpm->rssKb() - $before, 'RSS (KiB) が増えた');
+    }
+
+    /**
+     * FPM のプロセスごと止められたら、切断で終わる。
+     */
+    public function testKilledProcessLeavesNothing(): void
+    {
+        $connection = self::$fpm->send(<<<'PHP'
+            $session = PhpLinux\Sandbox::open();
+            file_put_contents(__DIR__ . '/worker', trim(file_get_contents('/proc/thread-self/children')));
+            posix_kill(getmypid(), 9);
+            PHP);
+        self::assertSame('', stream_get_contents($connection));
+        $worker = (int) file_get_contents(self::$dir . '/worker');
+        self::assertGreaterThan(0, $worker);
+        VmTestCase::assertProcessEnds($worker, 'SIGKILL');
     }
 
     private static function request(string $code, string $body = ''): string

@@ -135,6 +135,7 @@ final class SessionTest extends VmTestCase
             'exit(3);' => 3,
             'throw new Exception("e");' => 255,
             'require "/no-such-file";' => 255,
+            'ini_set("memory_limit", "8M"); str_repeat("a", 1 << 30);' => 255,
             'posix_kill(getmypid(), SIGKILL);' => SIGKILL,
         ] as $end => $expected) {
             [$status, $stdout] = ChildPhp::run(
@@ -145,6 +146,47 @@ final class SessionTest extends VmTestCase
             self::assertGreaterThan(0, $worker, $stdout);
             // PHP が破棄できなくても、ワーカーは切断に気付いて自分で終わる
             self::assertProcessEnds($worker, $end);
+        }
+    }
+
+    /**
+     * PHP が何も閉じずに止められ、通信路の切断も伝わらない (fork した子プロセスが fd を持ち続ける) とき。
+     */
+    public function testDeadlinesAloneEndTheWorker(): void
+    {
+        foreach ([
+            // 待機中に止められる
+            ['idleTimeoutMs: 1500', '', 1500],
+            // コマンドの実行中に止められる。idleTimeoutMs は数えない
+            ['sessionTimeoutMs: 2500, idleTimeoutMs: 1200', '$session->exec(["sleep", "1000"], timeoutMs: 60_000);', 2500],
+        ] as [$config, $running, $limitMs]) {
+            $start = hrtime(true);
+            [$status, $stdout] = ChildPhp::run(<<<PHP
+                \$session = PhpLinux\Sandbox::open(new PhpLinux\Config({$config}));
+                \$worker = trim(file_get_contents('/proc/thread-self/children'));
+                \$parent = getmypid();
+                \$holder = pcntl_fork();
+                if (\$holder === 0) {
+                    fclose(STDOUT);
+                    usleep(300_000);
+                    posix_kill(\$parent, SIGKILL);
+                    sleep(60);
+                }
+                echo \$worker, ' ', \$holder, "\\n";
+                {$running}
+                sleep(60);
+                PHP);
+            self::assertSame(SIGKILL, $status, $stdout);
+            self::assertMatchesRegularExpression('/^\d+ \d+\n$/D', $stdout);
+            [$worker, $holder] = array_map(intval(...), explode(' ', $stdout));
+            try {
+                usleep(200_000);
+                self::assertFileExists("/proc/{$worker}", '期限の前に終わった');
+                self::assertProcessEnds($worker, $config, $limitMs + 2000);
+                self::assertGreaterThanOrEqual($limitMs, (hrtime(true) - $start) / 1e6);
+            } finally {
+                posix_kill($holder, SIGKILL);
+            }
         }
     }
 

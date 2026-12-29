@@ -26,7 +26,7 @@ use std::{io, mem, ptr};
 
 use sandbox_proto::{
     Decoder, Error, Failure, IMAGE_FD, MAX_DATA, Message, PROTOCOL_VERSION, Reply, Request,
-    WORKER_FD, exit_status, preamble,
+    Timeout, WORKER_FD, exit_status, preamble,
 };
 
 const FILE_NAME: &str = "php-linux-worker";
@@ -39,12 +39,12 @@ const EXIT_GRACE: Duration = Duration::from_secs(1);
 /// SIGKILL でもすぐには終わらない
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
-/// 1 回の呼び出しの期限。`CLOCK_MONOTONIC` で測るため、時刻の変更の影響は受けず、ホストのサスペンド中は
+/// 1 回の呼び出しか、セッション全体の期限。`CLOCK_MONOTONIC` で測るため、時刻の変更の影響は受けず、ホストのサスペンド中は
 /// 進まない。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Deadline {
     at: Instant,
-    /// 期限を決めた設定の名前と値。文言に使う
+    /// 期限を決めた設定の名前と値
     source: (&'static str, Duration),
 }
 
@@ -57,9 +57,28 @@ impl Deadline {
         }
     }
 
+    /// 早い方。同じなら `self`。
+    pub(crate) fn min(self, other: Self) -> Self {
+        if other.at < self.at { other } else { self }
+    }
+
     fn passed(&self) -> bool {
         Instant::now() >= self.at
     }
+}
+
+/// セッション全体の期限を決める設定
+pub(crate) const SESSION_TIMEOUT: &str = "session_timeout_ms";
+
+/// ワーカーを使えなくなった理由の分類。`status` と `error.code` を決める。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// 呼び出しの期限
+    CallTimeout,
+    /// セッションの期限。`.so` とワーカーのどちらが先に気付いても、同じ物になる
+    Expired(Timeout),
+    /// それ以外
+    Died,
 }
 
 /// ワーカーを使えなくなった理由。
@@ -67,6 +86,8 @@ impl Deadline {
 pub(crate) enum Lost {
     /// ワーカーが伝えてきた。ゲストが作れる文字列を含む
     Engine(String),
+    /// ワーカーが、自分で監視する期限で終わったと伝えてきた
+    Expired(Timeout),
     /// 何も言わずに終わった
     Died,
     /// 決まりに反する物を送ってきた
@@ -231,31 +252,53 @@ impl Worker {
     }
 
     /// 呼び出しを始める。待機中のワーカーが、まだ使えるかを確かめる。待たない。
-    pub(crate) fn begin(&mut self, deadline: Deadline) -> Result<(), Lost> {
-        self.deadline = deadline;
+    pub(crate) fn begin(&mut self, call: Deadline, session: Deadline) -> Result<(), Lost> {
+        // 待機中に終わっていたら、セッションの期限を過ぎていても、先に終わった理由を返す
+        self.deadline = call;
         self.exited = self.exited || poll(&mut [readable(&self.pidfd)], Instant::now());
-        match self.receive()? {
-            None => Ok(()),
-            Some(_) => Err(Lost::unexpected()),
+        if self.receive()?.is_some() {
+            return Err(Lost::unexpected());
         }
+        self.deadline = call.min(session);
+        if self.deadline.passed() {
+            return Err(Lost::TimedOut);
+        }
+        Ok(())
     }
 
-    /// 使えなくなった理由を文にする。ワーカーは、この後すぐに破棄する。
-    pub(crate) fn explain(&self, lost: Lost) -> String {
-        match lost {
+    /// 使えなくなった理由の、分類と文。ワーカーは、この後すぐに破棄する。
+    pub(crate) fn explain(&self, lost: Lost) -> (Cause, String) {
+        let expired = |timeout| {
+            let message = match timeout {
+                Timeout::Session => "session_timeout_ms を過ぎたため、VM が終了した",
+                Timeout::Idle => "idle_timeout_ms の間使われなかったため、VM が終了した",
+            };
+            (Cause::Expired(timeout), message.to_owned())
+        };
+        let message = match lost {
             Lost::Engine(message) => message,
             Lost::Violation(message) => format!("ワーカーとの通信の誤り: {message}"),
+            Lost::Expired(timeout) => return expired(timeout),
             Lost::TimedOut => {
                 let (name, limit) = self.deadline.source;
+                let cause = match name {
+                    SESSION_TIMEOUT => Cause::Expired(Timeout::Session),
+                    _ => Cause::CallTimeout,
+                };
                 let limit = limit.as_millis();
-                format!("{name} の {limit} ミリ秒を過ぎたため、VM を破棄した")
+                let message = format!("{name} の {limit} ミリ秒を過ぎたため、VM を破棄した");
+                return (cause, message);
             }
             Lost::Died => {
                 let until = self.deadline.at.min(Instant::now() + EXIT_GRACE);
                 if !poll(&mut [readable(&self.pidfd)], until) {
-                    return "ワーカーが通信路を閉じた".into();
+                    return (Cause::Died, "ワーカーが通信路を閉じた".into());
                 }
                 match reap(&self.pidfd) {
+                    Some(End::Code(exit_status::SESSION_TIMEOUT)) => {
+                        return expired(Timeout::Session);
+                    }
+                    Some(End::Code(exit_status::IDLE_TIMEOUT)) => return expired(Timeout::Idle),
                     // seccomp が止めた
                     Some(End::Signal(libc::SIGSYS)) => format!(
                         "ワーカーがシグナル {} で終了した (許可されていないシステムコールを呼んだ)",
@@ -278,7 +321,8 @@ impl Worker {
                     }
                 }
             }
-        }
+        };
+        (Cause::Died, message)
     }
 
     /// 送れるだけ送る。失敗しても、終わりの理由が届いていることがあるため、読む側で判断する。
@@ -318,6 +362,9 @@ impl Worker {
             match self.decoder.next()? {
                 Some(Reply::Failed(Failure::Engine { message })) => {
                     return Err(Lost::Engine(message));
+                }
+                Some(Reply::Failed(Failure::Expired { timeout })) => {
+                    return Err(Lost::Expired(timeout));
                 }
                 Some(reply) => return Ok(Some(reply)),
                 None => {}
