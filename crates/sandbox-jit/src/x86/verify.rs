@@ -9,6 +9,8 @@
 //!   [`crate::state::LinkSlot`] だけに進む。
 //! - ゲストのメモリには、読み書きの別が合う TLB の照合を通った番地だけで触り、照合した範囲に収まる。条件分岐の
 //!   予測が外れて先へ進んだ間も、番地は「TLB にあるページ (空きなら 0) + 4096 未満 + 照合した大きさ」に収まる。
+//! - ベクトルレジスタには、[`state::VECTOR_REGISTERS`] から決まった距離の、V0〜V31 に収まる番地だけで触る。
+//!   XMM を使う命令は復号しない ([`crate::x86::decode`])。そのため、XMM に残った値はゲストに届かない。
 //! - 状態は、[`crate::state`] の表で許した欄だけを触る。ホストの番地と、残りや TLB から作ったフラグは、
 //!   ゲストのレジスタ、フラグ、メモリ、分岐の条件に入らない。
 //! - RSP、RBP、状態のレジスタを書かない。残りは、課金と払い戻しだけで変わる。
@@ -31,7 +33,8 @@
 //!
 //! - TLB のタグは、その組に入るページ番号か空き ([`TlbEntry::EMPTY`])。ページは、その向きに触れるゲストの
 //!   メモリだけを指す。機械語が動く間は変えない
-//! - [`state::INTERRUPT_WORD`] は、読める 4 バイトを指す。[`state::COUNTER`] に番地を入れない
+//! - [`state::INTERRUPT_WORD`] は、読める 4 バイトを指す。[`state::VECTOR_REGISTERS`] は、ゲストの V0〜V31 だけの
+//!   512 バイトを指す。[`state::COUNTER`] に番地を入れない
 //! - ブロックに入るとき、[`STATE`] と [`BUDGET`] を置き、[`PINS`] を状態の欄から読む
 //! - 入るときの残りは 0 以上。負の数から引くと、あふれて正になり、残りがあると見なされうる
 //! - [`Stub::Miss`] と [`Stub::Step`] で戻した後に、進んだ命令の数が 0 の戻りが続いたら、場所によらず kwemu で
@@ -58,6 +61,9 @@ use crate::state::{self, TLB_SETS, TLB_WAYS, TlbEntry};
 
 /// 1 度に照合できる大きさ。DC ZVA の 64 バイトが最大
 const MAX_CHECKED: i32 = 64;
+
+/// V0〜V31 の大きさ
+const VECTOR_BYTES: i64 = 32 * 16;
 
 /// 通さなかった理由
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +108,8 @@ pub enum Reason {
     TlbCheck,
     /// 照合していないか、照合した範囲を越えるアクセス
     GuestAccess,
+    /// ベクトルレジスタの範囲を越えるか、決まった距離でない番地
+    VectorAccess,
     /// 例外を起こしうる除算
     Division,
     /// 固定したレジスタが、状態の欄と同じ値を持たない
@@ -152,6 +160,8 @@ enum Value {
     /// 割り込みのワードの番地
     InterruptPointer,
     InterruptWord,
+    /// [`state::VECTOR_REGISTERS`]。V0 の番地
+    VectorPointer,
     /// 照合していないページ
     Page {
         of: Version,
@@ -1095,6 +1105,7 @@ impl<'a> Verifier<'a> {
                 }
                 (state::COUNTER, WHOLE) => Ok(Value::Counter),
                 (state::INTERRUPT_WORD, WHOLE) => Ok(Value::InterruptPointer),
+                (state::VECTOR_REGISTERS, WHOLE) => Ok(Value::VectorPointer),
                 (_, WHOLE) if is_register(offset) => Ok(Value::Guest(match pin_slot(offset) {
                     Some(slot) => Guest::new(state.slots[slot]),
                     None => self.fresh(),
@@ -1135,7 +1146,11 @@ impl<'a> Verifier<'a> {
                 refuse(at, Reason::HostValue)
             };
         }
-        guest_access(at, state, mem, form.0, Half::Read)?;
+        if state.get(mem.base) == Value::VectorPointer {
+            vector_access(at, mem, form.0)?;
+        } else {
+            guest_access(at, state, mem, form.0, Half::Read)?;
+        }
         Ok(Value::Guest(self.fresh()))
     }
 
@@ -1253,6 +1268,9 @@ fn store(at: usize, state: &mut State, size: Size, mem: Mem, src: Gpr) -> Result
     if !value.is_guest(size.into()) {
         return refuse(at, Reason::HostValue);
     }
+    if state.get(mem.base) == Value::VectorPointer {
+        return vector_access(at, mem, size);
+    }
     let Some(offset) = field(mem) else {
         return guest_access(at, state, mem, size, Half::Write);
     };
@@ -1265,6 +1283,15 @@ fn store(at: usize, state: &mut State, size: Size, mem: Mem, src: Gpr) -> Result
             }
         }
         _ => return refuse(at, Reason::StateAccess),
+    }
+    Ok(())
+}
+
+/// V0〜V31 へのアクセス。番地は決まった距離だけで表し、ゲストの値を足させない
+fn vector_access(at: usize, mem: Mem, size: Size) -> Result<(), Refusal> {
+    let end = i64::from(mem.displacement) + i64::from(size.bytes());
+    if mem.index.is_some() || mem.displacement < 0 || end > VECTOR_BYTES {
+        return refuse(at, Reason::VectorAccess);
     }
     Ok(())
 }

@@ -139,6 +139,168 @@ pub fn integer_word(random: &mut Random, rd: u32) -> u32 {
     FORMS[random.below(FORMS.len() as u32) as usize].word(random, rd)
 }
 
+/// 読み書きの 1 命令。最初のバイトの番地は、`base` の値 (なければ pc) + `offset` + 拡張した `index` の値
+pub struct MemoryWord {
+    pub word: u32,
+    /// 31 は SP。リテラルなら None
+    pub base: Option<u32>,
+    pub offset: i64,
+    pub index: Option<Index>,
+    pub bytes: u64,
+    pub store: bool,
+    /// DC ZVA。番地の下位 6 ビットを使わない
+    pub zero: bool,
+}
+
+pub struct Index {
+    pub register: u32,
+    option: u32,
+    amount: u32,
+}
+
+impl MemoryWord {
+    /// 最初のバイトが `target` になる、`base` の値
+    pub fn base_for(&self, target: u64, index: u64) -> u64 {
+        let index = self.index.as_ref().map_or(0, |by| {
+            let extended = match by.option {
+                2 => u64::from(index as u32),
+                6 => index as i32 as u64,
+                _ => index,
+            };
+            extended << by.amount
+        });
+        target.wrapping_sub(index).wrapping_sub(self.offset as u64)
+    }
+}
+
+/// 使うレジスタの分け方。どれも互いに重ならない
+pub struct Registers<'a> {
+    pub bases: &'a [u32],
+    pub indexes: &'a [u32],
+    pub data: &'a [u32],
+}
+
+/// 整数とベクトルの読み書きの、どれか。`near` なら即値を小さくする。
+///
+/// 組の読み込みで 2 つが同じ物と、書き戻しと重なる物は、結果が決まっていないため作らない
+pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> MemoryWord {
+    let pick = |random: &mut Random, from: &[u32]| from[random.below(from.len() as u32) as usize];
+    let base = pick(random, registers.bases);
+    let vector = random.below(3) == 0;
+    let first = random.below(registers.data.len() as u32) as usize;
+    let second =
+        (first + 1 + random.below(registers.data.len() as u32 - 1) as usize) % registers.data.len();
+    let (rt, rt2) = if vector {
+        let first = random.below(32);
+        (first, (first + 1 + random.below(31)) % 32)
+    } else {
+        (registers.data[first], registers.data[second])
+    };
+    let mut result = MemoryWord {
+        word: 0,
+        base: Some(base),
+        offset: 0,
+        index: None,
+        bytes: 0,
+        store: false,
+        zero: false,
+    };
+    let v = u32::from(vector) << 26;
+    // 符号付きの即値。`near` なら -8〜7
+    let signed = |random: &mut Random, bits: u32| {
+        let bits = if near { 4 } else { bits };
+        random.below(1 << bits) as i32 - (1 << (bits - 1))
+    };
+    let kind = random.below(20);
+    match kind {
+        // LDP、STP、LDPSW、LDNP、STNP。前後の更新も
+        0..6 => {
+            let store = random.below(2) == 0;
+            let opc = random.below(if vector || !store { 3 } else { 2 });
+            let opc = if vector || !store { opc } else { opc * 2 };
+            let size = match (vector, opc) {
+                (true, _) => 2 + opc,
+                (false, 2) => 3,
+                (false, _) => 2,
+            };
+            let sign = !vector && opc == 1;
+            let mode = random.below(if sign { 3 } else { 4 }) + u32::from(sign);
+            let imm = signed(random, 7);
+            result.word = 0x2800_0000 | opc << 30 | v | mode << 23 | u32::from(!store) << 22;
+            result.word |= (imm as u32 & 0x7f) << 15 | rt2 << 10 | base << 5 | rt;
+            result.offset = if mode == 1 { 0 } else { i64::from(imm) << size };
+            result.bytes = 2 << size;
+            result.store = store;
+        }
+        // LDAR、STLR
+        6 | 7 => {
+            let (size, load) = (random.below(4), random.below(2));
+            let rt = registers.data[first];
+            result.word = 0x089f_fc00 | size << 30 | load << 22 | base << 5 | rt;
+            result.bytes = 1 << size;
+            result.store = load == 0;
+        }
+        8 => {
+            // 31 は SP ではなく XZR になる
+            let base = registers.bases.iter().find(|base| **base != 31).unwrap();
+            result.word = 0xd50b_7420 | base;
+            (result.base, result.bytes) = (Some(*base), 64);
+            (result.store, result.zero) = (true, true);
+        }
+        // リテラル
+        9 => {
+            let opc = random.below(3);
+            let imm = random.below(64) as i32 - 32;
+            result.word = 0x1800_0000 | opc << 30 | v | (imm as u32 & 0x7_ffff) << 5 | rt;
+            (result.base, result.offset) = (None, 4 * i64::from(imm));
+            result.bytes = match (vector, opc) {
+                (true, _) => 4 << opc,
+                (false, 1) => 8,
+                _ => 4,
+            };
+        }
+        _ => {
+            let (size, opc, bytes) = if vector {
+                let log = random.below(5);
+                let load = random.below(2);
+                (log & 3, (log >> 2) << 1 | load, log)
+            } else {
+                let size = random.below(4);
+                let opc = random.below([4, 4, 3, 2][size as usize]);
+                (size, opc, size)
+            };
+            result.word = size << 30 | v | opc << 22 | base << 5 | rt;
+            result.bytes = 1 << bytes;
+            result.store = opc == 0 || vector && opc == 2;
+            match kind {
+                10..13 => {
+                    let imm = random.below(if near { 4 } else { 1 << 12 });
+                    result.word |= 0x3900_0000 | imm << 10;
+                    result.offset = i64::from(imm) << bytes;
+                }
+                13..16 => {
+                    let option = [2, 3, 6, 7][random.below(4) as usize];
+                    let shift = random.below(2);
+                    let register = pick(random, registers.indexes);
+                    result.word |= 0x3820_0800 | register << 16 | option << 13 | shift << 12;
+                    result.index = Some(Index {
+                        register,
+                        option,
+                        amount: shift * bytes,
+                    });
+                }
+                _ => {
+                    let mode = [0, 1, 3][random.below(3) as usize];
+                    let imm = signed(random, 9);
+                    result.word |= 0x3800_0000 | (imm as u32 & 0x1ff) << 12 | mode << 10;
+                    result.offset = if mode == 1 { 0 } else { imm.into() };
+                }
+            }
+        }
+    }
+    result
+}
+
 /// 書き込み先に使うレジスタ。残りの x0〜x15 は、組の間、始めの値のまま残る
 const FIRST_RD: u32 = 16;
 /// 1 組の命令の数
@@ -235,6 +397,11 @@ impl Random {
         } else {
             self.below(28)
         }
+    }
+
+    /// 番地に使うレジスタ。31 は SP
+    pub fn pointer(&mut self) -> u32 {
+        self.register()
     }
 
     fn register(&mut self) -> u32 {

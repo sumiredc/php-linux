@@ -6,13 +6,15 @@
 //!
 //! 機械語に入る前に、毎回ページテーブルをたどり、今のコードを、変換したときの内容と比べる ([`Blocks::find`])。
 //! 入った機械語は、自分の先頭へ戻る他は、1 ブロックで必ずここに戻る。連結とジャンプキャッシュを使わないため。
-//! 変換した命令はメモリに書かず、kwemu もカーネルもその間は動かないので、動いている間にコードは変わらない。
+//! 機械語は、実行したページには書けない ([`crate::tlb`])。kwemu もカーネルもその間は動かないので、動いている間に、
+//! そのブロックのコードは変わらない。kwemu の覚えたコードが古くなることもない。
 //!
-//! そのため、ゲストやカーネルが何を書いても、フラッシュや IC IVAU を忘れても、古い機械語は動かない。フラッシュで
-//! することもない。カーネルがフラッシュせずに書いた場合だけは、kwemu より早く新しいコードが見えることがある。
+//! そのため、ゲストやカーネルが何を書いても、フラッシュや IC IVAU を忘れても、古い機械語は動かない。フラッシュでは、
+//! TLB だけを無効にする。カーネルがフラッシュせずに書いた場合だけは、kwemu より早く新しいコードが見えることがある。
 //! いつ見えるかは決まっていない (`kw_emu.h`)。
 //!
-//! 照合を省く、連結と版による再利用は #55 で足す。
+//! 照合を省く、連結と版による再利用は #55 で足す。そのときは、連結で進む先のページにも、入る前に印を付けておく必要が
+//! ある ([`Tlb::execute`])。
 //!
 //! # 出来事
 //!
@@ -30,8 +32,9 @@ use crate::decode::decode;
 use crate::features::Features;
 use crate::guest::{Guest, untag};
 use crate::insn::Insn;
+use crate::tlb::{Tlb, target};
 use crate::x86::translate as host;
-use crate::{Settings, Stats};
+use crate::{Flush, Settings, Stats};
 
 /// CRC32 も LSE も解読せず、kwemu に任せる。有効でない拡張の命令は `KW_EV_ILLEGAL` になるため、有効と仮定しては
 /// ならない。有効な拡張は、kwemu にゲストの ID_AA64ISAR0_EL1 と ID_AA64ISAR1_EL1 を読ませれば分かるが、まだ読んで
@@ -41,6 +44,7 @@ const FEATURES: Features = Features::NONE;
 pub struct Engine {
     pub area: CodeArea,
     blocks: Blocks,
+    tlb: Tlb,
     /// 何回目の実行から変換するか。1 以上
     translate_from: u32,
     /// 変換した結果を、検証器に渡す前に壊す
@@ -60,6 +64,10 @@ pub struct Run<'a> {
     pc: u64,
     /// レジスタの最新の値が、`kw_regs` ではなく [`crate::state::State`] にある
     held: bool,
+    /// 直前に機械語が TLB で外れ、補充してから、まだ 1 命令も進んでいない
+    filled: bool,
+    /// kwemu に、どのページか分からない所を任せた
+    blind: bool,
 }
 
 /// 次にすること
@@ -130,6 +138,8 @@ impl<'a> Run<'a> {
             lent: 0,
             pc: untag(guest.regs(PC)),
             held: false,
+            filled: false,
+            blind: false,
         })
     }
 
@@ -150,6 +160,7 @@ impl Engine {
         Ok(Self {
             area: CodeArea::new()?,
             blocks: Blocks::new(limits),
+            tlb: Tlb::default(),
             translate_from: settings.translate_from.clamp(1, u16::MAX.into()),
             #[cfg(test)]
             sabotage: None,
@@ -163,10 +174,11 @@ impl Engine {
     /// `guest` のメモリは、[`Guest::new`] の条件を満たすこと。`run` は、同じ `guest` の [`Run::begin`] で始めた物で
     /// あること。
     pub unsafe fn advance(&mut self, guest: &Guest, run: &mut Run) -> Next {
+        self.tlb.enter(self.area.state(), guest);
         loop {
             // 出来事は kwemu に作らせる。どちらの場合も、1 命令も進めずに戻る
             if run.left == 0 || run.interrupted() {
-                return self.lend(guest, run, run.left);
+                return self.lend(guest, run, 1);
             }
             let index = match self.plan(guest, run) {
                 Plan::Block(index) => index,
@@ -175,12 +187,16 @@ impl Engine {
             };
             // SAFETY: 今のコードと照合したブロックで、他は呼び出し側の条件による
             let (reason, ran) = unsafe { self.execute(guest, run, index) };
+            let stuck = ran == 0 && run.filled;
+            run.filled = false;
             match reason {
                 ExitReason::Syscall => {
                     self.store(guest, run);
                     guest.set_cpu(BUDGET, run.left);
                     return Next::Event(guest.set_event(KIND_SYSCALL));
                 }
+                // 補充しても進まなければ、場所によらず kwemu で進める
+                ExitReason::Miss if !stuck && self.fill(guest, run) => run.filled = true,
                 // その 1 命令は、機械語では終えられない
                 ExitReason::Miss | ExitReason::Step => return self.lend(guest, run, 1),
                 // 1 つも進まない戻りを繰り返すと、命令数の上限にも割り込みにも届かない。どこであっても、必ず進める
@@ -195,6 +211,9 @@ impl Engine {
         // ゲストが kw_cpu を書き換えられる状態だと、増えていることもある。そのときは、進まなかったことにする
         let retired = run.lent.saturating_sub(guest.cpu(BUDGET));
         run.left -= retired;
+        if run.blind && retired > 0 {
+            self.lose_track();
+        }
         // budget が偽なら、合計は溢れうる
         run.count(|stats| stats.kwemu = stats.kwemu.wrapping_add(retired));
         if kind == KIND_BUDGET && run.left > 0 {
@@ -205,12 +224,42 @@ impl Engine {
         Some(kind)
     }
 
-    /// kwemu に、多くて `count` 命令を任せる。
+    /// kwemu に、多くて `count` 命令を任せる。`run.pc` のページから出ない数にすること。出ると、印のないページを kwemu が
+    /// 実行する。
+    ///
+    /// 例外は、今のページテーブルでは読めない所。kwemu が進めたかどうかを、[`Engine::returned`] で見る。
     fn lend(&mut self, guest: &Guest, run: &mut Run, count: u64) -> Next {
+        run.filled = false;
         self.store(guest, run);
+        let page = guest.code_page(run.pc);
+        run.blind = page.is_none();
+        if let Some(page) = page {
+            self.tlb.execute(self.area.state(), page);
+        }
         run.lent = count.min(run.left);
         guest.set_cpu(BUDGET, run.lent);
         Next::Kwemu
+    }
+
+    /// `run.pc` の読み書きのために、TLB を補充する。kwemu に任せるなら false
+    fn fill(&mut self, guest: &Guest, run: &Run) -> bool {
+        let Some(words) = guest.code(run.pc) else {
+            return false;
+        };
+        let state = self.area.state();
+        let insn = translatable(words.as_slice()[0]);
+        let target = insn.and_then(|insn| target(state, run.pc, &insn));
+        target.is_some_and(|target| self.tlb.fill(state, guest, target))
+    }
+
+    /// kwemu のフラッシュの後に呼ぶ。
+    pub fn flush(&mut self, flush: Flush) {
+        self.tlb.flush(self.area.state(), flush);
+    }
+
+    /// 印のないページを kwemu が実行したか、これから実行する。[`Engine::advance`] を通さずに kwemu を動かす前にも呼ぶ。
+    pub fn lose_track(&mut self) {
+        self.tlb.lose(self.area.state());
     }
 
     fn store(&mut self, guest: &Guest, run: &mut Run) {
@@ -263,9 +312,9 @@ impl Engine {
             Code::Whole { metered } => match metered {
                 Metered::Made(metered) => Plan::Block(metered),
                 Metered::Unmade => self.translate_metered(index, &words[..insns.into()], run),
-                Metered::Refused => Plan::Kwemu(run.left),
+                Metered::Refused => Plan::Kwemu(stretch(words, true)),
             },
-            Code::Refused => Plan::Kwemu(insns.into()),
+            Code::Refused => Plan::Kwemu(stretch(words, true)),
             Code::Metered => unreachable!("番地では引けない"),
         }
     }
@@ -325,7 +374,7 @@ impl Engine {
             Err(Unplaced::Refused(_)) => {
                 run.count(|stats| stats.refused += 1);
                 self.blocks.set_metered(whole, Metered::Refused);
-                Plan::Kwemu(run.left)
+                Plan::Kwemu(stretch(words, true))
             }
         }
     }
@@ -355,6 +404,10 @@ impl Engine {
     /// [`Engine::advance`] と同じ。
     unsafe fn execute(&mut self, guest: &Guest, run: &mut Run, index: u32) -> (ExitReason, u64) {
         self.load(guest, run);
+        // 今のコードと照合したばかりなので、必ず読める
+        if let Some(page) = guest.code_page(run.pc) {
+            self.tlb.execute(self.area.state(), page);
+        }
         let given = run.left.min(i64::MAX as u64);
         let icount = guest.cpu(ICOUNT);
         // 別のタスクが動いた後かもしれないため、番地の入る欄は毎回置く
@@ -362,8 +415,8 @@ impl Engine {
         state.interrupt_word = run.interrupt_word as u64;
         state.vector_registers = guest.vectors();
         state.counter = icount.wrapping_add(given);
-        // SAFETY: この番号のブロックは、置いてから捨てていない。ジャンプキャッシュと TLB は空で、連結はしない。
-        // 番地の入る欄は、上で置いた
+        // SAFETY: この番号のブロックは、置いてから捨てていない。ジャンプキャッシュは空で、連結はしない。
+        // TLB は、このゲストのメモリの物だけを持つ (Tlb::enter)。番地の入る欄は、上で置いた
         let rest = unsafe { self.area.run(self.blocks.get(index).address, given as i64) };
         let (reason, pc, unused) = self.exit();
         let rest = u64::try_from(rest + unused).ok();

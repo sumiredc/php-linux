@@ -48,7 +48,7 @@ struct Binary {
 
 impl Assembler {
     /// 0 ビットなら何もしない。x86 の回数 0 は、別の意味になる
-    fn shift_by(&mut self, width: Width, op: ShiftOp, dst: Gpr, count: u8) {
+    pub(super) fn shift_by(&mut self, width: Width, op: ShiftOp, dst: Gpr, count: u8) {
         if count > 0 {
             self.emit(Inst::Shift {
                 width,
@@ -82,7 +82,7 @@ impl Assembler {
     }
 
     /// `reg` の下位を、その場で 64 ビットに広げる。
-    fn extend(&mut self, reg: Gpr, extend: GuestExtend) {
+    pub(super) fn extend(&mut self, reg: Gpr, extend: GuestExtend) {
         let size = match extend.size {
             0 => Size::B1,
             1 => Size::B2,

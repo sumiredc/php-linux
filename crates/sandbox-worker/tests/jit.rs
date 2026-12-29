@@ -56,17 +56,25 @@ mod linked {
             kwemu_per_round: || common_kwemu(12, 0),
             ..Case::new("integer")
         },
-        Case::new("memory"),
         Case {
-            // 書き換えるコードの読み書きと、DC と IC が 4 つずつ
-            kwemu_per_round: || common_kwemu(3, 8),
+            // ベクトルの即値と複写が 8 つ、ページをまたぐ読み書きが 3 つ
+            kwemu_per_round: || common_kwemu(5, 8 + 3),
+            ..Case::new("memory")
+        },
+        Case {
+            // 実行したページへの書き込みと、DC CVAU と IC IVAU が 2 つずつ
+            kwemu_per_round: || common_kwemu(3, 6),
             ..Case::new("branch")
         },
         Case {
             kwemu_per_round: || common_kwemu(1, 0),
             ..Case::new("control")
         },
-        Case::new("rewrite"),
+        Case {
+            // 実行したページへの書き込み
+            kwemu_per_round: || common_kwemu(1, 6),
+            ..Case::new("rewrite")
+        },
         Case {
             // 有効な拡張か kwemu の版で値が変わる ID レジスタ 3 つと、FPCR と FPSR の読み書き 14 個
             kwemu_per_round: || common_kwemu(4, 3 + 14),
@@ -74,21 +82,25 @@ mod linked {
         },
         Case::new("atomic"),
         Case::new("float"),
-        Case::new("vector"),
+        Case {
+            // 読み書きの他の、ベクトルの命令
+            kwemu_per_round: || common_kwemu(2, 55),
+            ..Case::new("vector")
+        },
         Case {
             source: |_| random::integer(24),
-            // 組ごとに、始めの値を読む LDP が 14 個と LDR が 1 つ
-            kwemu_per_round: || common_kwemu(24, 24 * 15),
+            // ページをまたぐ、始めの値の LDP
+            kwemu_per_round: || common_kwemu(24, 2),
             ..Case::new("random-integer")
         },
     ];
 
     /// ケースの `others` 個の他に kwemu で動く、どのケースにも共通の命令の数。
     ///
-    /// 全てメモリと V レジスタの読み書きか、FPCR と FPSR の読み書きになる。`checks` は CHECK の数
+    /// どれも FPCR と FPSR の読み書きになる。`checks` は CHECK の数
     fn common_kwemu(checks: u64, others: u64) -> Option<u64> {
-        const ROUND: u64 = 53;
-        const CHECK: u64 = 49;
+        const ROUND: u64 = 2;
+        const CHECK: u64 = 2;
         cfg!(target_arch = "x86_64").then_some(ROUND + CHECK * checks + others)
     }
 
@@ -123,7 +135,7 @@ mod linked {
             }
         }
 
-        /// 変換できるホストで求める割合。測った値 (66% と 84%) より少し低くする
+        /// 変換できるホストで求める割合。測った値 (どれも 98% 以上) より少し低くする
         const fn percent(self, translated_percent: fn() -> Option<u64>) -> Self {
             Self {
                 translated_percent,
@@ -138,19 +150,21 @@ mod linked {
             "シェルのループ",
             "i=0; s=1; while [ $i -lt 2000 ]; do s=$((s * 31 % 65521)); i=$((i+1)); done; echo $s",
         )
-        .percent(|| cfg!(target_arch = "x86_64").then_some(60)),
+        .percent(|| cfg!(target_arch = "x86_64").then_some(98)),
         Program::new(
             "浮動小数点",
             "awk 'BEGIN { for (i = 1; i < 500; i++) x += sin(i) / i; print x, exp(1) }'",
         ),
         Program::new("sha256sum", "head -c 400000 /dev/zero | sha256sum")
-            .percent(|| cfg!(target_arch = "x86_64").then_some(80)),
+            .percent(|| cfg!(target_arch = "x86_64").then_some(99)),
         Program::new(
             "ハッシュ",
             "seq 3000 | tee /tmp/seq | md5sum; sha1sum /tmp/seq; sha512sum /tmp/seq",
         ),
-        Program::new("並べ替え", "seq 1000 | sort -r | md5sum"),
-        Program::new("圧縮", "seq 5000 | gzip | gunzip | md5sum"),
+        Program::new("並べ替え", "seq 1000 | sort -r | md5sum")
+            .percent(|| cfg!(target_arch = "x86_64").then_some(95)),
+        Program::new("圧縮", "seq 5000 | gzip | gunzip | md5sum")
+            .percent(|| cfg!(target_arch = "x86_64").then_some(95)),
         Program::new(
             "fork",
             "i=0; while [ $i -lt 30 ]; do (exit $i); s=$((s + $?)); i=$((i+1)); done; echo $s",

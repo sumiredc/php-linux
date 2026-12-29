@@ -25,6 +25,38 @@ pub(crate) struct Words {
     len: usize,
 }
 
+/// ページテーブルの最後の段が指すページ
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Page {
+    /// 線形アドレス。4096 バイトの全てが線形メモリに収まる
+    pub address: u64,
+    /// ホストの番地
+    pub host: u64,
+    entry: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Permission {
+    Read,
+    Write,
+    Execute,
+}
+
+impl Page {
+    /// kwemu がフォールトにしないか。アクセス済みと書き込み済みのビットは、カーネルが立てるまで許さない
+    pub(crate) fn allows(&self, permission: Permission) -> bool {
+        let need = PTE_USER
+            | PTE_ACCESSED
+            | match permission {
+                Permission::Read => PTE_READ,
+                Permission::Write => PTE_WRITE | PTE_DIRTY,
+                Permission::Execute => PTE_EXECUTE,
+            };
+        // 書けて読めない組み合わせは、予約されている
+        self.entry & need == need && self.entry & (PTE_READ | PTE_WRITE) != PTE_WRITE
+    }
+}
+
 impl Words {
     pub(crate) fn as_slice(&self) -> &[u32] {
         &self.words[..self.len]
@@ -165,7 +197,7 @@ impl Guest {
         if !pc.is_multiple_of(4) {
             return None;
         }
-        let page = self.executable_page(pc)?;
+        let page = self.code_page(pc)?;
         let offset = pc % PAGE;
         let len = MAX_INSNS.min(((PAGE - offset) / 4) as usize);
         let mut words = [0; MAX_INSNS];
@@ -178,31 +210,44 @@ impl Guest {
         Some(Words { words, len })
     }
 
-    /// kwemu と同じ手順でページテーブルをたどり、命令を読めるページの線形アドレスを返す。
+    /// kwemu が `pc` の命令を読めるページの線形アドレス
+    pub(crate) fn code_page(&self, pc: u64) -> Option<u64> {
+        let page = self.page(pc)?;
+        page.allows(Permission::Execute).then_some(page.address)
+    }
+
+    /// kwemu と同じ手順でページテーブルをたどる。触れるかは [`Page::allows`] で確かめる。
     ///
-    /// kwemu がフォールトにする所と、表かページが線形メモリの外にあって kwemu が trap する所では、None になる。
-    fn executable_page(&self, address: u64) -> Option<u64> {
-        const NEED: u64 = PTE_VALID | PTE_EXECUTE | PTE_USER | PTE_ACCESSED;
+    /// 項目がない所と、表かページが線形メモリの外にあって kwemu が trap する所では、None になる。データの番地の上位
+    /// バイトは外さないため、タグのある番地も None になる。
+    pub(crate) fn page(&self, address: u64) -> Option<Page> {
         if address >> 48 != 0 {
             return None;
         }
         let base = self.cpu(PHYS_BASE);
         let mut table = self.cpu(PGD);
+        let mut entry = 0;
         for level in (0..4).rev() {
             let index = address >> (12 + 9 * level) & 511;
-            let entry = self.word(base.checked_add(table)?.checked_add(8 * index)?)?;
+            entry = self.word(base.checked_add(table)?.checked_add(8 * index)?)?;
             table = (entry >> 10 & ((1 << 44) - 1)) << 12;
             let is_leaf = entry & (PTE_READ | PTE_WRITE | PTE_EXECUTE) != 0;
             if entry & PTE_VALID == 0 || is_leaf != (level == 0) {
                 return None;
             }
-            // 書けて読めない組み合わせは、予約されている
-            if is_leaf && (entry & NEED != NEED || entry & (PTE_READ | PTE_WRITE) == PTE_WRITE) {
-                return None;
-            }
         }
         let page = base.checked_add(table)?;
-        self.locate(page, PAGE as usize).map(|_| page)
+        let host = self.locate(page, PAGE as usize)? as u64;
+        Some(Page {
+            address: page,
+            host,
+            entry,
+        })
+    }
+
+    /// どのメモリの、どの `kw_cpu` か
+    pub(crate) fn identity(&self) -> (u64, u64) {
+        (self.base as u64, self.cpu)
     }
 }
 
