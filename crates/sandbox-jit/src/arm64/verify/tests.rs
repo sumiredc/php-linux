@@ -1,7 +1,7 @@
 //! 拒否の例は、go-linux の `verify_test.go` のうち、メモリ、連結、浮動小数点、アトミックに依らない物を全て移した
 //! (`LICENSE-go-linux`)。
 
-use super::super::asm::encode;
+use super::super::asm::{encode, shifted};
 use super::super::stubs::jump_to;
 use super::super::translate::tests::{Rng, decoded, random_block, with_side_exit};
 use super::super::translate::translate;
@@ -86,6 +86,20 @@ impl Edit {
     /// `insn` 番目の課金の位置
     fn meter(&self, insn: usize) -> usize {
         self.translation.sites[insn].at / 4
+    }
+
+    /// 課金の後に `insns` を挟んだ物。1 度に課金する、分岐のないブロックに使う
+    fn with(&self, insns: &[Insn]) -> Self {
+        let mut edit = self.clone();
+        let words = insns.iter().map(encode);
+        edit.words.splice(2..2, words);
+        for stub in &mut edit.translation.stubs {
+            stub.at += 4 * insns.len();
+        }
+        let exit = edit.stub(Stub::Budget) - 1;
+        edit.put(1, if_exhausted(1, exit));
+        edit.put(exit, address(exit, 0));
+        edit
     }
 
     fn put(&mut self, at: usize, insn: Insn) {
@@ -640,20 +654,7 @@ fn host_values_stay_out_of_the_guest() {
     let base = Edit::of(&[NOP, NOP, SVC], false);
     let first = SCRATCH[0];
     // 終わりの MOVZ 2 つの前に、語を挟む
-    let with = |insns: &[Insn]| {
-        let mut edit = base.clone();
-        for (index, insn) in insns.iter().enumerate() {
-            edit.words.insert(2 + index, encode(insn));
-        }
-        let moved = insns.len();
-        for stub in &mut edit.translation.stubs {
-            stub.at += 4 * moved;
-        }
-        let exit = edit.stub(Stub::Budget) - 1;
-        edit.put(1, if_exhausted(1, exit));
-        edit.put(exit, address(exit, 0));
-        edit
-    };
+    let with = |insns: &[Insn]| base.with(insns);
     let accepted = |name: &str, insns: &[Insn]| assert_eq!(with(insns).check(), Ok(()), "{name}");
     let refused = |name: &str, reason, insns: &[Insn]| with(insns).refused(name, reason, |_| {});
     let left = |rd, rn| {
@@ -817,6 +818,240 @@ fn host_values_stay_out_of_the_guest() {
             copy(X0, first),
         ],
     );
+}
+
+/// 整数の命令の、どの欄に使ってはならないレジスタを入れても通さない。検証器の表とは別に、欄を全て並べる。
+#[test]
+fn every_register_field_is_checked() {
+    /// 欄の数 (書き込み先、読み込み元の順) と、書き込み先の前の値も読むか。形を足したら、下の表にも足す
+    fn fields(data: &Data) -> (usize, bool) {
+        let register = |operand: &Operand| usize::from(!matches!(operand, Operand::Immediate(_)));
+        match data {
+            Data::AddSub { operand, .. } | Data::Logic { operand, .. } => {
+                (2 + register(operand), false)
+            }
+            Data::CompareIf { operand, .. } => (2 + register(operand), false),
+            Data::Move { .. } => (1, false),
+            Data::MoveKeep { .. } => (1, true),
+            Data::Bitfield { op, .. } => (2, *op == BitfieldOp::Insert),
+            Data::Unary { .. } => (2, false),
+            Data::Extract { .. }
+            | Data::AddSubCarry { .. }
+            | Data::Select { .. }
+            | Data::Divide { .. }
+            | Data::ShiftBy { .. }
+            | Data::MultiplyHigh { .. }
+            | Data::Crc32 { .. } => (3, false),
+            Data::Multiply { .. } | Data::MultiplyLong { .. } => (4, false),
+        }
+    }
+    // rd、rn、rm、ra。CompareIf は rd を使わない
+    const SF: bool = true;
+    type Form = fn([Reg; 4]) -> Data;
+    fn operands(rm: Reg) -> [Operand; 3] {
+        let extend = crate::insn::Extend {
+            signed: true,
+            size: 2,
+        };
+        [
+            Operand::Immediate(1),
+            shifted(rm, Shift::LogicalRight, 3),
+            Operand::Extended {
+                rm,
+                extend,
+                amount: 1,
+            },
+        ]
+    }
+    let forms: &[Form] = &[
+        |[rd, rn, rm, _]| add(rd, rn, operands(rm)[0]),
+        |[rd, rn, rm, _]| add(rd, rn, operands(rm)[1]),
+        |[rd, rn, rm, _]| add(rd, rn, operands(rm)[2]),
+        |[rd, rn, rm, _]| and(rd, rn, operands(rm)[0]),
+        |[rd, rn, rm, _]| and(rd, rn, operands(rm)[1]),
+        |[_, rn, rm, _]| compare(rn, operands(rm)[0]),
+        |[_, rn, rm, _]| compare(rn, shifted(rm, Shift::Left, 0)),
+        |[rd, ..]| Data::Move { rd, value: 7 },
+        |[rd, ..]| Data::MoveKeep {
+            sf: SF,
+            rd,
+            value: 7,
+            shift: 16,
+        },
+        |[rd, rn, ..]| bitfield(BitfieldOp::Signed, rd, rn),
+        |[rd, rn, ..]| bitfield(BitfieldOp::Insert, rd, rn),
+        |[rd, rn, ..]| bitfield(BitfieldOp::Unsigned, rd, rn),
+        |[rd, rn, ..]| Data::Unary {
+            sf: SF,
+            op: UnaryOp::ReverseBits,
+            rd,
+            rn,
+        },
+        |[rd, rn, rm, _]| Data::Extract {
+            sf: SF,
+            rd,
+            rn,
+            rm,
+            lsb: 9,
+        },
+        |[rd, rn, rm, _]| Data::AddSubCarry {
+            sf: SF,
+            sub: true,
+            set_flags: true,
+            rd,
+            rn,
+            rm,
+        },
+        |[rd, rn, rm, _]| Data::Select {
+            sf: SF,
+            condition: 3,
+            invert: true,
+            increment: true,
+            rd,
+            rn,
+            rm,
+        },
+        |[rd, rn, rm, _]| Data::Divide {
+            sf: SF,
+            signed: true,
+            rd,
+            rn,
+            rm,
+        },
+        |[rd, rn, rm, _]| Data::ShiftBy {
+            sf: SF,
+            shift: Shift::Left,
+            rd,
+            rn,
+            rm,
+        },
+        |[rd, rn, rm, _]| Data::MultiplyHigh {
+            signed: true,
+            rd,
+            rn,
+            rm,
+        },
+        |[rd, rn, rm, ra]| Data::Multiply {
+            sf: SF,
+            sub: true,
+            rd,
+            rn,
+            rm,
+            ra,
+        },
+        |[rd, rn, rm, ra]| Data::MultiplyLong {
+            signed: true,
+            sub: true,
+            rd,
+            rn,
+            rm,
+            ra,
+        },
+    ];
+    let base = Edit::of(&[NOP, NOP, SVC], false);
+    let first = SCRATCH[0];
+    let homes = [0, 1, 2, 3].map(Reg::X);
+    for form in forms {
+        let (count, keeps_rd) = fields(&form(homes));
+        // 挟む所の 1 つ前で、作業用のレジスタに番地を入れておく
+        let check = |registers| {
+            let pointer = load(first, state::INTERRUPT_WORD);
+            let edit = base.with(&[pointer, Insn::Data(form(registers))]);
+            edit.check()
+        };
+        assert_eq!(check(homes), Ok(()), "{:?}", form(homes));
+        let compares = matches!(form(homes), Data::CompareIf { .. });
+        for field in usize::from(compares)..count {
+            let mut wrong = [18, 25, 26, 28, 29].map(Reg::X).to_vec();
+            if field > 0 || keeps_rd {
+                wrong.push(first);
+            }
+            for reg in wrong {
+                let mut registers = homes;
+                registers[field] = reg;
+                let data = form(registers);
+                let refusal = check(registers).expect_err(&format!("{data:?}"));
+                assert_eq!(refusal.at, 4 * 3, "{data:?} {refusal:?}");
+                let reasons = [Reason::ReservedRegister, Reason::HostValue, Reason::Refund];
+                assert!(reasons.contains(&refusal.reason), "{data:?} {refusal:?}");
+            }
+        }
+    }
+
+    fn add(rd: Reg, rn: Reg, operand: Operand) -> Data {
+        Data::AddSub {
+            sf: SF,
+            sub: false,
+            set_flags: false,
+            rd,
+            rn,
+            operand,
+        }
+    }
+    fn and(rd: Reg, rn: Reg, operand: Operand) -> Data {
+        Data::Logic {
+            sf: SF,
+            op: LogicOp::And,
+            invert: false,
+            set_flags: false,
+            rd,
+            rn,
+            operand,
+        }
+    }
+    fn compare(rn: Reg, operand: Operand) -> Data {
+        Data::CompareIf {
+            sf: SF,
+            sub: true,
+            condition: 3,
+            otherwise: 5,
+            rn,
+            operand,
+        }
+    }
+    fn bitfield(op: BitfieldOp, rd: Reg, rn: Reg) -> Data {
+        Data::Bitfield {
+            sf: SF,
+            op,
+            rd,
+            rn,
+            rotate: 8,
+            last: 7,
+        }
+    }
+}
+
+/// 1 命令ごとの版で、課金だけを続けて最後にだけ試すと、残りが -1 より減る。
+#[test]
+fn charges_in_a_row_are_refused() {
+    for count in [2, 5, MAX_INSNS] {
+        let mut edit = Edit::new(jump_to(PC));
+        let charge = encode(&add_sub(true, BUDGET, BUDGET, 1));
+        edit.words = vec![charge; count];
+        let exit = count + 6;
+        let end = [
+            if_exhausted(count, exit),
+            constant(ARGUMENT, 0x1000),
+            constant(REASON, ExitReason::Syscall as u64),
+        ];
+        edit.words.extend(end.iter().map(encode));
+        edit.words.push(BRANCH);
+        edit.words.extend(SPECULATION_BARRIER);
+        edit.words.push(encode(&address(exit, count - 1)));
+        edit.words.push(BRANCH);
+        edit.words.extend(SPECULATION_BARRIER);
+        edit.translation.insns = count;
+        edit.translation.metered = true;
+        let sites = (0..count).map(|insn| Site { at: 4 * insn, insn });
+        edit.translation.sites = sites.collect();
+        let stub = |at: usize, stub| StubRef { at: 4 * at, stub };
+        edit.translation.stubs = vec![stub(count + 3, Stub::Exit), stub(exit + 1, Stub::Budget)];
+        let refusal = Refusal {
+            at: 4,
+            reason: Reason::BudgetTest,
+        };
+        assert_eq!(edit.check(), Err(refusal), "{count}");
+    }
 }
 
 #[test]

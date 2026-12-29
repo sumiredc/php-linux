@@ -217,3 +217,35 @@ fn branches_are_aimed() {
         }
     }
 }
+
+/// 共通コードの、無条件の分岐と RET の直後は DSB SY と ISB。
+#[test]
+fn speculation_stops_after_jumps() {
+    let code = super::super::stubs::common().code;
+    let words: Vec<_> = code
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
+    // B、BR、RET
+    let kinds = [
+        (0xfc00_0000, 0x1400_0000),
+        (0xffff_fc1f, 0xd61f_0000),
+        (0xffff_fc1f, 0xd65f_0000),
+    ];
+    let found = kinds.map(|(mask, bits)| {
+        let jumps = words
+            .iter()
+            .enumerate()
+            .filter(|(_, word)| **word & mask == bits);
+        jumps
+            .map(|(at, _)| {
+                let next = words.get(at + 1..at + 3);
+                assert_eq!(next, Some(&[0xd503_3f9f, 0xd503_3fdf][..]), "{at}");
+            })
+            .count()
+    });
+    assert!(found.iter().all(|count| *count > 0), "{found:?}");
+}

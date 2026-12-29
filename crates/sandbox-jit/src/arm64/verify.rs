@@ -459,15 +459,16 @@ impl<'a> Verifier<'a> {
         if let Some(start) = state.exhausted {
             return self.leave_exhausted(index, state, start);
         }
-        if self.charges[index].is_some() {
-            // 先頭では払い戻しの合計も始めに戻る。`run` は、先頭を始めの状態でだけ調べる
-            self.check_charge(index)?;
-            return on(state);
-        }
+        // 課金が続いていても、試験のない課金を通さないように、先に見る
         if let Some(charge) = index.checked_sub(1)
             && self.charges[charge].is_some()
         {
             return self.test_budget(index, charge, state);
+        }
+        if self.charges[index].is_some() {
+            // 先頭では払い戻しの合計も始めに戻る。`run` は、先頭を始めの状態でだけ調べる
+            self.check_charge(index)?;
+            return on(state);
         }
         let insn = match self.words[index] {
             Word::Insn(insn) => insn,

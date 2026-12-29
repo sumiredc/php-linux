@@ -51,7 +51,10 @@ impl Runner {
         let state = self.area.state();
         let in_code = (placed.code..next).contains(&state.exit_pc);
         match ExitReason::from_value(state.exit_reason) {
-            Some(ExitReason::Budget) => assert!(in_code && left < 0, "{left}"),
+            Some(ExitReason::Budget) => {
+                assert!(in_code && left < 0, "{left}");
+                assert!(!translation.metered || left == -1, "{left}");
+            }
             Some(ExitReason::LoopInterrupt) => assert_eq!(state.exit_pc, placed.code),
             Some(ExitReason::Interrupt | ExitReason::Lookup | ExitReason::Syscall) => {}
             other => panic!("{other:?}"),
