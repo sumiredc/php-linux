@@ -23,6 +23,7 @@ mod features;
 mod guest;
 mod insn;
 mod lend;
+mod probe;
 mod state;
 mod tlb;
 mod versions;
@@ -75,14 +76,23 @@ pub struct Settings {
 impl Settings {
     /// 初回の実行から変換する。1 度しか動かないコードも変換器に通す、テスト用の設定
     pub const FIRST_RUN: Self = Self { translate_from: 1 };
-    /// 全て kwemu で動かす。変換したことを確かめる仕組みの、テスト用の設定
+    /// 1、2 度しか動かないコードが多いため、変換の手間に見合う物だけを変換する。値は go-linux の x86_64 と同じ
+    pub const REPEATED: Self = Self { translate_from: 4 };
+    /// 全て kwemu で動かす
     pub const NEVER: Self = Self { translate_from: 0 };
 }
 
+/// 利用者の VM でも機械語を使うか。aarch64 では、読み書きを変換するまで (#63)、切り替えが多く、kwemu だけより遅い
+const USED_BY_DEFAULT: bool = cfg!(target_arch = "x86_64");
+
 impl Default for Settings {
-    /// 1、2 度しか動かないコードが多いため、変換の手間に見合う物だけを変換する。値は go-linux の x86_64 と同じ
+    /// 利用者の VM の設定。機械語を確かめるテストは、CPU で変わらないように [`Settings::REPEATED`] などを選ぶ
     fn default() -> Self {
-        Self { translate_from: 4 }
+        if USED_BY_DEFAULT {
+            Self::REPEATED
+        } else {
+            Self::NEVER
+        }
     }
 }
 
@@ -159,9 +169,35 @@ impl Jit {
         self.pass(guest, kwemu)
     }
 
+    /// ゲストで有効な拡張を調べる。[`Jit::run`] は、true が返るまで呼ばない。false なら、次の `kw_run` でやり直す。
+    ///
+    /// `kwemu` の条件は [`Jit::run`] と同じ。`flush` は、同じカーネルの、元の `kw_flush_tlb_all` を呼ぶ。
+    ///
+    /// # Safety
+    ///
+    /// [`Jit::run`] と同じ。
+    pub unsafe fn prepare(
+        &self,
+        guest: &Guest,
+        kwemu: impl Fn() -> u32,
+        flush: impl Fn(),
+    ) -> Result<bool, &'static str> {
+        if self.settings != Settings::NEVER {
+            let Some(features) = probe::probe(guest, kwemu, flush)? else {
+                return Ok(false);
+            };
+            let mut engine = self.engine.borrow_mut();
+            engine.features = features;
+            engine.flush(Flush::All);
+        }
+        Ok(true)
+    }
+
     /// 全て `kwemu` に任せ、命令の数だけを数える。条件は [`Jit::run`] と同じ。
     pub fn pass(&self, guest: &Guest, kwemu: impl Fn() -> u32) -> u32 {
-        self.engine.borrow_mut().lose_track();
+        if self.settings != Settings::NEVER {
+            self.engine.borrow_mut().lose_track();
+        }
         let before = guest.icount();
         let kind = kwemu();
         let mut stats = self.stats.get();
@@ -175,6 +211,8 @@ impl Jit {
     ///
     /// 機械語は残るが、次に使う前に、今のページテーブルとコードに照らし直す (`engine.rs`)。
     pub fn flush(&self, flush: Flush) {
-        self.engine.borrow_mut().flush(flush);
+        if self.settings != Settings::NEVER {
+            self.engine.borrow_mut().flush(flush);
+        }
     }
 }

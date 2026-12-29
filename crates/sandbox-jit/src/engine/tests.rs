@@ -9,8 +9,8 @@ use std::time::Duration;
 use std::{io, process, thread};
 
 use super::*;
+use crate::decode::decode;
 use crate::guest::Permission;
-use crate::lend::decoded;
 use crate::state;
 
 /// 途中で戻るブロックを、x86_64 の機械語で書く。aarch64 の検証器は、[`Stub::Miss`] と [`Stub::Step`] をまだ通さない (#63)
@@ -143,7 +143,7 @@ impl Machine {
                 // SAFETY: ページの全体が線形メモリに収まり、その中の 8 バイト
                 unsafe { target.write_unaligned(guest.regs(8 * 6)) };
             }
-            let offset = match decoded(word) {
+            let offset = match decode(word, Features::NONE) {
                 Some(Insn::Branch { offset, .. }) => offset,
                 _ => 4,
             };

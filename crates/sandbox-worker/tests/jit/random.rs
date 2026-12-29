@@ -73,6 +73,10 @@ const FORMS: &[Form] = &[
     // UDIV、SDIV、レジスタの値だけのシフト
     form(0x1ac0_0800, 0x8000_0400, &[Rd, Rn, Rm]),
     form(0x1ac0_2000, 0x8000_0c00, &[Rd, Rn, Rm]),
+    // CRC32B と CRC32H、CRC32W、CRC32X。CRC32C も
+    form(0x1ac0_4000, 0x0000_1400, &[Rd, Rn, Rm]),
+    form(0x1ac0_4800, 0x0000_1000, &[Rd, Rn, Rm]),
+    form(0x9ac0_4c00, 0x0000_1000, &[Rd, Rn, Rm]),
     // MADD、MSUB、SMADDL と UMADDL など、SMULH と UMULH
     form(0x1b00_0000, 0x8000_8000, &[Rd, Rn, Rm, Ra]),
     form(0x9b20_0000, 0x0080_8000, &[Rd, Rn, Rm, Ra]),
@@ -148,6 +152,10 @@ pub struct MemoryWord {
     pub index: Option<Index>,
     pub bytes: u64,
     pub store: bool,
+    /// 番地が `bytes` に揃っていなければ、揃っていない事を知らせる出来事になる
+    pub aligned: bool,
+    /// STXR など。モニタが合うときだけ書く
+    pub conditional: bool,
     /// DC ZVA。番地の下位 6 ビットを使わない
     pub zero: bool,
 }
@@ -180,7 +188,7 @@ pub struct Registers<'a> {
     pub data: &'a [u32],
 }
 
-/// 整数とベクトルの読み書きの、どれか。`near` なら即値を小さくする。
+/// 整数とベクトルの読み書きと、排他アクセス、LSE のアトミックの、どれか。`near` なら即値を小さくする。
 ///
 /// 組の読み込みで 2 つが同じ物と、書き戻しと重なる物は、結果が決まっていないため作らない
 pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> MemoryWord {
@@ -203,6 +211,8 @@ pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> Me
         index: None,
         bytes: 0,
         store: false,
+        aligned: false,
+        conditional: false,
         zero: false,
     };
     let v = u32::from(vector) << 26;
@@ -211,7 +221,7 @@ pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> Me
         let bits = if near { 4 } else { bits };
         random.below(1 << bits) as i32 - (1 << (bits - 1))
     };
-    let kind = random.below(20);
+    let kind = random.below(25);
     match kind {
         // LDP、STP、LDPSW、LDNP、STNP。前後の更新も
         0..6 => {
@@ -239,6 +249,11 @@ pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> Me
             result.word = 0x089f_fc00 | size << 30 | load << 22 | base << 5 | rt;
             result.bytes = 1 << size;
             result.store = load == 0;
+            result.aligned = true;
+        }
+        20..25 => {
+            atomic_word(random, registers.data, &mut result);
+            result.word |= base << 5;
         }
         8 => {
             // 31 は SP ではなく XZR になる
@@ -299,6 +314,55 @@ pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> Me
         }
     }
     result
+}
+
+/// 排他アクセス、LDADD など、CAS、CASP。番地のレジスタの欄は 0 のままにする
+fn atomic_word(random: &mut Random, data: &[u32], result: &mut MemoryWord) {
+    let mut pick = || data[random.below(data.len() as u32) as usize];
+    let (rs, rt, rt2) = (pick(), pick(), pick());
+    // CASP の組は偶数番から始まる
+    let pairs: Vec<_> = (0..32)
+        .step_by(2)
+        .filter(|first| data.contains(first) && data.contains(&(first + 1)))
+        .collect();
+    let (size, order) = (random.below(4), random.below(4));
+    // LDAXR などの、順序の 2 つのビット
+    let (first, second) = (order & 1, order >> 1);
+    result.aligned = true;
+    result.store = true;
+    result.bytes = 1 << size;
+    result.word = match random.below(10) {
+        // LDXR、STXR と、その組
+        kind @ 0..5 => {
+            let load = kind < 2;
+            let pair = random.below(3) == 0;
+            let size = if pair { size | 2 } else { size };
+            result.bytes = (1 + u64::from(pair)) << size;
+            result.store = !load;
+            result.conditional = !load;
+            let rs = if load { 31 } else { rs };
+            let rt2 = if pair { rt2 } else { 31 };
+            size << 30
+                | 0x0800_0000
+                | u32::from(load) << 22
+                | u32::from(pair) << 21
+                | rs << 16
+                | first << 15
+                | rt2 << 10
+                | rt
+        }
+        5 if !pairs.is_empty() => {
+            let mut pick = || pairs[random.below(pairs.len() as u32) as usize];
+            let (rs, rt) = (pick(), pick());
+            result.bytes = 8 << (size & 1);
+            (size & 1) << 30 | 0x0820_7c00 | second << 22 | rs << 16 | first << 15 | rt
+        }
+        5 | 6 => size << 30 | 0x08a0_7c00 | second << 22 | rs << 16 | first << 15 | rt,
+        _ => {
+            let op = random.below(9);
+            size << 30 | 0x3820_0000 | order << 22 | rs << 16 | op << 12 | rt
+        }
+    };
 }
 
 /// 書き込み先に使うレジスタ。残りの x0〜x15 は、組の間、始めの値のまま残る

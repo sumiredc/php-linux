@@ -17,7 +17,7 @@ use Gpr::{R8, R9, Rax, Rcx, Rdi, Rdx, Rsi};
 /// DC ZVA が 0 にする大きさ
 const ZERO_BLOCK: i32 = 64;
 
-fn size_of_log2(size: u8) -> Size {
+pub(super) fn size_of_log2(size: u8) -> Size {
     match size {
         0 => Size::B1,
         1 => Size::B2,
@@ -28,7 +28,7 @@ fn size_of_log2(size: u8) -> Size {
 }
 
 /// 照合したページの、アクセスの先頭から `displacement` バイト目
-fn data(displacement: i32) -> Mem {
+pub(super) fn data(displacement: i32) -> Mem {
     Mem {
         base: Rdi,
         index: Some((R8, Scale::One)),
@@ -46,24 +46,14 @@ impl Builder {
             aligned,
         } = access;
         let base = self.access_address(address);
-        let misaligned = (aligned && size > 0).then(|| {
-            self.asm.emit(Inst::TestImmediate {
-                width: Width::W32,
-                reg: base,
-                imm: (1 << size) - 1,
-            });
-            self.asm.jump_if(Cond::NotEqual)
-        });
+        let misaligned = aligned.then(|| self.misaligned(base, 1 << size)).flatten();
         let count = match registers {
             DataRegisters::General(_) | DataRegisters::Vector(_) => 1,
             DataRegisters::GeneralPair(..) | DataRegisters::VectorPair(..) => 2,
         };
         let bytes = 1 << size;
         let write = op == AccessOp::Store;
-        let site = self.check(base, count * bytes, write);
-        if let Some(jump) = misaligned {
-            self.cold.push_back(Cold::Misaligned { jump, site });
-        }
+        self.check_aligned(misaligned, base, count * bytes, write);
 
         match registers {
             DataRegisters::General(reg) => self.transfer(op, size, reg, 0),
@@ -91,6 +81,32 @@ impl Builder {
             AddressMode::Offset { .. }
             | AddressMode::Indexed { .. }
             | AddressMode::Literal { .. } => {}
+        }
+    }
+
+    /// `address` が `bytes` に揃っていなければ飛ぶ分岐。[`Builder::check_aligned`] に渡す
+    pub(super) fn misaligned(&mut self, address: Gpr, bytes: i32) -> Option<usize> {
+        (bytes > 1).then(|| {
+            self.asm.emit(Inst::TestImmediate {
+                width: Width::W32,
+                reg: address,
+                imm: bytes - 1,
+            });
+            self.asm.jump_if(Cond::NotEqual)
+        })
+    }
+
+    /// [`Builder::check`] をし、`misaligned` の飛び先を、その命令を kwemu に任せる所にする。
+    pub(super) fn check_aligned(
+        &mut self,
+        misaligned: Option<usize>,
+        address: Gpr,
+        bytes: i32,
+        write: bool,
+    ) {
+        let site = self.check(address, bytes, write);
+        if let Some(jump) = misaligned {
+            self.cold.push_back(Cold::Misaligned { jump, site });
         }
     }
 
@@ -218,7 +234,7 @@ impl Builder {
         self.leave_at(site, Stub::Miss);
     }
 
-    fn transfer(&mut self, op: AccessOp, size: u8, reg: Reg, at: i32) {
+    pub(super) fn transfer(&mut self, op: AccessOp, size: u8, reg: Reg, at: i32) {
         let size = size_of_log2(size);
         let extend = match op {
             AccessOp::Store => {

@@ -75,3 +75,14 @@
 	clz	x25, x26
 	cls	w26, w27
 	CHECK	"reverse-count"
+	crc32b	w16, w17, w18
+	crc32h	w17, w16, w24
+	crc32w	w18, w17, w25
+	crc32x	w24, w18, x26
+	crc32cb	w25, w24, w27
+	crc32ch	w26, w25, w28
+	crc32cw	w27, w26, w8
+	crc32cx	w28, w27, x9
+	crc32x	w8, wzr, x10
+	crc32cx	w9, w9, xzr
+	CHECK	"crc"

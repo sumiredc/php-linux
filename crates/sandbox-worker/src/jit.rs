@@ -3,8 +3,8 @@
 //! 変換後の C の定義は `kernel/hook.sh` が `kwemu_*` に改名し、呼び出しは元の名前のまま、ここへ届く。
 //! JIT を使わない VM でも通り、元の関数をそのまま呼ぶ。
 //!
-//! 排他モニタ (LDXR と STXR) には触らない。固定した版では、カーネルが例外からの復帰として
-//! `kw_run` の前に解除していて、ここで足すと、kwemu だけのときと結果が変わりうる。
+//! 排他モニタ (LDXR と STXR) は、カーネルが例外からの復帰として `kw_run` の前に閉じる。JIT は kwemu と同じモニタを使う
+//! ため、ここでは何もしない。
 
 use std::cell::Cell;
 use std::io;
@@ -33,6 +33,8 @@ pub(crate) struct Jit {
     pgd: Cell<Option<u64>>,
     /// [`Contract`] の照合が済んだ
     checked: Cell<bool>,
+    /// ゲストで有効な拡張を調べ終えた。それまでは、全て kwemu に任せる
+    prepared: Cell<bool>,
 }
 
 impl Jit {
@@ -42,6 +44,7 @@ impl Jit {
             jit: sandbox_jit::Jit::new(settings)?,
             pgd: Cell::default(),
             checked: Cell::default(),
+            prepared: Cell::default(),
         })
     }
 }
@@ -167,23 +170,30 @@ host_functions! {
         let (host, kwemu) = unsafe {
             (host(kernel), || call_c(|| kwemu_kw_run(kernel, cpu, regs)))
         };
-        let Some(Jit { jit, pgd, checked }) = &host.jit else {
+        let Some(Jit { jit, pgd, checked, prepared }) = &host.jit else {
             return Ok(kwemu());
         };
         host.handle.count_jit(|calls| &calls.run);
-        #[cfg(all(test, kernel_linked))]
-        if checked.get()
-            && let Some(test) = differential::TEST.take()
-        {
-            test(&differential::Lab::new(kernel, host, cpu));
-        }
         // SAFETY: 線形メモリは host と同じだけ生き、動く間は大きさが変わらない。触るのは、このスレッドだけ。
         // cpu と regs は確かめられていないが、Guest が範囲を調べる
         let guest = unsafe {
             let memory = &*host.memory.as_ptr();
             Guest::new(memory.data, memory.size, cpu, regs)
         };
-        let result = if checked.get() {
+        if checked.get() && !prepared.get() {
+            // SAFETY: 契約は確かめた。他は jit.run と同じ
+            let ready = unsafe {
+                jit.prepare(&guest, kwemu, || call_c(|| kwemu_kw_flush_tlb_all(kernel)))
+            };
+            prepared.set(ready.map_err(|text| violated(host, text))?);
+        }
+        #[cfg(all(test, kernel_linked))]
+        if prepared.get()
+            && let Some(test) = differential::TEST.take()
+        {
+            test(&differential::Lab::new(kernel, host, cpu));
+        }
+        let result = if prepared.get() {
             let icount = || {
                 let address = cpu.wrapping_add(contract::ICOUNT);
                 host.memory.read_array(address, 0).map_or(0, u64::from_le_bytes)
@@ -198,6 +208,8 @@ host_functions! {
                 "JIT の統計が、カーネルに見せた命令の数と違う"
             );
             Ok(kind)
+        } else if checked.get() {
+            Ok(jit.pass(&guest, kwemu))
         } else {
             // 契約を確かめ終えるまでは、kw_cpu と kw_regs に触らない
             Contract::before(&host.memory, host.irq_word(), pgd.get(), cpu, regs)

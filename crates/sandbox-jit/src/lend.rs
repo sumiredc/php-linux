@@ -9,17 +9,9 @@ use crate::host::translate as host;
 use crate::insn::{Access, AccessOp, AddressMode, Data, DataRegisters, ExclusiveOp, Insn, Reg};
 use crate::tlb::{Target, target};
 
-/// CRC32 も LSE も解読せず、kwemu に任せる。有効でない拡張の命令は `KW_EV_ILLEGAL` になるため、有効と仮定しては
-/// ならない。有効な拡張は、kwemu にゲストの ID_AA64ISAR0_EL1 と ID_AA64ISAR1_EL1 を読ませれば分かるが、まだ読んで
-/// いない (#56 で足す)
-const FEATURES: Features = Features::NONE;
-
-pub fn decoded(word: u32) -> Option<Insn> {
-    decode(word, FEATURES)
-}
-
-pub fn translatable(word: u32) -> Option<Insn> {
-    decoded(word).filter(host::supports)
+/// `features` は、ゲストで有効な拡張 ([`crate::probe`])。有効でない拡張の命令は None になり、kwemu が違法な命令にする
+pub fn translatable(word: u32, features: Features) -> Option<Insn> {
+    decode(word, features).filter(host::supports)
 }
 
 /// どこまで任せるか
@@ -48,6 +40,7 @@ pub struct Stretch {
 pub fn stretch(
     pc: u64,
     words: &[u32],
+    features: Features,
     extent: Extent,
     registers: &[u64; 32],
     mut reaches_code: impl FnMut(Target) -> bool,
@@ -59,7 +52,7 @@ pub fn stretch(
         changes_code,
     };
     for (index, word) in words.iter().enumerate() {
-        let insn = decoded(*word);
+        let insn = decode(*word, features);
         let stop = match extent {
             Extent::One => true,
             Extent::Untranslated => insn.as_ref().is_some_and(host::supports),
@@ -163,12 +156,15 @@ fn effect(pc: u64, word: u32, insn: Option<&Insn>, registers: &[u64; 32]) -> Eff
             op: ExclusiveOp::Load,
             ..
         }) => return Effect::None,
+        // 有効でない LSE の命令も、ここに来る
         None if uses_plain_base(word) => return plain_base(word, registers),
         None if is_access(word) => return Effect::Unknown,
         None => return Effect::None,
-        Some(Insn::Exclusive { .. } | Insn::Atomic { .. } | Insn::CompareSwap { .. }) => {
-            return plain_base(word, registers);
-        }
+        Some(
+            Insn::Exclusive { base, .. }
+            | Insn::Atomic { base, .. }
+            | Insn::CompareSwap { base, .. },
+        ) => bit(*base),
         // 命令を足したときに見落とさないように、書かない物も並べる
         Some(
             Insn::Data(_)

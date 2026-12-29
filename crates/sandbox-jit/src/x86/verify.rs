@@ -7,8 +7,9 @@
 //!
 //! - 全てのバイトが先頭から順に復号できる。分岐は、このブロックの命令の先頭、共通コード、自分に割り当てられた
 //!   [`crate::state::LinkSlot`] だけに進む。
-//! - ゲストのメモリには、読み書きの別が合う TLB の照合を通った番地だけで触り、照合した範囲に収まる。条件分岐の
-//!   予測が外れて先へ進んだ間も、番地は「TLB にあるページ (空きなら 0) + 4096 未満 + 照合した大きさ」に収まる。
+//! - ゲストのメモリには、読み書きの別が合う TLB の照合を通った番地だけで触り、照合した範囲に収まる。ただし、
+//!   書き込みの照合を通った番地は、読んでもよい。条件分岐の予測が外れて先へ進んだ間も、番地は「TLB にあるページ
+//!   (空きなら 0) + 4096 未満 + 照合した大きさ」に収まる。
 //! - ベクトルレジスタには、[`state::VECTOR_REGISTERS`] から決まった距離の、V0〜V31 に収まる番地だけで触る。
 //!   XMM を使う命令は復号しない ([`crate::x86::decode`])。そのため、XMM に残った値はゲストに届かない。
 //! - 状態は、[`crate::state`] の表で許した欄だけを触る。ホストの番地と、残りや TLB から作ったフラグは、
@@ -32,7 +33,7 @@
 //! 実行ループと共通コードが、次を守ること。
 //!
 //! - TLB のタグは、その組に入るページ番号か空き ([`TlbEntry::EMPTY`])。ページは、その向きに触れるゲストの
-//!   メモリだけを指す。機械語が動く間は変えない
+//!   メモリだけを指し、書けるページは読める。機械語が動く間は変えない
 //! - [`state::INTERRUPT_WORD`] は、読める 4 バイトを指す。[`state::VECTOR_REGISTERS`] は、ゲストの V0〜V31 だけの
 //!   512 バイトを指す。[`state::COUNTER`] に番地を入れない
 //! - ブロックに入るとき、[`STATE`] と [`BUDGET`] を置き、[`PINS`] を状態の欄から読む
@@ -1317,7 +1318,9 @@ fn guest_access(at: usize, state: &State, mem: Mem, size: Size, half: Half) -> R
     };
     // 64 ビットで足す。2^31 に近い変位で負にならないようにする
     let end = i64::from(mem.displacement) + i64::from(size.bytes());
-    if of != address || half != checked || mem.displacement < 0 || end > i64::from(last) + 1 {
+    // 書けるページは必ず読めるため、書き込みの照合だけで、読むこともできる (LSE のアトミックなど)。逆は許さない
+    let allowed = half == checked || (half, checked) == (Half::Read, Half::Write);
+    if of != address || !allowed || mem.displacement < 0 || end > i64::from(last) + 1 {
         return refuse(at, Reason::GuestAccess);
     }
     Ok(())

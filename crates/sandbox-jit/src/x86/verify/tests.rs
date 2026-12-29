@@ -407,6 +407,48 @@ fn others(metered: bool) -> Program {
     b.finish()
 }
 
+/// LSE と排他の読み込み。書き込みの照合だけで、読んでから書く
+fn atomics(metered: bool) -> Program {
+    let mut b = Block::new(4, metered);
+    let host = indexed(Rdi, R8, 0);
+    // ldadd x3, x4, [x1]
+    b.mov(Rax, R13);
+    b.tlb(true, 8);
+    b.load(Rdx, host);
+    b.mov(Rcx, R11);
+    b.alu(W64, Add, Rcx, Rdx);
+    b.store(host, Rcx);
+    b.store(slot(4), Rdx);
+    b.next(); // cas w5, w3, [x1]
+    b.mov(Rax, R13);
+    b.tlb(true, 4);
+    b.load_part(Size::B4, Rdx, host);
+    b.load(Rcx, slot(5));
+    b.alu(W32, Cmp, Rcx, Rdx);
+    b.mov(Rsi, R11);
+    b.emit(Inst::MoveIf {
+        width: W32,
+        cond: Cond::NotEqual,
+        dst: Rsi,
+        src: Rdx,
+    });
+    b.store_part(Size::B4, host, Rsi);
+    b.store(slot(5), Rdx);
+    b.next(); // ldxr x6, [x1]
+    b.mov(Rax, R13);
+    b.tlb(false, 8);
+    b.load(Rdx, host);
+    b.store(slot(6), Rdx);
+    b.store(at(STATE, state::MONITOR_ADDRESS), Rax);
+    b.imm(Rax, 8);
+    b.store(at(STATE, state::MONITOR_SIZE), Rax);
+    b.next(); // clrex
+    b.imm(Rax, state::CLOSED_MONITOR);
+    b.store(at(STATE, state::MONITOR_ADDRESS), Rax);
+    b.jump_to(PC + 16);
+    b.finish()
+}
+
 /// 必ず成り立つ条件分岐。後ろの命令は動かない
 fn unreachable(metered: bool) -> Program {
     let mut b = Block::new(3, metered);
@@ -428,12 +470,13 @@ fn unreachable(metered: bool) -> Program {
 
 fn good() -> Vec<(&'static str, Program)> {
     type Make = fn(bool) -> Program;
-    let makers: [(&str, Make); 8] = [
+    let makers: [(&str, Make); 9] = [
         ("integers", integers),
         ("memory", memory),
         ("vectors", vectors),
         ("branches", branches),
         ("others", others),
+        ("atomics", atomics),
         ("repeats", repeats),
         ("syscall", syscall),
         ("unreachable", unreachable),
@@ -465,7 +508,7 @@ fn handwritten_blocks_are_accepted_and_run_safely() {
         }
         // 途中で戻る道も通っている
         let expected = match name {
-            "memory" | "vectors" => 3, // 終わり、残りの不足、Site
+            "memory" | "vectors" | "atomics" => 3, // 終わり、残りの不足、Site
             "repeats" | "branches" => 3,
             _ => 2,
         };
@@ -1659,7 +1702,7 @@ fn vector_registers_are_reached_only_at_fixed_places() {
 fn unchecked_accesses_are_refused() {
     use Reason::{GuestAccess, TlbCheck};
     type Body = fn(&mut Block);
-    let cases: [(&str, Reason, Body); 13] = [
+    let cases: [(&str, Reason, Body); 18] = [
         ("ゲストの値を番地にする", GuestAccess, |b| {
             b.load(Rax, at(Rbx, 0));
         }),
@@ -1683,13 +1726,64 @@ fn unchecked_accesses_are_refused() {
                 b.load(Rdx, indexed(Rdi, R8, 1));
             },
         ),
+        // 書き込みの照合では読んでもよいが、許すのはそれだけ
         (
-            "書き込みの照合とページで読む",
+            "書き込みの照合を 1 バイト越えて読む",
             GuestAccess,
             |b| {
                 b.mov(Rax, Rbx);
                 b.tlb(true, 8);
+                b.load(Rdx, indexed(Rdi, R8, 1));
+            },
+        ),
+        (
+            "書き込みの照合の手前を読む",
+            GuestAccess,
+            |b| {
+                b.mov(Rax, Rbx);
+                b.tlb(true, 8);
+                b.load(Rdx, indexed(Rdi, R8, -8));
+            },
+        ),
+        (
+            "照合の前に、書き込みのページで読む",
+            GuestAccess,
+            |b| {
+                b.mov(Rax, Rbx);
+                b.tlb(true, 8);
+                b.load(Rdi, indexed(STATE, Rsi, state::TLB + 56));
                 b.load(Rdx, indexed(Rdi, R8, 0));
+            },
+        ),
+        (
+            "読み出しの照合と、書き込みのページで読む",
+            GuestAccess,
+            |b| {
+                b.mov(Rax, Rbx);
+                b.tlb(false, 8);
+                b.load(Rdi, indexed(STATE, Rsi, state::TLB + 24));
+                b.load(Rdx, indexed(Rdi, R8, 0));
+            },
+        ),
+        (
+            "書き込みの照合と、別の番地の位置で読む",
+            GuestAccess,
+            |b| {
+                b.mov(Rax, Rbx);
+                b.tlb(true, 8);
+                b.mov32(R8, R13);
+                b.alu_imm(W32, And, R8, 0xfff);
+                b.load(Rdx, indexed(Rdi, R8, 0));
+            },
+        ),
+        (
+            "書き込みの照合と、読み出しのページで書く",
+            GuestAccess,
+            |b| {
+                b.mov(Rax, Rbx);
+                b.tlb(true, 8);
+                b.load(Rdi, indexed(STATE, Rsi, state::TLB + 8));
+                b.store(indexed(Rdi, R8, 0), Rbx);
             },
         ),
         (
