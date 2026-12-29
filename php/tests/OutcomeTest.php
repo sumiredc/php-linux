@@ -33,6 +33,15 @@ final class OutcomeTest extends TestCase
         self::assertSame('e', $result->stderr);
     }
 
+    public function testContentOfAFile(): void
+    {
+        $ok = '{"status":"ok","duration_ms":0,"session_alive":true,"error":null}';
+        self::assertSame("\x00\xff", Outcome::parse($ok, "\x00\xff", '')->content());
+        $exited = '{"status":"exited","exit_code":0,"duration_ms":0,"session_alive":true,"error":null}';
+        $this->expectException(EngineException::class);
+        Outcome::parse($exited, '', '')->content();
+    }
+
     /**
      * PRD §5.1 の表。
      *

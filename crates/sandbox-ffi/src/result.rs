@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use sandbox_proto::FileErrorCode;
 use serde::Serialize;
 
 /// PRD §5.1 の `status`。
@@ -10,9 +11,7 @@ pub(crate) enum Status {
     Exited,
     Signaled,
     StartFailed,
-    #[expect(dead_code, reason = "#15 で使う")]
     FileError,
-    #[expect(dead_code, reason = "#17 で使う")]
     Timeout,
     OutputLimit,
     SessionClosed,
@@ -26,6 +25,7 @@ pub(crate) enum Status {
 enum Code {
     Status(Status),
     Detail(&'static str),
+    File(FileErrorCode),
 }
 
 #[derive(Debug, Serialize)]
@@ -87,11 +87,23 @@ impl Outcome {
             Status::SessionClosed => Code::Detail("worker_died"),
             status => Code::Status(status),
         };
-        let message = message.into();
+        Self::with_error(status, code, message.into())
+    }
+
+    pub(crate) fn file_error(code: FileErrorCode, message: String) -> Self {
+        Self::with_error(Status::FileError, Code::File(code), message)
+    }
+
+    fn with_error(status: Status, code: Code, message: String) -> Self {
         Self {
             error: Some(Error { code, message }),
             ..Self::new(status)
         }
+    }
+
+    /// 失敗の理由。成功なら空。
+    pub(crate) fn message(&self) -> &str {
+        self.error.as_ref().map_or("", |error| &error.message)
     }
 
     pub(crate) fn alive(mut self, alive: bool) -> Self {
@@ -135,5 +147,17 @@ mod tests {
         assert!(
             meta(Outcome::failure(Status::OutputLimit, "")).contains(r#""code":"output_limit""#)
         );
+        for (code, expected) in [
+            (FileErrorCode::NotFound, "not_found"),
+            (FileErrorCode::PermissionDenied, "permission_denied"),
+            (FileErrorCode::NotRegularFile, "not_regular_file"),
+            (FileErrorCode::NoSpace, "no_space"),
+            (FileErrorCode::TooLarge, "too_large"),
+        ] {
+            let meta = meta(Outcome::file_error(code, "a".into()));
+            let error = format!(r#""error":{{"code":"{expected}","message":"a"}}"#);
+            assert!(meta.contains(r#""status":"file_error""#), "{meta}");
+            assert!(meta.contains(&error), "{meta}");
+        }
     }
 }

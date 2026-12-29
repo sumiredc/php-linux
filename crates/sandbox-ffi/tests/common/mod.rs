@@ -12,6 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 use std::{fs, io, process, ptr, slice};
 
 use serde_json::{Value, json};
@@ -43,6 +44,8 @@ pub fn build_dir() -> PathBuf {
 type Open = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void) -> *mut c_void;
 type Exec =
     unsafe extern "C" fn(*mut c_void, *const c_char, usize, *const c_char, usize) -> *mut c_void;
+type WriteFile = Exec;
+type ReadFile = unsafe extern "C" fn(*mut c_void, *const c_char, usize, usize) -> *mut c_void;
 type Field = unsafe extern "C" fn(*const c_void, *mut usize) -> *const c_char;
 type Free = unsafe extern "C" fn(*mut c_void);
 
@@ -50,6 +53,8 @@ type Free = unsafe extern "C" fn(*mut c_void);
 pub struct Library {
     open: Open,
     exec: Exec,
+    write_file: WriteFile,
+    read_file: ReadFile,
     close: Free,
     fields: [Field; 3],
     free: Free,
@@ -83,6 +88,12 @@ impl Library {
             Self {
                 open: std::mem::transmute::<*mut c_void, Open>(symbol(c"sandbox_open")),
                 exec: std::mem::transmute::<*mut c_void, Exec>(symbol(c"sandbox_exec")),
+                write_file: std::mem::transmute::<*mut c_void, WriteFile>(symbol(
+                    c"sandbox_write_file",
+                )),
+                read_file: std::mem::transmute::<*mut c_void, ReadFile>(symbol(
+                    c"sandbox_read_file",
+                )),
                 close: std::mem::transmute::<*mut c_void, Free>(symbol(c"sandbox_close")),
                 fields: [
                     field(c"sandbox_result_meta"),
@@ -94,8 +105,9 @@ impl Library {
         }
     }
 
+    /// 期限は、指定しなければ [`patient`] で延ばす。
     pub fn open(self, config: &Value) -> Result<Session, Outcome> {
-        let config = config.to_string();
+        let config = patient(config, &["boot_timeout_ms", "io_timeout_ms"]);
         // 失敗したら NULL に書き換えられることも確かめる
         let mut raw = ptr::dangling_mut();
         // SAFETY: 渡すポインタは有効
@@ -145,8 +157,9 @@ impl Library {
 }
 
 impl Session {
+    /// 期限は、指定しなければ [`patient`] で延ばす。
     pub fn exec(&self, request: &Value, stdin: &[u8]) -> Outcome {
-        let request = request.to_string();
+        let request = patient(request, &["timeout_ms"]);
         // SAFETY: 渡すポインタは有効
         unsafe {
             let result = (self.library.exec)(
@@ -156,6 +169,29 @@ impl Session {
                 stdin.as_ptr().cast(),
                 stdin.len(),
             );
+            self.library.take(result)
+        }
+    }
+
+    pub fn write_file(&self, path: &[u8], data: &[u8]) -> Outcome {
+        // SAFETY: 渡すポインタは有効
+        unsafe {
+            let result = (self.library.write_file)(
+                self.raw,
+                path.as_ptr().cast(),
+                path.len(),
+                data.as_ptr().cast(),
+                data.len(),
+            );
+            self.library.take(result)
+        }
+    }
+
+    pub fn read_file(&self, path: &[u8], max_bytes: usize) -> Outcome {
+        // SAFETY: 渡すポインタは有効
+        unsafe {
+            let result =
+                (self.library.read_file)(self.raw, path.as_ptr().cast(), path.len(), max_bytes);
             self.library.take(result)
         }
     }
@@ -200,6 +236,20 @@ impl Outcome {
     }
 
     #[track_caller]
+    pub fn assert_ok(&self) {
+        assert_eq!(self.status(), "ok", "{}", self.meta);
+        assert_eq!(self.meta["session_alive"], true);
+    }
+
+    #[track_caller]
+    pub fn assert_file_error(&self, code: &str) {
+        assert_eq!(self.status(), "file_error", "{}", self.meta);
+        assert_eq!(self.meta["error"]["code"], code, "{}", self.meta);
+        assert_eq!(self.meta["session_alive"], true);
+        assert!(self.stdout.is_empty() && self.stderr.is_empty());
+    }
+
+    #[track_caller]
     pub fn assert_dead(&self, status: &str, expected: &str) {
         let (actual, message) = self.error();
         assert_eq!(actual, status, "{message}");
@@ -208,8 +258,35 @@ impl Outcome {
     }
 }
 
+/// 期限の `names` のうち、指定されていない物を 60 秒にする。期限を調べないテストが、遅いランナーで失敗しない
+/// ようにするため。既定値は、`request.rs` のテストと `program.c` が使う。
+fn patient(fields: &Value, names: &[&str]) -> String {
+    let mut fields = fields.clone();
+    for name in names {
+        let fields = fields.as_object_mut().unwrap();
+        fields.entry(*name).or_insert(json!(60_000));
+    }
+    fields.to_string()
+}
+
 pub fn command(command: &[&str]) -> Value {
     json!({"command": command})
+}
+
+/// 期限の `limit_ms` より前に戻らず、過ぎたらすぐに戻ることを確かめる。2 秒は、`.so` がワーカーの終了を
+/// 待つ時間の上限でもある。
+#[track_caller]
+pub fn within<T>(limit_ms: u64, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let value = f();
+    let took = start.elapsed();
+    let limit = Duration::from_millis(limit_ms);
+    assert!(
+        (limit..limit + Duration::from_secs(2)).contains(&took),
+        "期限 {limit:?} に対して {took:?}"
+    );
+    eprintln!("期限 {limit:?} の {:?} 後に戻った", took - limit);
+    value
 }
 
 /// このスレッドが起動し、まだ回収されていないプロセス。テストごとにスレッドが違うため、

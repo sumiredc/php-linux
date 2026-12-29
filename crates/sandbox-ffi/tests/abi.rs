@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use std::{env, fs, mem, thread};
 
 use common::{
-    IMAGES, Install, LIBRARY, Library, WORKER, build_dir, children, command, leak_descriptors,
-    run_c_program,
+    IMAGES, Install, LIBRARY, Library, Outcome, WORKER, build_dir, children, command,
+    leak_descriptors, run_c_program, within,
 };
 use serde_json::json;
 
@@ -62,7 +62,7 @@ fn only_the_public_functions_are_exported() {
             .filter(|line| !line.starts_with("//"))
             .filter_map(|line| line.split_once('(')?.0.rsplit([' ', '*']).next())
             .collect();
-        assert_eq!(declared.len(), 9, "{declared:?}");
+        assert_eq!(declared.len(), 11, "{declared:?}");
         assert_eq!(declared, exported, "{name}");
     }
 }
@@ -254,12 +254,13 @@ fn a_worker_that_breaks_the_protocol_is_killed() {
 
 #[test]
 fn closing_does_not_wait_for_the_worker_to_cooperate() {
-    let install = opened("exec sleep 30");
-    let session = install.load().open(&json!({})).ok().unwrap();
-    let start = Instant::now();
-    drop(session);
-    assert!(start.elapsed() < Duration::from_secs(5));
-    assert_eq!(children(), Vec::<i32>::new());
+    // SIGSTOP で止まっていても、SIGKILL は効く
+    for script in ["exec sleep 30", "trap '' TERM; kill -STOP $$; sleep 30"] {
+        let session = opened(script).load().open(&json!({})).ok().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        within(0, || drop(session));
+        assert_eq!(children(), Vec::<i32>::new());
+    }
 }
 
 #[test]
@@ -285,6 +286,64 @@ fn a_worker_that_stops_reading_does_not_cause_a_busy_loop() {
     assert_eq!(outcome.meta["session_alive"], false);
     assert!(used < Duration::from_millis(300), "{used:?}");
     assert_eq!(children(), Vec::<i32>::new());
+}
+
+/// `ReadFile` を受け取ってから、`replies` を送るワーカー。
+fn reading(replies: &str) -> Install {
+    let end = r#"{"file":{"code":"too_large","message":"大きい"}}"#;
+    let failed = format!(r"\203\{:03o}\000\000\000{end}", end.len());
+    let replies = replies.replace("FAILED", &failed);
+    opened(&format!(
+        "head -c 60 <&3 >/dev/null; printf '{replies}' >&3; {STAY}"
+    ))
+}
+
+#[test]
+fn file_contents_are_bounded_even_if_the_worker_lies() {
+    let read = |replies: &str, max_bytes| {
+        let session = reading(replies).load().open(&json!({})).ok().unwrap();
+        let outcome = session.read_file(b"/a", max_bytes);
+        assert_eq!(
+            children().len(),
+            usize::from(outcome.meta["session_alive"] == true)
+        );
+        outcome
+    };
+    let two = r"\204\002\000\000\000ab";
+    let done = r"\201\000\000\000\000";
+    let outcome = read(&format!("{two}{two}{done}"), 4);
+    assert_eq!(
+        (outcome.status(), &outcome.stdout[..]),
+        ("ok", &b"abab"[..])
+    );
+
+    for max_bytes in [0, 1, 3] {
+        let outcome = read(&format!("{two}{two}{done}"), max_bytes);
+        outcome.assert_dead("engine_error", "max_bytes");
+        assert_eq!(outcome.stdout, b"");
+    }
+    // 途中までの内容は返さない
+    let outcome = read(&format!("{two}FAILED"), 4);
+    outcome.assert_file_error("too_large");
+    assert_eq!(outcome.stdout, b"");
+    let stderr = r"\205\001\000\000\000x";
+    let exited = r#"\202\012\000\000\000{"code":0}"#;
+    for reply in [stderr, exited] {
+        let outcome = read(&format!("{two}{reply}"), 4);
+        outcome.assert_dead("engine_error", "順序");
+        assert_eq!(outcome.stdout, b"");
+    }
+}
+
+#[test]
+fn invalid_paths_do_not_reach_the_worker() {
+    let session = opened(STAY).load().open(&json!({})).ok().unwrap();
+    for path in [&b""[..], b"a", b"/a\0", b"/\xff", b"/a/"] {
+        for outcome in [session.write_file(path, b"x"), session.read_file(path, 1)] {
+            assert_eq!(outcome.status(), "invalid_request", "{path:?}");
+            assert_eq!(outcome.meta["session_alive"], true);
+        }
+    }
 }
 
 fn thread_cpu_time() -> Duration {
@@ -404,4 +463,164 @@ fn endless_output_is_cut_off() {
     session
         .exec(&command(&["a"]), b"")
         .assert_dead("session_closed", "8388608 バイト");
+}
+
+/// `$s` が通信路の、perl のワーカー。`put` は全てを送り、`nap` は 1 ミリ秒休む。
+fn perl(script: &str) -> Install {
+    let install = Install::new();
+    let head = r#"#!/usr/bin/perl
+        open(our $s, '+<&=', 3) or die;
+        sub put {
+            my $data = shift;
+            while (length $data) { my $n = syswrite($s, $data) or exit; substr($data, 0, $n) = ''; }
+        }
+        sub nap { select(undef, undef, undef, 0.001) }
+        my $greet = "phpl\2\0\0\0";
+        my $done = "\x81\0\0\0\0";
+    "#;
+    install.write_worker(&format!("{head}{script}"), "755");
+    install
+}
+
+const LIMIT_MS: u64 = 300;
+
+#[test]
+fn opening_ends_at_the_deadline() {
+    let scripts = [
+        "sleep 60;",
+        "put($greet); sleep 60;",
+        // 長いフレームを、少しずつ送り続ける
+        r#"put("$greet\x83\0\0\7\0"); while (1) { put(' '); nap(); }"#,
+        r#"put($greet); put("\x83\0\0\7\0"); kill 'STOP', $$; sleep 60;"#,
+    ];
+    thread::scope(|scope| {
+        for script in scripts {
+            scope.spawn(move || {
+                let install = perl(script);
+                let library = install.load();
+                let config = json!({"boot_timeout_ms": LIMIT_MS});
+                let (status, message) = within(LIMIT_MS, || library.open_error_with(&config));
+                assert_eq!(status, "timeout", "{script}: {message}");
+                assert!(message.contains("boot_timeout_ms の 300"), "{message}");
+            });
+        }
+    });
+}
+
+/// `Open` に答えた後で `script` を動かし、`call` を期限まで待つ。
+fn timed_out(script: &str, call: impl FnOnce(&common::Session) -> Outcome) -> Outcome {
+    let install = perl(&format!(
+        "sysread($s, my $open, 36); put($greet . $done); {script}"
+    ));
+    let config = json!({"io_timeout_ms": LIMIT_MS});
+    let session = install.load().open(&config).ok().unwrap();
+    let outcome = within(LIMIT_MS, || call(&session));
+    assert_eq!(children(), Vec::<i32>::new(), "{script}");
+    session
+        .exec(&command(&["a"]), b"")
+        .assert_dead("session_closed", "");
+    outcome
+}
+
+#[test]
+fn commands_end_at_the_deadline_whatever_the_worker_does() {
+    let request = json!({"command": ["a"], "timeout_ms": LIMIT_MS});
+    let input = vec![0; 4 << 20];
+    let ab = r#"sysread($s, my $exec, 10); put("\x84\2\0\0\0ab");"#;
+    let request = &request;
+    let cases = [
+        // 何も読まず、何も答えない
+        ("sleep 60;".into(), &input[..], &b""[..]),
+        (format!("{ab} sleep 60;"), &input, b"ab"),
+        // 空の出力は、上限に数えられないまま、いくらでも届く
+        (
+            format!(r#"{ab} my $e = "\x84\0\0\0\0" x 10000; put($e) while 1;"#),
+            b"",
+            b"ab",
+        ),
+        (
+            format!(r#"{ab} while (1) {{ put("\x85\0\0\0\0"); nap(); }}"#),
+            &input,
+            b"ab",
+        ),
+        // 出力のフレームを、1 バイトずつ送る
+        (
+            format!(r#"{ab} put("\x84\0\0\1\0"); while (1) {{ put('x'); nap(); }}"#),
+            b"",
+            b"ab",
+        ),
+        // stdin を少しずつ読む
+        (
+            format!("{ab} while (1) {{ sysread($s, my $in, 100); nap(); }}"),
+            &input,
+            b"ab",
+        ),
+    ];
+    thread::scope(|scope| {
+        for (script, stdin, stdout) in cases {
+            scope.spawn(move || {
+                let outcome = timed_out(&script, |session| session.exec(request, stdin));
+                outcome.assert_dead("timeout", "timeout_ms の 300 ミリ秒");
+                assert_eq!(outcome.meta["error"]["code"], "timeout");
+                assert_eq!(outcome.stdout, stdout, "{script}");
+                assert!(outcome.meta["duration_ms"].as_u64().unwrap() >= LIMIT_MS);
+            });
+        }
+    });
+}
+
+#[test]
+fn file_operations_end_at_the_deadline_without_partial_content() {
+    let outcome = timed_out("sleep 60;", |s| s.write_file(b"/a", &vec![0; 4 << 20]));
+    outcome.assert_dead("timeout", "io_timeout_ms の 300 ミリ秒");
+    let script = r#"sysread($s, my $read, 10); put("\x84\2\0\0\0ab"); sleep 60;"#;
+    let outcome = timed_out(script, |s| s.read_file(b"/a", 10));
+    outcome.assert_dead("timeout", "io_timeout_ms");
+    assert_eq!(outcome.stdout, b"");
+}
+
+#[test]
+fn waiting_after_the_reply_also_ends_at_the_deadline() {
+    // 結果は届いたが、残りの stdin を読まない。結果は返し、VM は破棄する
+    let script = r#"sysread($s, my $exec, 10); put("\x82\x0a\0\0\0{\"code\":3}"); sleep 60;"#;
+    let request = json!({"command": ["a"], "timeout_ms": LIMIT_MS});
+    let outcome = timed_out(script, |s| s.exec(&request, &vec![0; 4 << 20]));
+    assert_eq!(outcome.meta["exit_code"], 3, "{outcome:?}");
+    assert_eq!(outcome.meta["session_alive"], false);
+
+    // 通信路を閉じたまま終わらない。終わり方を 1 秒待たずに、期限で戻る
+    let outcome = timed_out("sysread($s, my $exec, 10); close($s); sleep 60;", |s| {
+        s.exec(&request, b"")
+    });
+    outcome.assert_dead("engine_error", "通信路を閉じた");
+    assert!(outcome.meta["duration_ms"].as_u64().unwrap() < 1000);
+}
+
+#[test]
+fn signals_and_unkillable_workers_do_not_block_the_caller() {
+    run_c_program(&opened("exec sleep 30").0, "stuck-worker");
+}
+
+#[test]
+fn the_output_limit_can_be_chosen() {
+    // stdout と stderr に 3 バイトずつ送って終わる
+    let script = r#"while (sysread($s, my $exec, 60)) {
+        put("\x84\3\0\0\0abc\x85\3\0\0\0def\x84\0\0\0\0\x82\x0a\0\0\0{\"code\":0}");
+        sleep 60;
+    }"#;
+    let exec = |limit: usize| {
+        let install = perl(&format!(
+            "sysread($s, my $open, 36); put($greet . $done); {script}"
+        ));
+        let session = install.load().open(&json!({})).ok().unwrap();
+        session.exec(&json!({"command": ["a"], "output_limit_bytes": limit}), b"")
+    };
+    let outcome = exec(6);
+    assert_eq!(outcome.meta["exit_code"], 0, "{outcome:?}");
+    for (limit, stdout, stderr) in [(5, "abc", "de"), (3, "abc", ""), (1, "a", "")] {
+        let outcome = exec(limit);
+        outcome.assert_dead("output_limit", &format!("の {limit} バイト"));
+        assert_eq!(outcome.stdout, stdout.as_bytes());
+        assert_eq!(outcome.stderr, stderr.as_bytes());
+    }
 }

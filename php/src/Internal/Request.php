@@ -17,15 +17,11 @@ final class Request
      * `.so` がまだ対応していない項目と、その既定値。
      *
      * 既定値のままなら送らない。変えられていれば送り、`.so` に断らせる。黙って無視すると、制限が効いていると
-     * 誤解させるため。`.so` が対応したら、その行を消す (#17、#23)。
+     * 誤解させるため。`.so` が対応したら、その行を消す (#23)。
      */
     private const array UNSUPPORTED = [
-        'boot_timeout_ms' => 5000,
         'session_timeout_ms' => 600000,
         'idle_timeout_ms' => 120000,
-        'io_timeout_ms' => 5000,
-        'timeout_ms' => 5000,
-        'output_limit_bytes' => 8388608,
     ];
 
     /**

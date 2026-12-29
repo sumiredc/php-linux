@@ -3,6 +3,8 @@
 //! エラーの文言には、値を入れない。環境変数などの秘密が、呼び出し元のログに残るのを防ぐため。
 
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use sandbox_proto::{Exec, Open};
 use serde_json::{Map, Value};
@@ -11,24 +13,27 @@ use crate::images;
 
 type Result<T> = std::result::Result<T, String>;
 
-const MEMORY_MB: std::ops::RangeInclusive<u64> = 64..=2048;
-const DEFAULT_MEMORY_MB: u32 = 128;
+const MEMORY_MB: RangeInclusive<u64> = 64..=2048;
+const DEFAULT_MEMORY_MB: u64 = 128;
+/// どの期限にも共通の範囲。1 日まで。0 (無期限) は指定できない
+const TIMEOUT_MS: RangeInclusive<u64> = 1..=24 * 60 * 60 * 1000;
+const DEFAULT_TIMEOUT_MS: u64 = 5000;
+/// 1 GiB まで。結果は、`.so` と呼び出し元のメモリに置くため
+const OUTPUT_LIMIT: RangeInclusive<u64> = 1..=1 << 30;
+const DEFAULT_OUTPUT_LIMIT: u64 = 8 << 20;
 const DEFAULT_CWD: &str = "/work";
 const DEFAULT_USER: &str = "user";
 const MAX_USER: usize = 64;
+/// Linux の `PATH_MAX` (終端の NUL を除く) と `NAME_MAX`
+const MAX_PATH: usize = 4095;
+const MAX_NAME: usize = 255;
 /// ゲストのセッションプロトコルの OPEN フレームの上限と、その固定部分、項目ごとの見出し。
 const MAX_TOTAL: usize = u16::MAX as usize;
 const FIXED: usize = 10;
 const ITEM: usize = 3;
 
 /// 仕様にはあるが、まだ実装していないフィールド。黙って無視すると、制限が効いていると誤解させる。
-const OPEN_LATER: &[&str] = &[
-    "boot_timeout_ms",
-    "session_timeout_ms",
-    "idle_timeout_ms",
-    "io_timeout_ms",
-];
-const EXEC_LATER: &[&str] = &["timeout_ms", "output_limit_bytes"];
+const OPEN_LATER: &[&str] = &["session_timeout_ms", "idle_timeout_ms"];
 
 /// `sandbox_open` の設定。
 #[derive(Debug)]
@@ -36,6 +41,18 @@ pub(crate) struct Config {
     /// イメージの登録名。形だけを確かめてある。なければ既定のイメージ
     pub(crate) image: Option<String>,
     pub(crate) vm: Open,
+    pub(crate) boot_timeout: Duration,
+    /// ファイル操作 1 回の期限
+    pub(crate) io_timeout: Duration,
+}
+
+/// `sandbox_exec` のリクエスト。
+#[derive(Debug)]
+pub(crate) struct ExecRequest {
+    pub(crate) exec: Exec,
+    pub(crate) timeout: Duration,
+    /// stdout と stderr の合計の上限
+    pub(crate) output_limit: usize,
 }
 
 pub(crate) fn open(json: &[u8]) -> Result<Config> {
@@ -53,27 +70,19 @@ pub(crate) fn open(json: &[u8]) -> Result<Config> {
         Some(Value::Bool(true)) => return Err("jit には、まだ対応していない".into()),
         Some(_) => return Err("jit が真偽値ではない".into()),
     }
-    let memory_limit_mb = match fields.take("memory_limit_mb") {
-        None => DEFAULT_MEMORY_MB,
-        Some(value) => match value.as_u64() {
-            Some(mb) if MEMORY_MB.contains(&mb) => mb as u32,
-            _ => {
-                return Err(format!(
-                    "memory_limit_mb が {} から {} の整数ではない",
-                    MEMORY_MB.start(),
-                    MEMORY_MB.end()
-                ));
-            }
-        },
-    };
+    let memory_limit_mb = fields.integer("memory_limit_mb", MEMORY_MB, DEFAULT_MEMORY_MB)? as u32;
+    let boot_timeout = fields.timeout("boot_timeout_ms")?;
+    let io_timeout = fields.timeout("io_timeout_ms")?;
     fields.finish(OPEN_LATER)?;
     Ok(Config {
         image,
         vm: Open { memory_limit_mb },
+        boot_timeout,
+        io_timeout,
     })
 }
 
-pub(crate) fn exec(json: &[u8]) -> Result<Exec> {
+pub(crate) fn exec(json: &[u8]) -> Result<ExecRequest> {
     let mut fields = Fields::parse(json)?;
     let command = match fields.take("command") {
         None => return Err("command がない".into()),
@@ -95,15 +104,22 @@ pub(crate) fn exec(json: &[u8]) -> Result<Exec> {
         None => Ok(default.to_owned()),
         Some(value) => string(value, name),
     };
-    let request = Exec {
+    let exec = Exec {
         command,
         env,
         cwd: text("cwd", DEFAULT_CWD)?,
         user: text("user", DEFAULT_USER)?,
     };
-    fields.finish(EXEC_LATER)?;
-    check(&request)?;
-    Ok(request)
+    let timeout = fields.timeout("timeout_ms")?;
+    let output_limit =
+        fields.integer("output_limit_bytes", OUTPUT_LIMIT, DEFAULT_OUTPUT_LIMIT)? as usize;
+    fields.finish(&[])?;
+    check(&exec)?;
+    Ok(ExecRequest {
+        exec,
+        timeout,
+        output_limit,
+    })
 }
 
 /// ワーカーの `session::Command` と同じ条件。
@@ -154,6 +170,26 @@ fn check(request: &Exec) -> Result<()> {
     Ok(())
 }
 
+/// ファイル操作のパス。シンボリックリンクと `..` は、ゲストが解決する。
+pub(crate) fn path(path: &[u8]) -> Result<String> {
+    let path = str::from_utf8(path).map_err(|_| "path が UTF-8 ではない")?;
+    if path.contains('\0') {
+        return Err("path が NUL を含む".into());
+    }
+    if !path.starts_with('/') {
+        return Err("path が絶対パスではない".into());
+    }
+    if path.len() > MAX_PATH || path.split('/').any(|name| name.len() > MAX_NAME) {
+        return Err(format!(
+            "path が長すぎる (全体は {MAX_PATH} バイト、名前は {MAX_NAME} バイトまで)"
+        ));
+    }
+    if matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
+        return Err("path の最後がファイル名ではない".into());
+    }
+    Ok(path.to_owned())
+}
+
 fn string(value: Value, name: &str) -> Result<String> {
     match value {
         Value::String(value) => Ok(value),
@@ -178,6 +214,23 @@ impl Fields {
 
     fn take(&mut self, name: &str) -> Option<Value> {
         self.0.remove(name)
+    }
+
+    fn integer(&mut self, name: &str, range: RangeInclusive<u64>, default: u64) -> Result<u64> {
+        match self.take(name).map(|value| value.as_u64()) {
+            None => Ok(default),
+            Some(Some(value)) if range.contains(&value) => Ok(value),
+            Some(_) => Err(format!(
+                "{name} が {} から {} の整数ではない",
+                range.start(),
+                range.end()
+            )),
+        }
+    }
+
+    fn timeout(&mut self, name: &str) -> Result<Duration> {
+        let ms = self.integer(name, TIMEOUT_MS, DEFAULT_TIMEOUT_MS)?;
+        Ok(Duration::from_millis(ms))
     }
 
     /// 残っているフィールドを断る。
@@ -244,6 +297,50 @@ mod tests {
     }
 
     #[test]
+    fn limits_have_defaults_and_ranges() {
+        let open = |value: Value| open(value.to_string().as_bytes());
+        let exec = |name: &str, value: &Value| {
+            exec(
+                json!({"command": ["a"], name: value})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        let config = open(json!({})).unwrap();
+        assert_eq!(config.boot_timeout, Duration::from_secs(5));
+        assert_eq!(config.io_timeout, Duration::from_secs(5));
+        let config = open(json!({"boot_timeout_ms": 1, "io_timeout_ms": 86_400_000})).unwrap();
+        assert_eq!(config.boot_timeout, Duration::from_millis(1));
+        assert_eq!(config.io_timeout, Duration::from_secs(86400));
+        let request = exec("timeout_ms", &json!(86_400_000)).unwrap();
+        assert_eq!(request.timeout, Duration::from_secs(86400));
+        for limit in [1, 1 << 30] {
+            let request = exec("output_limit_bytes", &json!(limit)).unwrap();
+            assert_eq!(request.output_limit, limit);
+        }
+
+        for value in [
+            json!(0),
+            json!(-1),
+            json!(1.0),
+            json!("1"),
+            json!(null),
+            json!(86_400_001),
+            json!(u64::MAX),
+        ] {
+            for name in ["boot_timeout_ms", "io_timeout_ms"] {
+                let expected = format!("{name} が 1 から 86400000 の整数");
+                refused(open(json!({name: value})), &expected);
+            }
+            refused(exec("timeout_ms", &value), "timeout_ms が 1 から 86400000");
+        }
+        for value in [json!(0), json!(-1), json!(null), json!((1 << 30) + 1)] {
+            let expected = "output_limit_bytes が 1 から 1073741824";
+            refused(exec("output_limit_bytes", &value), expected);
+        }
+    }
+
+    #[test]
     fn malformed_json_is_refused() {
         let deep = "[".repeat(100_000);
         for json in [
@@ -261,6 +358,10 @@ mod tests {
 
     #[test]
     fn exec_fills_the_defaults() {
+        let limits = exec(br#"{"command": ["a"]}"#).unwrap();
+        assert_eq!(limits.timeout, Duration::from_secs(5));
+        assert_eq!(limits.output_limit, 8 << 20);
+        let exec = |json: &[u8]| exec(json).map(|request| request.exec);
         let request = exec(br#"{"command": ["a", ""]}"#).unwrap();
         assert_eq!(request.command, ["a", ""]);
         assert!(request.env.is_empty());
@@ -307,13 +408,43 @@ mod tests {
         ] {
             refused(exec(value), "NUL");
         }
-        for name in EXEC_LATER {
-            refused(exec(json!({*name: 5000})), &format!("{name} には、まだ"));
-        }
         refused(
             exec(json!({"stdin": "secret"})),
             "未知のフィールド: \"stdin\"",
         );
+    }
+
+    #[test]
+    fn only_absolute_paths_of_files_are_accepted() {
+        let long = format!("/{}", "x".repeat(255));
+        let deep = format!("{}{}", "/x".repeat(2047), "y");
+        assert_eq!(deep.len(), 4095);
+        for good in [
+            "/a",
+            "/日本/ -a\n'\"$(b)",
+            "/a/../b",
+            "//a",
+            "/...",
+            &long,
+            &deep,
+        ] {
+            assert_eq!(path(good.as_bytes()).as_deref(), Ok(good));
+        }
+        for (bad, expected) in [
+            (&b""[..], "絶対パス"),
+            (b"secret", "絶対パス"),
+            (b"./secret", "絶対パス"),
+            (b"/secret\0", "NUL"),
+            (b"/secret\xff", "UTF-8"),
+            (b"/", "ファイル名"),
+            (b"/secret/", "ファイル名"),
+            (b"/secret/.", "ファイル名"),
+            (b"/secret/..", "ファイル名"),
+            (format!("{long}x/a").as_bytes(), "長すぎる"),
+            (format!("{deep}y").as_bytes(), "長すぎる"),
+        ] {
+            refused(path(bad), expected);
+        }
     }
 
     #[test]

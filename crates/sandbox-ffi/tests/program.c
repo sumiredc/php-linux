@@ -1,6 +1,7 @@
 // 公開するヘッダーと .so を、C から使う。
 //   program errors        ワーカーのないディレクトリの .so で、エラーになる使い方をする
 //   program dying-worker  実行中に終わる偽のワーカーを使う
+//   program stuck-worker  何もしない偽のワーカーを使い、期限と close の待ち時間を確かめる
 //   program vm            VM を動かす
 // プロセス全体の状態 (fd、子プロセス、シグナル) を変えて確かめる物も、ここに置く。
 
@@ -10,12 +11,18 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -89,9 +96,12 @@ static void errors(void) {
 
     CHECK(has(run(NULL, "{\"command\":[\"true\"]}"), invalid));
     CHECK(has(sandbox_exec(NULL, NULL, 0, NULL, 0), invalid));
+    CHECK(has(sandbox_write_file(NULL, "/a", 2, "", 0), invalid));
+    CHECK(has(sandbox_read_file(NULL, "/a", 2, 1), invalid));
     CHECK(has(sandbox_open("{}", 2, NULL), invalid));
 
     const char *configs[] = {"", "{", "[]", "{\"x\":1}", "{\"jit\":true}", "{\"timeout_ms\":1}",
+                             "{\"boot_timeout_ms\":0}", "{\"session_timeout_ms\":1}",
                              "{\"image\":\"/a\"}"};
     for (size_t i = 0; i < sizeof configs / sizeof *configs; i++) {
         sandbox_session *session = (sandbox_session *)&fds;
@@ -126,6 +136,69 @@ static void dying_worker(void) {
     check_no_children();
 }
 
+static double now_ms(void) {
+    struct timespec time;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    return (double)time.tv_sec * 1e3 + (double)time.tv_nsec / 1e6;
+}
+
+static void on_alarm(int signal) { (void)signal; }
+
+// SIGKILL を送る手段を、このプロセスから奪う
+static void forbid_kill(void) {
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_pidfd_send_signal, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog filter = {sizeof code / sizeof *code, code};
+    CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+    CHECK(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) == 0);
+}
+
+static void stuck_worker(void) {
+    const char *request = "{\"command\":[\"a\"],\"timeout_ms\":300}";
+    const char *timeout = "\"status\":\"timeout\"";
+
+    // シグナルが届き続けても、期限は延びない
+    struct sigaction action = {.sa_handler = on_alarm};
+    CHECK(sigaction(SIGALRM, &action, NULL) == 0);
+    struct itimerval timer = {{0, 1000}, {0, 1000}}, off = {{0, 0}, {0, 0}};
+    sandbox_session *session = open_session();
+    CHECK(setitimer(ITIMER_REAL, &timer, NULL) == 0);
+    double start = now_ms();
+    CHECK(has(run(session, request), timeout));
+    double took = now_ms() - start;
+    CHECK(setitimer(ITIMER_REAL, &off, NULL) == 0);
+    CHECK(took >= 300 && took < 2300);
+    sandbox_close(session);
+    check_no_children();
+
+    // SIGKILL しても終わらないワーカーの代わり。待つのは 2 秒までで、後から close で回収できる
+    session = open_session();
+    sandbox_session *other = open_session();
+    forbid_kill();
+    start = now_ms();
+    CHECK(has(run(session, request), timeout));
+    took = now_ms() - start;
+    CHECK(took >= 2300 && took < 3300);
+    start = now_ms();
+    sandbox_close(other);
+    took = now_ms() - start;
+    CHECK(took >= 2000 && took < 3000);
+
+    FILE *file = fopen("/proc/thread-self/children", "r");
+    int pids[2] = {0, 0};
+    CHECK(file != NULL && fscanf(file, "%d %d", &pids[0], &pids[1]) == 2);
+    fclose(file);
+    CHECK(kill(pids[0], SIGKILL) == 0 && kill(pids[1], SIGKILL) == 0);
+    sandbox_close(session);
+    // 閉じたときに回収を諦めた 1 つだけが残る
+    CHECK(waitpid(-1, NULL, 0) == pids[1]);
+    check_no_children();
+}
+
 static void commands(void) {
     sandbox_session *session = open_session();
     check_works(session);
@@ -141,7 +214,19 @@ static void commands(void) {
     CHECK(has(run(session, "{\"command\":[\"sh\",\"-c\",\"exit 3\"]}"), "\"exit_code\":3"));
     CHECK(has(run(session, "{\"command\":[\"sh\",\"-c\",\"kill -9 $$\"]}"),
               "\"status\":\"signaled\",\"exit_code\":null,\"signal\":9"));
+    CHECK(has(sandbox_write_file(session, "/work/f", 7, "a\0\xff\n", 4), "\"status\":\"ok\""));
+    result = sandbox_read_file(session, "/work/f", 7, 4);
+    out = sandbox_result_stdout(result, &len);
+    CHECK(len == 4 && memcmp(out, "a\0\xff\n", 4) == 0);
+    CHECK(has(result, "\"status\":\"ok\""));
+    CHECK(has(sandbox_write_file(session, "/work/f", 7, NULL, 0), "\"status\":\"ok\""));
+    CHECK(has(sandbox_read_file(session, "/work/f", 7, 0), "\"status\":\"ok\""));
+
     // VM が残る失敗
+    CHECK(has(sandbox_write_file(session, "/work/f", 7, NULL, 1), "\"code\":\"invalid_request\""));
+    CHECK(has(sandbox_read_file(session, NULL, 1, 0), "\"code\":\"invalid_request\""));
+    CHECK(has(sandbox_read_file(session, "/work/g", 7, 0),
+              "\"session_alive\":true,\"error\":{\"code\":\"not_found\""));
     result = run(session, "{\"command\":[\"missing\"]}");
     CHECK(has(result, "\"status\":\"start_failed\""));
     result = run(session, "{\"command\":[]}");
@@ -175,12 +260,6 @@ static void forked_child(void) {
     }
     sandbox_close(session);
     CHECK(kill(child, SIGKILL) == 0 && waitpid(child, NULL, 0) == child);
-}
-
-static double now_ms(void) {
-    struct timespec time;
-    clock_gettime(CLOCK_MONOTONIC, &time);
-    return (double)time.tv_sec * 1e3 + (double)time.tv_nsec / 1e6;
 }
 
 static int compare(const void *a, const void *b) {
@@ -300,6 +379,10 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "dying-worker") == 0) {
         dying_worker();
+        return 0;
+    }
+    if (strcmp(argv[1], "stuck-worker") == 0) {
+        stuck_worker();
         return 0;
     }
     CHECK(strcmp(argv[1], "vm") == 0);

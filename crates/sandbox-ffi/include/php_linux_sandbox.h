@@ -17,7 +17,7 @@ typedef struct sandbox_result sandbox_result;
 //
 // 複数のスレッドから同時に使ってはならない。別々のセッションは、同時に使える。
 //
-// fork した子プロセスでは使えない。`sandbox_exec` は `invalid_request` を返し、`sandbox_close` は
+// fork した子プロセスでは使えない。`sandbox_exec` とファイル操作は `invalid_request` を返し、`sandbox_close` は
 // 子プロセスの側の後始末だけをする。どちらも、親プロセスの VM には影響しない。
 typedef struct sandbox_session sandbox_session;
 
@@ -40,10 +40,12 @@ uint32_t sandbox_abi_version(void);
 // | --- | --- | --- | --- |
 // | `memory_limit_mb` | 整数 | 128 | ゲストの RAM。64 から 2048 |
 // | `image` | 文字列か null | null | イメージの登録名。null なら既定のイメージ |
+// | `boot_timeout_ms` | 整数 | 5000 | この関数の期限。1 から 86400000 |
+// | `io_timeout_ms` | 整数 | 5000 | `sandbox_write_file` と `sandbox_read_file` 1 回の期限。1 から 86400000 |
 // | `jit` | 真偽値 | false | `true` には、まだ対応していない |
 //
-// 未知のフィールド、まだ対応していないフィールド (期限など)、範囲外の値は、無視せずに
-// `invalid_request` にする。同じ名前のフィールドが複数あれば、最後の物を使う。
+// 未知のフィールド、まだ対応していないフィールド (`session_timeout_ms` と `idle_timeout_ms`)、範囲外の
+// 値は、無視せずに `invalid_request` にする。同じ名前のフィールドが複数あれば、最後の物を使う。
 //
 // イメージは、`.so` と同じディレクトリの `php-linux-images.json` に登録する。
 //
@@ -58,6 +60,19 @@ uint32_t sandbox_abi_version(void);
 // - 設定ファイルがないか正しくない、イメージを開けない、イメージが要件を満たさないときは `engine_error`
 //
 // 成功したときは、指定したイメージで起動したことを確かめてあり、`user` が書き込める `/work` がある。
+//
+// # 期限
+//
+// `boot_timeout_ms`、`timeout_ms` (`sandbox_exec`)、`io_timeout_ms` のどれかを過ぎると、VM を破棄して
+// `timeout` を返す。0 (無期限) は指定できない。要求の送信、ゲストが読まない stdin、答えない VM も含めて、
+// 関数の始まりから実時間で数える。ホストの時刻の変更には影響されず、サスペンド中は進まない。
+//
+// 期限の後には、ワーカーを SIGKILL して回収する時間だけがかかる。普通は数十ミリ秒までで、ワーカーがホストの
+// カーネルの中で止まっていても、2 秒で諦めて戻る。諦めたら `sandbox_close` がもう一度回収する。この関数の
+// 失敗では回収する機会がなく、呼び出し元が終わるまでゾンビとして残る。
+//
+// ワーカーとイメージのファイルを開くのと、プロセスの起動は、途中でやめられない。遅いファイルシステムに
+// 置くと、その分だけ遅れる。
 //
 // 戻り値は NULL にならない。`sandbox_result_free` で解放する。
 //
@@ -79,14 +94,18 @@ sandbox_result *sandbox_open(const char *config_json,
 // | `env` | オブジェクト | `{}` | 値は文字列。名前は空にできず、`=` を含められない |
 // | `cwd` | 文字列 | `/work` | 空にできない |
 // | `user` | 文字列 | `user` | 名前か uid。1 から 64 バイト。既定の `user` は uid 1000 |
+// | `timeout_ms` | 整数 | 5000 | この関数の期限。1 から 86400000。詳しくは `sandbox_open` |
+// | `output_limit_bytes` | 整数 | 8388608 | stdout と stderr の合計の上限。1 から 1073741824 |
 //
 // - `env` が空のときは、省略するか `{}` にする。`[]` は `invalid_request` になる
 // - 文字列は NUL を含められない。全体で 64 KiB 未満 (引数、`名前=値`、`cwd`、`user` の長さと、
 //   それぞれの 3 バイト、固定の 13 バイトの合計が 65535 以下)
-// - 未知のフィールド、まだ対応していないフィールド (`timeout_ms` など)、範囲外の値は、無視せずに
-//   `invalid_request` にする。同じ名前のフィールドが複数あれば、最後の物を使う
+// - 未知のフィールドと範囲外の値は、無視せずに `invalid_request` にする。同じ名前のフィールドが複数あれば、
+//   最後の物を使う
 //
-// stdout と stderr の合計が 8 MiB を超えると、VM を破棄して `output_limit` を返す。時間の期限はまだない。
+// 期限を過ぎたら `timeout`、stdout と stderr の合計が上限を超えたら `output_limit` を返す。どちらも VM を
+// 破棄し、それまでの出力を、合計が上限に収まる分だけ返す。上限ちょうどなら成功する。結果は、
+// `sandbox_result_free` まで、上限と同じ量までのメモリを使う。
 //
 // 戻り値は NULL にならない。`sandbox_result_free` で解放する。結果の `session_alive` が `false` なら
 // もう使えないため、`sandbox_close` を呼ぶ。
@@ -101,7 +120,69 @@ sandbox_result *sandbox_exec(sandbox_session *session,
                              const char *stdin_data,
                              size_t stdin_len);
 
+// ファイルを書く。なければ作り、あれば置き換える。
+//
+// `path` は `path_len` バイトの UTF-8 で、NUL で終わらなくてよい。`data` は、`data_len` が 0 なら NULL でも
+// よい。成功すると `status` は `ok`。ゲストの `user` (uid 1000) として書く。
+//
+// - `path` は、ファイルを指す絶対パス。4095 バイトまでで、`/` で区切った名前は 255 バイトまで。相対パス、
+//   空の文字列、NUL を含む物、UTF-8 でない物、`/`、`/.`、`/..` で終わる物は `invalid_request`
+// - 親ディレクトリがなければ作る (権限は 755)。その後で失敗しても、作ったディレクトリは残る
+// - 同じディレクトリの一時ファイル (`.php-linux.` で始まる) に全てを書いてから、置き換える。途中の内容が
+//   見えることはなく、失敗したら元のファイルのまま残る
+// - 新しいファイルの権限は 644。置き換えるときは、元の読み書きと実行の権限 (下位 9 ビット) を引き継ぐ。
+//   持ち主は `user` になり、ハードリンクの他の名前は元の内容のまま残る
+//
+// 失敗は `file_error` で、`error.code` は次のどれか。VM は使い続けられる。
+//
+// | `code` | 書き込み | 読み込み |
+// | --- | --- | --- |
+// | `not_found` | パスの途中がディレクトリでない | 左に加えて、ファイルがない |
+// | `permission_denied` | ディレクトリか、既にあるファイルに書けない | 読めない |
+// | `not_regular_file` | ディレクトリ、シンボリックリンク、デバイスなど | ディレクトリ、FIFO、デバイスなど |
+// | `no_space` | ゲストの空き容量、メモリ、プロセス数のどれかが足りない | メモリかプロセス数が足りない |
+// | `too_large` | | `max_bytes` より大きい |
+//
+// ゲストの `/bin/sh` や `cat` が壊されているなど、手順そのものを動かせないときは、VM を破棄して
+// `engine_error` を返す。`sandbox_open` の `io_timeout_ms` を過ぎたら、VM を破棄して `timeout` を返す。
+//
+// 戻り値は NULL にならない。`sandbox_result_free` で解放する。`session` が NULL なら `invalid_request`。
+//
+// # Safety
+//
+// `session` は NULL か、閉じていないセッションであること。`path` は `path_len` バイト、`data` は
+// `data_len` バイトを、この関数が戻るまで読めること。
+sandbox_result *sandbox_write_file(sandbox_session *session,
+                                   const char *path,
+                                   size_t path_len,
+                                   const char *data,
+                                   size_t data_len);
+
+// ファイルを読む。成功すると `status` は `ok` で、内容を `sandbox_result_stdout` で受け取る。
+//
+// `path` の条件、失敗の種類、実行するユーザー、期限は `sandbox_write_file` と同じ。失敗したら、期限を過ぎた
+// ときも含めて、途中までの内容は返さない。
+//
+// - 通常のファイルだけを読む。シンボリックリンクは、指す先を読む。FIFO やデバイスは開かない
+// - `max_bytes` ちょうどまでは読める。超えたら `too_large` にし、途中までの内容は返さない。0 なら、空の
+//   ファイルだけを読める。使うメモリは `max_bytes` に応じて増えるため、受け取れる量にする。ゲストが
+//   ファイルの大きさを偽っても、これを超えない
+// - `/proc` のファイルのように大きさが 0 と見える物も、中身を読む
+//
+// 戻り値は NULL にならない。`sandbox_result_free` で解放する。`session` が NULL なら `invalid_request`。
+//
+// # Safety
+//
+// `session` は NULL か、閉じていないセッションであること。`path` は `path_len` バイトを、この関数が戻る
+// まで読めること。
+sandbox_result *sandbox_read_file(sandbox_session *session,
+                                  const char *path,
+                                  size_t path_len,
+                                  size_t max_bytes);
+
 // VM を破棄する。ワーカーを終了させ、回収してから戻る。NULL なら何もしない。
+//
+// VM の状態に関わらず待たされない。SIGKILL してから 2 秒経っても終わらなければ、回収せずに戻る。
 //
 // 使えなくなったセッション (`session_alive` が `false`) にも必ず呼ぶ。戻った後の `session` は
 // 解放済みで、もう一度閉じることを含め、使ったときの動作は未定義。

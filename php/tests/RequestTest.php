@@ -14,9 +14,12 @@ final class RequestTest extends TestCase
     public function testDefaultsAreAccepted(): void
     {
         // .so がまだ対応していない項目は、既定値のままなら送らない
-        self::assertSame('{"image":null,"memory_limit_mb":128,"jit":false}', Request::open(new Config()));
         self::assertSame(
-            '{"command":["a"],"env":{},"cwd":"/work","user":"user"}',
+            '{"image":null,"memory_limit_mb":128,"boot_timeout_ms":5000,"io_timeout_ms":5000,"jit":false}',
+            Request::open(new Config()),
+        );
+        self::assertSame(
+            '{"command":["a"],"env":{},"cwd":"/work","user":"user","timeout_ms":5000,"output_limit_bytes":8388608}',
             Request::exec(['a'], [], '/work', 'user', 5000, 8388608),
         );
     }

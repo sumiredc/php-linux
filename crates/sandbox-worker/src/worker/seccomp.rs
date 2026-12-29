@@ -391,86 +391,40 @@ pub(crate) mod tests {
         }
     }
 
-    /// `rules` に加えてはならない物
-    const FORBIDDEN: &[c_long] = &[
-        // プロセスとスレッド
-        libc::SYS_clone,
-        libc::SYS_clone3,
-        libc::SYS_execve,
-        libc::SYS_execveat,
+    /// `rules` にある番号の全て。増やすときは、ここにも書き、必要な理由を確かめる
+    const LISTED: &[c_long] = &[
         #[cfg(target_arch = "x86_64")]
-        libc::SYS_fork,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_vfork,
-        // 他のプロセス
-        libc::SYS_kill,
-        libc::SYS_tkill,
-        libc::SYS_rt_sigqueueinfo,
-        libc::SYS_rt_tgsigqueueinfo,
-        libc::SYS_pidfd_open,
-        libc::SYS_pidfd_getfd,
-        libc::SYS_pidfd_send_signal,
-        libc::SYS_ptrace,
-        libc::SYS_process_vm_readv,
-        libc::SYS_process_vm_writev,
-        libc::SYS_process_madvise,
-        libc::SYS_kcmp,
-        // ファイル
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_open,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_creat,
-        libc::SYS_openat2,
-        libc::SYS_open_by_handle_at,
-        libc::SYS_unlinkat,
-        libc::SYS_renameat2,
-        libc::SYS_mkdirat,
-        libc::SYS_readlinkat,
-        libc::SYS_getdents64,
-        libc::SYS_statx,
-        libc::SYS_memfd_create,
-        libc::SYS_mount,
-        // 通信と、fd の受け渡し
-        libc::SYS_socket,
-        libc::SYS_socketpair,
-        libc::SYS_connect,
-        libc::SYS_bind,
-        libc::SYS_accept4,
-        libc::SYS_sendmsg,
-        libc::SYS_sendmmsg,
-        libc::SYS_recvmsg,
-        libc::SYS_recvmmsg,
-        libc::SYS_dup,
-        libc::SYS_dup3,
-        // 権限と設定
-        libc::SYS_prctl,
-        libc::SYS_prlimit64,
-        libc::SYS_seccomp,
-        libc::SYS_personality,
-        libc::SYS_setuid,
-        libc::SYS_capset,
-        libc::SYS_unshare,
-        libc::SYS_setns,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_arch_prctl,
-        // 範囲の広いカーネルの機能
-        libc::SYS_ioctl,
-        libc::SYS_bpf,
-        libc::SYS_userfaultfd,
-        libc::SYS_perf_event_open,
-        libc::SYS_io_uring_setup,
-        libc::SYS_io_uring_enter,
-        libc::SYS_io_uring_register,
-        libc::SYS_io_setup,
-        libc::SYS_keyctl,
-        libc::SYS_add_key,
-        // メモリの別の入口
-        libc::SYS_pkey_mprotect,
-        libc::SYS_remap_file_pages,
-        libc::SYS_shmat,
-        libc::SYS_shmget,
-        libc::SYS_vmsplice,
-        libc::SYS_splice,
+        libc::SYS_poll,
+        libc::SYS_ppoll,
+        libc::SYS_read,
+        libc::SYS_write,
+        libc::SYS_futex,
+        libc::SYS_sched_yield,
+        libc::SYS_restart_syscall,
+        libc::SYS_clock_gettime,
+        libc::SYS_recvfrom,
+        libc::SYS_sendto,
+        libc::SYS_pread64,
+        libc::SYS_eventfd2,
+        libc::SYS_close,
+        libc::SYS_mmap,
+        libc::SYS_mprotect,
+        libc::SYS_munmap,
+        libc::SYS_mremap,
+        libc::SYS_madvise,
+        libc::SYS_brk,
+        libc::SYS_getrandom,
+        libc::SYS_openat,
+        libc::SYS_rt_sigreturn,
+        libc::SYS_sigaltstack,
+        libc::SYS_exit_group,
+        libc::SYS_rt_sigaction,
+        libc::SYS_rt_sigprocmask,
+        libc::SYS_getpid,
+        libc::SYS_gettid,
+        libc::SYS_tgkill,
+        libc::SYS_writev,
+        libc::SYS_fcntl,
     ];
 
     #[test]
@@ -479,9 +433,7 @@ pub(crate) mod tests {
             return;
         }
         let listed: Vec<_> = rules(0).iter().map(|rule| rule.number).collect();
-        for number in FORBIDDEN {
-            assert!(!listed.contains(number), "{number}");
-        }
+        assert_eq!(listed, LISTED);
         // カーネルが seccomp を通さず、決まった場所以外から呼ぶと SIGILL で終わらせる (uretprobe と uprobe)
         let bypasses =
             |number: &c_long| cfg!(target_arch = "x86_64") && [335, 336].contains(number);
@@ -500,6 +452,28 @@ pub(crate) mod tests {
         assert_eq!(status.signal(), Some(libc::SIGSYS), "{status}");
     }
 
+    /// 32 ビットの命令を試せない環境でも、CPU を最初に確かめることを保証する
+    #[test]
+    fn the_architecture_is_checked_first() {
+        let filter = compile(&rules(0));
+        let start: Vec<_> = filter[..3]
+            .iter()
+            .map(|i| (i.code, i.jt, i.jf, i.k))
+            .collect();
+        let code = |bits: u32| bits as u16;
+        let expected = [
+            (code(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS), 0, 0, 4),
+            (
+                code(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K),
+                1,
+                0,
+                ARCH,
+            ),
+            (code(libc::BPF_RET | libc::BPF_K), 0, 0, KILL),
+        ];
+        assert_eq!(start, expected);
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn other_abis_kill_the_process() {
@@ -512,23 +486,23 @@ pub(crate) mod tests {
             assert!(!allowed(number | 0x4000_0000, [0; 6]), "{number}");
         }
 
-        // 32 ビットの getpid。x86_64 の 20 は writev で、番号だけ見ると取り違える
-        let getpid = |()| {
-            let mut result = 20_i64;
-            // SAFETY: getpid はメモリに触れない
+        // 32 ビットの getuid。x86_64 の 24 は、引数を問わず許可する sched_yield で、番号だけ見ると通してしまう
+        let getuid = |()| {
+            let mut result = 24_i64;
+            // SAFETY: getuid はメモリに触れない
             unsafe {
                 std::arch::asm!("int 0x80", inout("rax") result, out("r8") _, out("r9") _,
                     out("r10") _, out("r11") _);
             }
             hint::black_box(result);
         };
-        let signal = confined(|| (), getpid).signal();
+        let signal = confined(|| (), getuid).signal();
         // 32 ビットに対応しないカーネルでは、命令自体が使えない
         // SAFETY: 子で int 0x80 だけを動かす
         let supported = unsafe {
             let pid = libc::fork();
             if pid == 0 {
-                getpid(());
+                getuid(());
                 libc::_exit(0);
             }
             let mut wstatus = 0;

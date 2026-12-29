@@ -17,6 +17,7 @@ final class Sandbox
     /**
      * 新しい VM を起動する。
      *
+     * @throws Exception\TimeoutException `Config` の `bootTimeoutMs` までに起動しなかったとき
      * @throws Exception\SandboxException
      */
     public static function open(?Config $config = null): Session
@@ -30,7 +31,7 @@ final class Sandbox
      * @param list<string> $command シェルは介さない
      * @param string $stdin バイト列
      * @param array<string, string> $env ホストの環境変数は引き継がない
-     * @param int $timeoutMs まだ対応していない。既定値のままでも期限は働かず、変えると例外になる (#17)
+     * @param int $timeoutMs コマンドの期限。起動の期限は `Config` の `bootTimeoutMs`
      *
      * @throws Exception\SandboxException
      */
