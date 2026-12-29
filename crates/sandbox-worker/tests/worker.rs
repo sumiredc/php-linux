@@ -947,13 +947,20 @@ mod linked {
             let mut worker = Worker::opened_with(memory_mb, |_| ());
             let mib = |mib: u64| (mib << 20, mib << 20);
             let guest = u64::from(memory_mb);
-            assert_eq!(worker.limits("Max data size"), mib(guest * 6 + 256));
+            // タスク 1 つに 640 KiB
+            let processes = (guest * 2).min(512);
+            let stacks = (processes + 64) * 640 / 1024;
+            assert_eq!(worker.limits("Max data size"), mib(guest + stacks + 256));
             let (soft, hard) = worker.limits("Max address space");
             assert_eq!(soft, hard);
-            assert_eq!((soft - 65536) >> 20, 8192 + guest * 5 + 256);
+            assert_eq!((soft - 65536) >> 20, 8192 + stacks + 256);
             let output = worker.run("awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo");
             let total: u32 = output.text().0.trim().parse().unwrap();
             assert!(total <= memory_mb && total > memory_mb / 2, "{total}");
+            // コマンドは、上限のある cgroup の中で動く
+            let output =
+                worker.run("cd /sys/fs/cgroup$(cut -d : -f 3 /proc/self/cgroup) && cat pids.max");
+            assert_eq!(output.text().0, format!("{processes}\n"));
             worker.close();
         }
     }

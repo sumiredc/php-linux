@@ -21,6 +21,27 @@ use crate::wasi::{EXIT_PANIC, Wasi};
 /// カーネルのタスク 1 つが使う、ホスト側のスタックの大きさ。実際に触れた分だけメモリを使う
 const TASK_STACK: usize = 512 * 1024;
 
+/// タスク 1 つのためにホストで確保する大きさ
+pub(crate) const TASK_BYTES: usize = Stack::mapped_len(TASK_STACK);
+
+/// 要求されたコマンドのプロセスとスレッドの数の上限。超えたら VM を止める。
+///
+/// ゲストのカーネルに数えさせる (`worker/setup.rs`)。ホストから見えるのはスタックを持つタスクだけで、終わって回収を
+/// 待つ物と、まだ 1 度も動いていない物が見えない。
+///
+/// カーネルには、ユーザーごとの上限も RAM 1 MiB につき約 4 つある。先にそちらへ届くと、VM が残ったまま
+/// fork だけが失敗し続けるため、その半分にする。
+pub(crate) fn max_processes(memory_mb: u32) -> usize {
+    (memory_mb as usize * 2).min(512)
+}
+
+/// カーネルのタスクの数の上限。ゲストの root は [`max_processes`] を外せるため、スタックを作る所でも数える。
+///
+/// 余分は、カーネル自身のスレッドと、セッションサービスなどの分。起動した直後で 34。
+pub(crate) fn max_tasks(memory_mb: u32) -> usize {
+    max_processes(memory_mb) + 64
+}
+
 const PAGE_SIZE: usize = 4096;
 
 pub struct Config {
@@ -43,6 +64,8 @@ pub enum Exit {
     Panic(String),
     /// 変換後のコードが trap した
     Trap(Trap),
+    /// ゲストのプロセスとスレッドが、上限より増えようとした
+    TooManyTasks,
     /// カーネルがホストとの決まりを破った
     Violation(&'static str),
 }
@@ -63,6 +86,7 @@ pub struct Vm {
     // Kernel と Task が指すため、場所を変えない
     host: Box<Host>,
     runtime: Runtime,
+    max_tasks: usize,
 }
 
 /// ホスト関数が使う状態。変換後の C が、ホスト関数の第 1 引数として渡す。
@@ -84,6 +108,8 @@ pub(crate) enum Event {
     Switch(Switch),
     /// `proc_exit` の値
     Exit(u32),
+    /// カーネルが、上限を超える fork を断った
+    ForkRejected,
 }
 
 pub(crate) struct Switch {
@@ -126,6 +152,7 @@ impl Vm {
             kernel: Kernel::new(),
             host: Box::new(host),
             runtime: Runtime::new()?,
+            max_tasks: max_tasks(config.memory_mb),
         })
     }
 
@@ -162,6 +189,7 @@ impl Vm {
             let switch = match self.runtime.resume(&mut current, &self.host.memory) {
                 Step::Yield(Event::Switch(switch)) => switch,
                 Step::Yield(Event::Exit(code)) => return Ok(self.exit(code)),
+                Step::Yield(Event::ForkRejected) => return Ok(Exit::TooManyTasks),
                 Step::Done => return Ok(Exit::Violation("タスクの入口の関数が戻った")),
                 Step::Trap(trap) => return Ok(Exit::Trap(trap)),
             };
@@ -175,6 +203,9 @@ impl Vm {
             let next = parked.remove(&switch.next);
             current = if switch.is_new {
                 drop(next);
+                if parked.len() >= self.max_tasks {
+                    return Ok(Exit::TooManyTasks);
+                }
                 let kernel = self.kernel.0.as_ptr();
                 // SAFETY: self は、タスクを全て捨てるまで生きている。2 つの値はカーネルが
                 // メモリのアドレスとして使うだけで、範囲外なら trap になる

@@ -64,6 +64,17 @@ mod linked {
         assert!(peak < before + 50, "{before} -> {peak}");
     }
 
+    /// cgroup の上限がなくても、スタックの数で止まる。
+    #[test]
+    fn too_many_tasks_stop_the_vm() {
+        let machine = Machine::boot(config(64));
+        machine.wait_for(PROMPT);
+        let handle = machine.handle.clone();
+        handle.console_input(b"while :; do sleep 1000 & done\n");
+        assert_eq!(machine.finish().exit, Exit::TooManyTasks);
+        assert_eq!((handle.peak_tasks(), handle.tasks()), (64 * 2 + 64, 0));
+    }
+
     #[test]
     fn console_keeps_only_the_tail() {
         let machine = Machine::boot(config(128));

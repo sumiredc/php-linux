@@ -57,7 +57,7 @@ echo Sandbox::run(['id'])->stdout;
 
 ファイルは、絶対パスの通常のファイルだけを、`user` の権限で読み書きする。書き込みは、全てを書き終えてから置き換えるため、失敗しても元のファイルが残る。`FileException` の `getErrorCode()` は `not_found`、`permission_denied`、`not_regular_file`、`no_space`、`too_large` のどれか。詳しい条件は [PRD.md](PRD.md) の §5.1 を参照。
 
-### 期限と出力の上限
+### 期限、出力、プロセス数、メモリの上限
 
 | 指定 | 既定値 | 範囲 | 超えたとき |
 | --- | --- | --- | --- |
@@ -72,11 +72,14 @@ echo Sandbox::run(['id'])->stdout;
 - 止まらない出力も、上限に達する前に期限が来れば `TimeoutException` になる。JIT のないゲストでは、`yes` が 8 MiB を書くのに 5 秒を超えることがある。
 - 出力は `.so` から PHP の文字列に写すため、最大で `outputLimitBytes` の 2 倍ほどのメモリを使う。その半分は PHP の `memory_limit` に数えられる。
 
+- プロセスとスレッドは、合わせて `memoryLimitMb` × 2 個、最大で 512 個まで (既定の 128 MB で 256 個)。超えると VM ごと破棄し、`EngineException` になる。コマンドが終わった後に背景のプロセスが超えた場合は、次の呼び出しが `SessionClosedException` になる。
+- ゲストのメモリが尽きると、ゲストのカーネルが大きなプロセスを SIGKILL で止める。コマンド自体なら `signal` が 9 の結果になり、VM は使い続けられる。止めても空かなければ `EngineException` になる。止まるまでに数秒かかることがあり、先に期限が来れば `TimeoutException` になる。
+
 例外は全て `PhpLinux\Exception\SandboxException` で、途中までの出力 (`getStdout()`、`getStderr()`)、種類 (`getErrorCode()`)、VM がまだ使えるか (`isSessionAlive()`) を持つ。
 
 まだできないこと:
 
-- **信頼できないコードの実行。** タスク数の上限が、まだない。
+- **信頼できないコードの実行。** ゲストから届く値の検査 (PRD §4 の 2) が、まだ済んでいない。
 - `Config` の `jit`、`sessionTimeoutMs`、`idleTimeoutMs`。既定値から変えると `InvalidArgumentException` になる。既定値のままでも、この 2 つの期限は働かない。
 - 致命的エラーで終わった PHP-FPM のリクエストの、VM の後始末 ([PHP-FPM](#php-fpm) を参照)。
 
@@ -126,7 +129,7 @@ ffi.preload=/srv/php-linux/php_linux_sandbox.ffi.h  ; install.sh で置いたヘ
 
 **致命的エラー。** メモリ不足や `max_execution_time` などの致命的エラーでは、`finally` もデストラクターも動かず、VM は FPM のプロセスが終わるまで残る。自動で閉じる機能ができるまでは、`pm.max_requests` を設定して、残る時間を限る。例外と `exit()` では閉じる。
 
-**メモリ。** VM 1 つで、起動した直後は約 40 MB、最大で `memoryLimitMb` + 約 20 MB を使う (x86_64 での実測)。PHP の `memory_limit` には数えられない。1 リクエストで 1 つを開くなら、`pm.max_children` × (`memoryLimitMb` + 20 MB) を、PHP 自身の分とは別に見込む。既定の 128 MB で 10 プロセスなら、約 1.5 GB。
+**メモリ。** VM 1 つで、起動した直後は約 40 MB、最大で `memoryLimitMb` + 約 20 MB を使う (x86_64 での実測。64〜2048 MB で、メモリを使い切り、プロセスを上限の近くまで増やしたとき)。PHP の `memory_limit` には数えられない。1 リクエストで 1 つを開くなら、`pm.max_children` × (`memoryLimitMb` + 20 MB) を、PHP 自身の分とは別に見込む。既定の 128 MB で 10 プロセスなら、約 1.5 GB。
 
 **期限。** 呼び出しの間、FPM のプロセスは塞がる。
 

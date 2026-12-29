@@ -109,8 +109,9 @@ pub(super) fn check(exit: Exit, stderr: &str) -> Option<Result<(), FileErrorCode
     }))
 }
 
-/// プロセスの数かメモリが足りないという文言で終わるか。シェルが fork できないと、手順のどこでも起き、終了コード
-/// では分からない。VM は壊れておらず、プロセスが減れば続けられる。
+/// メモリかプロセスの数が足りないという文言で終わるか。シェルが fork できないと、手順のどこでも起き、終了コード
+/// では分からない。VM は壊れておらず、空けば続けられる。プロセスの数は、普通は VM の上限が先に働くため、ゲストの
+/// root がカーネルの設定を変えたときだけ。
 pub(super) fn is_shortage(message: &str) -> bool {
     // 前から順に、EAGAIN、ENOMEM (glibc と musl)、理由を書かない dash
     [
@@ -128,7 +129,7 @@ pub(super) fn describe(code: FileErrorCode) -> &'static str {
         FileErrorCode::NotFound => "ファイルがないか、パスの途中がディレクトリではない",
         FileErrorCode::PermissionDenied => "user に権限がない",
         FileErrorCode::NotRegularFile => "読み書きできる通常のファイルではない",
-        FileErrorCode::NoSpace => "ゲストの空き容量、メモリ、プロセス数のどれかが足りない",
+        FileErrorCode::NoSpace => "ゲストの空き容量かメモリが足りない",
         FileErrorCode::TooLarge => "ファイルが max_bytes より大きい",
     }
 }

@@ -92,6 +92,8 @@ pub(super) fn limit_resources(memory: &MemoryBudget) -> io::Result<()> {
 pub(super) struct MemoryBudget {
     /// ゲストの RAM
     pub(super) guest: u64,
+    /// タスクのスタック。上限の数まで作った場合
+    pub(super) stacks: u64,
     /// アクセスできないまま予約したアドレス空間。ゲストの RAM もこの中にある
     pub(super) reserved: u64,
 }
@@ -101,21 +103,12 @@ impl MemoryBudget {
     /// アドレス空間が 105 MiB (大半は malloc の予約) だった
     const FIXED: u64 = 256 * MIB;
 
-    /// タスクのスタックの上限。
-    ///
-    /// ゲストのカーネルは、既定でタスクを RAM 128 KiB につき 1 つまでしか作らない (threads-max)。
-    /// ホスト側のスタックは 1 つ 640 KiB なので、RAM の 5 倍あれば、正常なゲストは止まらない。
-    /// タスク数の上限を決めたら (#21)、上限 × 640 KiB にする。
-    fn stacks(&self) -> u64 {
-        self.guest * 5
-    }
-
     fn data(&self) -> u64 {
-        self.guest + self.stacks() + Self::FIXED
+        self.guest + self.stacks + Self::FIXED
     }
 
     fn address_space(&self) -> u64 {
-        self.reserved + self.stacks() + Self::FIXED
+        self.reserved + self.stacks + Self::FIXED
     }
 }
 
@@ -249,6 +242,7 @@ mod tests {
         unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
         let budget = MemoryBudget {
             guest: 64 * MIB,
+            stacks: 80 * MIB,
             reserved: 1024 * MIB,
         };
         limit_resources(&budget).unwrap();

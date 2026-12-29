@@ -5,10 +5,13 @@ mod common;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use common::{Install, Session, alpine, children, command, only_child, run_c_program, within};
+use common::{
+    Install, Outcome, Session, alpine, children, command, only_child, run_c_program, within,
+};
 use serde_json::{Value, json};
 
 fn open_with(config: &Value) -> Session {
@@ -365,24 +368,152 @@ fn endless_commands_end_at_the_deadline() {
     }
 }
 
+/// 実行している間の、ワーカーの最大 RSS (MiB) も返す。
+fn exec_measured(session: &Session, request: &Value) -> (Outcome, u64) {
+    let status = format!("/proc/{}/status", only_child());
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let peak = scope.spawn(|| {
+            let mut peak = 0;
+            while !done.load(Ordering::Relaxed) {
+                // 終わった後は、読めないか、行がない
+                let status = fs::read_to_string(&status).unwrap_or_default();
+                let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+                let kib = line.map(|l| l.trim_end_matches("kB").trim().parse::<u64>().unwrap());
+                peak = peak.max(kib.unwrap_or(0) / 1024);
+                thread::sleep(Duration::from_millis(1));
+            }
+            peak
+        });
+        let outcome = session.exec(request, b"");
+        done.store(true, Ordering::Relaxed);
+        (outcome, peak.join().unwrap())
+    })
+}
+
+/// ワーカーの RSS の上限 (PRD §5.3)
+#[track_caller]
+fn assert_rss(peak: u64, memory_mb: u64) {
+    assert!(
+        peak > 0 && peak <= memory_mb + 64,
+        "RAM {memory_mb} MiB に対して {peak} MiB"
+    );
+}
+
+const TOO_MANY: &str = "プロセスとスレッドの数が、上限を超えた";
+
+/// 増え方が違っても、どれも VM ごと破棄し、すぐに次の VM を使える。
 #[test]
 #[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
-fn a_fork_bomb_ends_at_the_deadline() {
-    let session = open();
-    // 一番外のシェルは、増え始める前に 1 度だけ fork する。後だと fork に失敗し、期限の前に終わる
-    let script = "echo before; (b() { b | b & }; b) & while :; do :; done";
-    let request = json!({"command": ["sh", "-c", script], "timeout_ms": 1500});
-    let start = Instant::now();
-    let outcome = session.exec(&request, b"");
-    let took = start.elapsed();
-    eprintln!("{took:?}: {}", outcome.meta);
-    assert!(took < Duration::from_millis(3500), "{took:?}");
-    // メモリかタスクが先に尽きることもある
-    let expected = ["timeout", "engine_error", "signaled"];
-    assert!(expected.contains(&outcome.status()), "{}", outcome.meta);
-    within(0, || drop(session));
+fn fork_bombs_end_the_vm() {
+    let install = Install::real();
+    let library = install.load();
+    // RAM の多くに 1 度触れておく
+    let touch = "mkdir /m; mount -t tmpfs -o size=1g t /m; dd if=/dev/zero of=/m/f bs=1M count=30; rm /m/f;";
+    for (memory_mb, user, script) in [
+        // 増える側が fork に失敗し続けても、一番外のシェルが先に終わることはない
+        (64, "user", "b() { b | b & }; b; sleep 1000".to_owned()),
+        (128, "user", "b() { b | b & }; b; sleep 1000".to_owned()),
+        // 終わったまま回収されないプロセスだけが増える
+        (
+            64,
+            "user",
+            "z() { for i in 1 2 3 4 5 6 7 8 9; do : & done; exec sleep 1000; }; while :; do z & done"
+                .to_owned(),
+        ),
+        // root で、プロセス数の上限を外してから
+        (
+            64,
+            "root",
+            format!("{touch} echo $$ >/sys/fs/cgroup/cgroup.procs; while :; do sleep 1000 & done"),
+        ),
+    ] {
+        let session = library.open(&json!({"memory_limit_mb": memory_mb}));
+        let session = session.ok().unwrap();
+        let request = json!({"command": ["sh", "-c", script], "user": user});
+        let start = Instant::now();
+        let (outcome, peak) = exec_measured(&session, &request);
+        eprintln!("{memory_mb} MiB: {:?}、RSS {peak} MiB", start.elapsed());
+        outcome.assert_dead("engine_error", TOO_MANY);
+        assert_rss(peak, memory_mb);
+        assert_eq!(children(), Vec::<i32>::new());
+        let next = library.open(&json!({})).ok().unwrap();
+        next.sh("true", b"").assert_success();
+    }
+
+    // コマンドが終わった後に増え続けた場合は、次の呼び出しで分かる
+    let session = library.open(&json!({})).ok().unwrap();
+    session
+        .sh("(sleep 0.3; b() { b | b & }; b) >/dev/null 2>&1 &", b"")
+        .assert_success();
+    thread::sleep(Duration::from_secs(2));
+    session
+        .sh("true", b"")
+        .assert_dead("session_closed", TOO_MANY);
     assert_eq!(children(), Vec::<i32>::new());
-    open().sh("true", b"").assert_success();
+}
+
+/// 期限を待たずに終わる。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn running_out_of_memory_does_not_hang() {
+    let install = Install::real();
+    let library = install.load();
+    let exec = |memory_mb: u64, script: &str| {
+        let session = library.open(&json!({"memory_limit_mb": memory_mb}));
+        let session = session.ok().unwrap();
+        let request = json!({"command": ["sh", "-c", script]});
+        let start = Instant::now();
+        let (outcome, peak) = exec_measured(&session, &request);
+        eprintln!(
+            "{memory_mb} MiB: {:?}、RSS {peak} MiB: {}",
+            start.elapsed(),
+            outcome.meta
+        );
+        assert_rss(peak, memory_mb);
+        (session, outcome)
+    };
+    // 大きなプロセスだけが止められ、VM は使い続けられる
+    for memory_mb in [64, 128] {
+        let (session, outcome) = exec(memory_mb, "exec tail /dev/zero");
+        assert_eq!(outcome.status(), "signaled", "{}", outcome.meta);
+        assert_eq!(outcome.meta["signal"], 9);
+        assert_eq!(outcome.meta["session_alive"], true);
+        round_trip(&session, "/work/f", b"after");
+    }
+    // ファイルで埋めると、止めても空かない
+    let fill =
+        "for d in /tmp /work /dev/shm; do dd if=/dev/zero of=$d/f bs=64k; done; tail /dev/zero";
+    let (_session, outcome) = exec(64, fill);
+    outcome.assert_dead("engine_error", "");
+    assert_eq!(children(), Vec::<i32>::new());
+}
+
+/// 上限に届かなければ、多くのプロセスを同時に使える。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn parallel_work_below_the_limit_is_not_disturbed() {
+    let session = open();
+    let script = r#"
+        c="echo ok"; i=0
+        while [ $i -lt 200 ]; do c="$c | cat"; i=$((i + 1)); done
+        eval "$c"
+        seq 300 | xargs -P 100 -n 1 sh -c 'sleep 0.1; echo x' | wc -l
+        cat /sys/fs/cgroup/commands/pids.max"#;
+    let outcome = session.sh(script, b"");
+    outcome.assert_success();
+    assert_eq!(str::from_utf8(&outcome.stdout), Ok("ok\n300\n256\n"));
+
+    // 残っているプロセスが多くても、ファイル操作は動く
+    let script = "i=0; while [ $i -lt 240 ]; do sleep 1000 >/dev/null 2>&1 & i=$((i + 1)); done";
+    session.sh(script, b"").assert_success();
+    round_trip(&session, "/work/f", b"x");
+    // 上限を超えれば、ファイル操作でも VM を破棄する
+    let lower = "echo 2 >/sys/fs/cgroup/commands/pids.max";
+    session.root_sh(lower).assert_success();
+    let outcome = session.write_file(b"/work/f", b"y");
+    outcome.assert_dead("engine_error", TOO_MANY);
+    assert_eq!(children(), Vec::<i32>::new());
 }
 
 #[test]
@@ -718,38 +849,4 @@ fn a_broken_write_procedure_is_not_a_success() {
         outcome.assert_dead("engine_error", expected);
         assert_eq!(children(), Vec::<i32>::new());
     }
-}
-
-/// `exec` を続けられる状態なら、ファイル操作も VM を破棄しない。
-#[test]
-#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
-fn too_many_processes_do_not_end_the_session() {
-    let session = open();
-    session.write_file(b"/work/f", b"kept").assert_ok();
-    // 上限まで増やしてから、1 つずつ空ける。init が回収するまでに、1 秒ほどかかる
-    let fill = "while :; do sleep 1000 >/dev/null 2>&1 & done";
-    let outcome = session.sh(fill, b"");
-    let stderr = String::from_utf8_lossy(&outcome.stderr);
-    assert!(stderr.contains("can't fork"), "{outcome:?}");
-    let mut short = 0;
-    for free in 0..3 {
-        assert_eq!(session.sh("exit 0", b"").meta["exit_code"], 0, "{free}");
-        for outcome in [
-            session.read_file(b"/work/f", 4),
-            session.write_file(b"/work/f", b"kept"),
-        ] {
-            eprintln!("{free}: {}", outcome.meta);
-            assert_eq!(outcome.meta["session_alive"], true);
-            if outcome.status() != "ok" {
-                outcome.assert_file_error("no_space");
-                short += 1;
-            }
-        }
-        let kill = "kill $(pidof sleep | cut -d ' ' -f 1); sleep 1.1";
-        session.root_sh(kill).assert_success();
-    }
-    assert!(short >= 2, "{short}");
-    session.root_sh("killall sleep; sleep 1.1").assert_success();
-    assert_eq!(session.read_file(b"/work/f", 4).stdout, b"kept");
-    round_trip(&session, "/work/f", b"new");
 }

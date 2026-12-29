@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PhpLinux\Tests\Vm;
 
 use PhpLinux\Config;
+use PhpLinux\Exception\EngineException;
 use PhpLinux\Exception\OutputLimitException;
 use PhpLinux\Exception\SandboxException;
 use PhpLinux\Exception\SessionClosedException;
@@ -12,7 +13,7 @@ use PhpLinux\Exception\TimeoutException;
 use PhpLinux\Sandbox;
 
 /**
- * 期限と出力の上限。どの場合も PHP は生き残り、すぐに次の VM を使える。
+ * 期限、出力、プロセス数、メモリの上限。どの場合も PHP は生き残り、すぐに次の VM を使える。
  */
 final class LimitTest extends VmTestCase
 {
@@ -75,6 +76,29 @@ final class LimitTest extends VmTestCase
         self::assertSame(str_repeat("y\n", 50_000), $e->getStdout());
         self::assertFalse($e->isSessionAlive());
         self::assertSame([], self::children());
+    }
+
+    public function testForkBombEndsTheVm(): void
+    {
+        foreach (['user', 'root'] as $user) {
+            $session = Sandbox::open(new Config(memoryLimitMb: 64));
+            $command = ['sh', '-c', 'b() { b | b & }; b; sleep 1000'];
+            $e = self::assertThrows(EngineException::class, fn() => $session->exec($command, user: $user, timeoutMs: 60_000));
+            self::assertStringContainsString('プロセスとスレッドの数が、上限を超えた', $e->getMessage());
+            self::assertSame(['engine_error', false], [$e->getErrorCode(), $e->isSessionAlive()]);
+            self::assertSame([], self::children());
+            self::assertThrows(SessionClosedException::class, fn() => self::sh($session, 'true'));
+        }
+        self::assertSame("ok\n", self::exec(Sandbox::open(), ['echo', 'ok'])->stdout);
+    }
+
+    public function testOutOfMemoryKillsOnlyTheCommand(): void
+    {
+        $session = Sandbox::open(new Config(memoryLimitMb: 64));
+        $result = self::exec($session, ['tail', '/dev/zero']);
+        self::assertSame([null, 9], [$result->exitCode, $result->signal]);
+        self::assertSame("ok\n", self::exec($session, ['echo', 'ok'])->stdout);
+        $session->close();
     }
 
     /**

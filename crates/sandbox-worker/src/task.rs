@@ -22,15 +22,19 @@ impl Stack {
     /// `size` は変換後の C が使える大きさで、64 KiB 単位に切り上げる。
     /// この他に、ホスト関数用の 64 KiB とガードを確保する。
     pub fn new(size: usize) -> io::Result<Self> {
-        let size = size
-            .max(1)
-            .checked_next_multiple_of(GUARD_SIZE)
-            .and_then(|size| size.checked_add(HOST_RESERVE))
-            .filter(|size| *size <= isize::MAX as usize - GUARD_SIZE)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let mapping = Mapping::reserve(GUARD_SIZE + size)?;
-        mapping.allow(GUARD_SIZE, size)?;
+        if size > isize::MAX as usize - 3 * GUARD_SIZE {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let len = Self::mapped_len(size);
+        let mapping = Mapping::reserve(len)?;
+        mapping.allow(GUARD_SIZE, len - GUARD_SIZE)?;
         Ok(Self(mapping))
+    }
+
+    /// [`new`](Self::new) が確保する、ガードとホスト関数用の分も含めた大きさ
+    pub(crate) const fn mapped_len(size: usize) -> usize {
+        let size = if size == 0 { 1 } else { size };
+        GUARD_SIZE + size.next_multiple_of(GUARD_SIZE) + HOST_RESERVE
     }
 
     pub(crate) fn guard(&self) -> Range<usize> {
