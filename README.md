@@ -69,6 +69,7 @@ echo Sandbox::run(['id'])->stdout;
 - 0 (無制限) は指定できない。範囲外は `InvalidArgumentException` になる。
 - 超えると VM ごと破棄する。`exec()` の例外は、上限に収まる分の、それまでの出力を持つ。VM を残したいときは、ゲストの `timeout` コマンドで、内側に短い期限を付ける。
 - 期限は実時間で数える。過ぎてから戻るまでは、普通は数十ミリ秒、最も長くて約 2 秒 (ワーカーの終了を待つ時間の上限)。
+- 止まらない出力も、上限に達する前に期限が来れば `TimeoutException` になる。JIT のないゲストでは、`yes` が 8 MiB を書くのに 5 秒を超えることがある。
 - 出力は `.so` から PHP の文字列に写すため、最大で `outputLimitBytes` の 2 倍ほどのメモリを使う。その半分は PHP の `memory_limit` に数えられる。
 
 例外は全て `PhpLinux\Exception\SandboxException` で、途中までの出力 (`getStdout()`、`getStderr()`)、種類 (`getErrorCode()`)、VM がまだ使えるか (`isSessionAlive()`) を持つ。
