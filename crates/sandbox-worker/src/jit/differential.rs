@@ -1191,6 +1191,47 @@ fn code_written_before_its_first_run_is_followed() {
     });
 }
 
+/// 同じ内容の別の物理ページに貼り替えた後は、同じ版を使い続けても、新しいページの今の内容と比べる。
+#[test]
+fn moved_pages_are_compared_with_their_new_memory() {
+    const TARGET: u64 = LOW + 2 * 4096;
+    const VALUE: u32 = 0xd280_0000; // movz x0, #0
+    check(|lab| {
+        for new in [
+            &[VALUE | 5 << 5, SVC][..],
+            &[UNTRANSLATED, 0xb900_0083, SVC], // str w3, [x4]
+        ] {
+            lab.compare(&format!("{new:x?}"), |lab, jit| {
+                for page in [0, 1] {
+                    lab.code(page, 0, &[SVC]);
+                    lab.code(page, 32, &[VALUE | 1 << 5, SVC]);
+                }
+                lab.code(2, 0, &[VALUE | 1 << 5, SVC]);
+                lab.put(lab.regs(0) + 8 * 4, TARGET);
+                lab.put(lab.regs(0) + 8 * 3, u64::from(VALUE | 5 << 5));
+                lab.flush();
+                let run = |pc| {
+                    lab.set_pc(0, pc);
+                    lab.run(jit, 0, 9)
+                };
+                let mut all = vec![run(LOW)];
+                lab.map(0, 0, lab.entry(CODE + 1, ALL));
+                lab.flush();
+                // 前と同じ版が、新しいページの物になる
+                all.extend([LOW, TARGET].map(run));
+                lab.code(1, 32, new);
+                all.push(run(LOW + 128));
+                if new.len() == 3 {
+                    all.push(run(TARGET));
+                }
+                assert_eq!(all.last().unwrap().regs[0], 5, "{jit}");
+                all
+            });
+        }
+        lab.finish();
+    });
+}
+
 /// 機械語が途中の 1 命令だけを kwemu に任せるときも、今の命令を見る。前の命令で判断すると、ゲストのストアを見落とす。
 ///
 /// 実行済みの所をフラッシュせずに書き換えるため、新旧のどちらが動くかは決まっていない。書いたとおりに動くかだけを見る。

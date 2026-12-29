@@ -10,6 +10,7 @@ use std::{io, process, thread};
 
 use super::*;
 use crate::block::{Site, Stub, StubRef};
+use crate::guest::Permission;
 use crate::lend::decoded;
 use crate::state;
 use crate::x86::asm::Assembler;
@@ -112,7 +113,7 @@ impl Machine {
         unsafe { Guest::new(memory.as_mut_ptr(), memory.len() as u64, CPU, REGS) }
     }
 
-    /// 本物の kwemu の代わり。知らない命令は、何もせずに終える。0 は違法な命令
+    /// 本物の kwemu の代わり。[`STORE`] は、書けて 1 ページに収まれば書く。知らない命令は、何もせずに終える。0 は違法な命令
     fn interpret(guest: &Guest) -> u32 {
         loop {
             let (left, pc) = (guest.cpu(BUDGET), guest.regs(PC));
@@ -128,6 +129,16 @@ impl Machine {
             let word = words.as_slice()[0];
             if word == 0 {
                 return guest.set_event(3);
+            }
+            let address = guest.regs(8 * 8);
+            if word == STORE
+                && address % 4096 <= 4096 - 8
+                && let Some(page) = guest.page(address)
+                && page.allows(Permission::Write)
+            {
+                let target = (page.host + address % 4096) as *mut u64;
+                // SAFETY: ページの全体が線形メモリに収まり、その中の 8 バイト
+                unsafe { target.write_unaligned(guest.regs(8 * 6)) };
             }
             let offset = match decoded(word) {
                 Some(Insn::Branch { offset, .. }) => offset,
@@ -989,4 +1000,30 @@ fn refused_blocks_are_not_reached_by_branches() {
         assert_eq!((stats.translated, stats.kwemu), (2, 3));
         assert_eq!(machine.x0(), 0);
     }
+}
+
+/// 拒否したブロックの所が、フラッシュせずにストアに変わっても、そのストアが書き換えるコードを見落とさない。
+#[test]
+fn stores_put_over_refused_blocks_are_followed() {
+    let mut machine = Machine::new(2, Limits::DEFAULT);
+    machine.map(1, 1, LEAF | PTE_WRITE | PTE_DIRTY);
+    machine.engine.sabotage = Some(|translation| {
+        if translation.insns == 3 {
+            translation.code.push(0);
+        }
+    });
+    let target = PC0 + 4096;
+    machine.code(0, &[NOP, NOP, SVC]); // 拒否する
+    machine.code(1024, &[movz(1), SVC]);
+    machine.put(REGS + 8 * 6, u64::from(SVC) << 32 | u64::from(movz(5)));
+    machine.put(REGS + 8 * 8, target);
+    assert_eq!(machine.counted(PC0, 9).1.refused, 1);
+    assert_eq!(machine.counted(target, 9).1.translated, 2);
+    assert_eq!(machine.x0(), 1);
+    machine.code(0, &[STORE]);
+    let (actual, stats) = machine.counted(PC0, 9);
+    assert_eq!(actual, end(KIND_SYSCALL, PC0 + 12, 6, 3));
+    assert_eq!(stats.refused, 0);
+    machine.run(target, 9);
+    assert_eq!(machine.x0(), 5);
 }
