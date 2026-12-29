@@ -1,6 +1,7 @@
 use super::super::registers::PINS;
 use super::super::verify::verify;
 use super::flags::test_of;
+use super::float::{fp_flags, mxcsr};
 use super::*;
 use crate::insn::{
     Access, AccessOp, AddressMode, AtomicOp, BinaryOp, BitfieldOp, Data, DataRegisters,

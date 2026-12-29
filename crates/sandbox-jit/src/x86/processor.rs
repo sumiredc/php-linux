@@ -21,12 +21,15 @@ impl Processor {
     ///
     /// x86_64 でないホストでは、機械語を動かさずに形だけを確かめるため、全てあることにする
     pub fn current() -> Self {
+        // FMA と F16C は VEX の形で、OS が YMM を保存しないと、CPU にあっても動かない。"avx" は OS の対応 (XCR0) も
+        // 見るが、"f16c" は CPUID のビットしか見ない
+        #[cfg(target_arch = "x86_64")]
+        let vex = std::arch::is_x86_feature_detected!("avx");
         #[cfg(target_arch = "x86_64")]
         return Self {
             sse4_1: std::arch::is_x86_feature_detected!("sse4.1"),
-            // どちらも VEX の形なので、OS が YMM を保存することも、合わせて確かめる
-            fma: std::arch::is_x86_feature_detected!("fma"),
-            f16c: std::arch::is_x86_feature_detected!("f16c"),
+            fma: std::arch::is_x86_feature_detected!("fma") && vex,
+            f16c: std::arch::is_x86_feature_detected!("f16c") && vex,
         };
         #[cfg(not(target_arch = "x86_64"))]
         Self::ALL

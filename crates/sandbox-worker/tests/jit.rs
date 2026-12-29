@@ -53,79 +53,104 @@ mod linked {
 
     const INSTRUCTIONS: &[Case] = &[
         Case {
-            kwemu_per_round: || limit(0),
+            // aarch64 では、CRC32 の 10 個も
+            kwemu_per_round: || common_kwemu(13, if TRANSLATES_MEMORY { 0 } else { 10 }),
             ..Case::new("integer")
         },
         Case {
             // ベクトルの即値と複写が 8 つ、ページをまたぐ読み書きが 3 つ
-            kwemu_per_round: || limit(8 + 3),
+            kwemu_per_round: || memory_kwemu(5, 8 + 3),
             ..Case::new("memory")
         },
         Case {
             // 実行したページへの書き込みと、DC CVAU と IC IVAU が 2 つずつ
-            kwemu_per_round: || limit(6),
+            kwemu_per_round: || memory_kwemu(3, 6),
             ..Case::new("branch")
         },
         Case {
-            kwemu_per_round: || limit(0),
+            kwemu_per_round: || common_kwemu(1, 0),
             ..Case::new("control")
         },
         Case {
             // 実行したページへの書き込み
-            kwemu_per_round: || limit(6),
+            kwemu_per_round: || memory_kwemu(1, 6),
             ..Case::new("rewrite")
         },
         // カーネルが書いた後の動き方は、機械語の割合では決まらない
         Case::new("read"),
         Case {
-            // 有効な拡張か kwemu の版で値が変わる ID レジスタ
-            kwemu_per_round: || limit(3),
+            // 有効な拡張か kwemu の版で値が変わる ID レジスタ 3 つと、aarch64 では、FPCR と FPSR の読み書き 14 個
+            kwemu_per_round: || common_kwemu(4, if TRANSLATES_MEMORY { 3 } else { 3 + 14 }),
             ..Case::new("system")
         },
         Case {
-            kwemu_per_round: || limit(0),
+            kwemu_per_round: || memory_kwemu(8, 0),
             ..Case::new("atomic")
         },
         Case {
             // ベクトルの演算、FZ が 1 の 1 周分、NaN と範囲の外の値
-            kwemu_per_round: || float_limit(128),
+            kwemu_per_round: || float_kwemu(128),
             ..Case::new("float")
         },
         Case {
             // 読み書きの他の、ベクトルの命令
-            kwemu_per_round: || limit(42),
+            kwemu_per_round: || memory_kwemu(2, 42),
             ..Case::new("vector")
         },
         Case {
             source: |_| random::integer(24),
-            // ページをまたぐ、始めの値の LDP
-            kwemu_per_round: || limit(2),
+            // 始めの値の読み込み。x86_64 では、ページをまたぐ LDP だけ、aarch64 では、24 組の 15 個ずつの全てと、
+            // 乱数で入る CRC32 の 19 個
+            kwemu_per_round: || common_kwemu(24, if TRANSLATES_MEMORY { 2 } else { 24 * 15 + 19 }),
             ..Case::new("random-integer")
         },
         Case {
             source: |_| random::float(16),
             // NaN、範囲の外の値、FZ
-            kwemu_per_round: || float_limit(45),
+            kwemu_per_round: || float_kwemu(45),
             ..Case::new("random-float")
         },
     ];
 
-    /// 変換できるホストで、1 周に kwemu で動いてよい命令の数。どのケースにも共通の部分は、全て機械語で動く
-    fn limit(insns: u64) -> Option<u64> {
-        cfg!(target_arch = "x86_64").then_some(insns)
+    /// ケースの `others` 個の他に kwemu で動く、どのケースにも共通の命令の数。
+    ///
+    /// x86_64 では、共通の部分は全て機械語で動く。aarch64 では、FPCR と FPSR、メモリの読み書きになる。`checks` は
+    /// CHECK の数
+    fn common_kwemu(checks: u64, others: u64) -> Option<u64> {
+        // 周の始めと終わり、CHECK 1 つ
+        let (round, check) = if TRANSLATES_MEMORY {
+            (0, 0)
+        } else {
+            (2 + 51, 2 + 47)
+        };
+        Some(round + check * checks + others)
     }
 
-    /// 浮動小数点を使う物の [`limit`]。割合にも使う。ホストの CPU に命令がなければ、もっと多くが kwemu で動く
-    fn float_limit(insns: u64) -> Option<u64> {
-        #[cfg(target_arch = "x86_64")]
-        if !(is_x86_feature_detected!("sse4.1")
-            && is_x86_feature_detected!("fma")
-            && is_x86_feature_detected!("f16c"))
-        {
-            return None;
-        }
-        limit(insns)
+    /// 読み書きを変換するホストだけで確かめるケースの、[`common_kwemu`]
+    fn memory_kwemu(checks: u64, others: u64) -> Option<u64> {
+        TRANSLATES_MEMORY
+            .then(|| common_kwemu(checks, others))
+            .flatten()
     }
+
+    /// 浮動小数点を全て変換できるホストだけで確かめるケースの、kwemu で動いてよい命令の数
+    fn float_kwemu(insns: u64) -> Option<u64> {
+        translates_floats().then_some(insns)
+    }
+
+    /// 浮動小数点の、どの命令も変換するホストか。x86_64 でも、CPU か OS が対応しなければ、一部を kwemu に任せる
+    fn translates_floats() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return is_x86_feature_detected!("sse4.1")
+            && is_x86_feature_detected!("avx")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c");
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    /// 読み書きを変換し、ブロックをつなぐホストか
+    const TRANSLATES_MEMORY: bool = cfg!(target_arch = "x86_64");
 
     impl Case {
         const fn new(name: &'static str) -> Self {
@@ -173,22 +198,22 @@ mod linked {
             "シェルのループ",
             "i=0; s=1; while [ $i -lt 2000 ]; do s=$((s * 31 % 65521)); i=$((i+1)); done; echo $s",
         )
-        .percent(|| cfg!(target_arch = "x86_64").then_some(98)),
+        .percent(|| TRANSLATES_MEMORY.then_some(98)),
         Program::new(
             "浮動小数点",
             "awk 'BEGIN { for (i = 1; i < 500; i++) x += sin(i) / i; print x, exp(1) }'",
         )
-        .percent(|| float_limit(98)),
+        .percent(|| translates_floats().then_some(98)),
         Program::new("sha256sum", "head -c 400000 /dev/zero | sha256sum")
-            .percent(|| cfg!(target_arch = "x86_64").then_some(99)),
+            .percent(|| TRANSLATES_MEMORY.then_some(99)),
         Program::new(
             "ハッシュ",
             "seq 3000 | tee /tmp/seq | md5sum; sha1sum /tmp/seq; sha512sum /tmp/seq",
         ),
         Program::new("並べ替え", "seq 1000 | sort -r | md5sum")
-            .percent(|| cfg!(target_arch = "x86_64").then_some(95)),
+            .percent(|| TRANSLATES_MEMORY.then_some(95)),
         Program::new("圧縮", "seq 5000 | gzip | gunzip | md5sum")
-            .percent(|| cfg!(target_arch = "x86_64").then_some(95)),
+            .percent(|| TRANSLATES_MEMORY.then_some(95)),
         Program::new(
             "fork",
             "i=0; while [ $i -lt 30 ]; do (exit $i); s=$((s + $?)); i=$((i+1)); done; echo $s",
@@ -390,10 +415,10 @@ mod linked {
         let [kwemu, jit, default] = [
             JitSettings::NEVER,
             JitSettings::FIRST_RUN,
-            JitSettings::default(),
+            JitSettings::REPEATED,
         ]
         .map(|settings| boot(Some(settings)));
-        assert!((JitSettings::default().translate_from as usize) < ROUNDS);
+        assert!((JitSettings::REPEATED.translate_from as usize) < ROUNDS);
         let mut problems = Vec::new();
         for case in INSTRUCTIONS {
             problems.extend(check_case(&kwemu, &jit, case));
@@ -441,7 +466,7 @@ mod linked {
             rounds(&machine, ROUNDS)
         };
         assert_eq!((&expected.end, &expected.stderr[..]), (&SUCCESS, &[][..]));
-        for settings in [JitSettings::FIRST_RUN, JitSettings::default()] {
+        for settings in [JitSettings::FIRST_RUN, JitSettings::REPEATED] {
             let machine = boot(Some(settings));
             install(&machine, &program);
             let (actual, stats) = counted(&machine, || rounds(&machine, ROUNDS));
@@ -449,7 +474,7 @@ mod linked {
             assert_eq!(compare(&expected.stdout, &actual.stdout), []);
             assert_eq!(stats.refused, 0);
             report(&format!("スレッド: {stats:?}"));
-            if cfg!(target_arch = "x86_64") {
+            if TRANSLATES_MEMORY {
                 check_percent(stats, 99).unwrap();
             }
         }
@@ -470,9 +495,7 @@ mod linked {
         let script = "/tmp/case 1 & timeout 1 /tmp/case 1; echo $?; kill $!; wait $!; echo $?";
         let (output, stats) = counted(&machine, || sh(&machine, script));
         assert_eq!(output.text().0, "143\n143\n");
-        if cfg!(target_arch = "x86_64") {
-            check_percent(stats, 90).unwrap();
-        }
+        check_percent(stats, 90).unwrap();
     }
 
     #[test]

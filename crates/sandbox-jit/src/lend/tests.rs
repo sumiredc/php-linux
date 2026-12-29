@@ -5,6 +5,9 @@ const NOP: u32 = 0xd503_201f;
 const UNTRANSLATED: u32 = 0xd538_0601;
 const PC: u64 = 0x40_0000;
 
+/// アトミックと CRC32 も変換するホストか。aarch64 では、まだ kwemu に任せる
+const TRANSLATES_EXTENSIONS: bool = cfg!(target_arch = "x86_64");
+
 const ALL: Features = Features::from_bits(u64::MAX);
 
 fn registers() -> [u64; 32] {
@@ -96,7 +99,10 @@ fn disabled_atomics_are_still_located() {
     // ldadd w3, w1, [x2]; swp x3, x1, [x2]; cas x3, x1, [x2]; casp x4, x5, x0, x1, [x2]
     for word in [0xb823_0041, 0xf823_8041, 0xc8a3_7c41, 0x4824_7c40] {
         assert_eq!(translatable(word, Features::NONE), None);
-        assert!(translatable(word, Features::LSE).is_some());
+        assert_eq!(
+            translatable(word, Features::LSE).is_some(),
+            TRANSLATES_EXTENSIONS
+        );
         let mut seen = None;
         let words = [word, NOP];
         let stretch = stretch(
@@ -120,7 +126,10 @@ fn disabled_atomics_are_still_located() {
     }
     const CRC32X: u32 = 0x9ac3_4c41; // crc32x w1, w2, x3
     assert_eq!(translatable(CRC32X, Features::LSE), None);
-    assert!(translatable(CRC32X, Features::CRC32).is_some());
+    assert_eq!(
+        translatable(CRC32X, Features::CRC32).is_some(),
+        TRANSLATES_EXTENSIONS
+    );
 }
 
 /// 番地の分からない書き込みと、カーネルの書いたコードを見せる命令は、コードを変えると見なす。

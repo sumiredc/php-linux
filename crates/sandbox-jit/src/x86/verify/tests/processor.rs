@@ -6,6 +6,7 @@ use std::ffi::{c_int, c_void};
 use super::machine::{Cpu, Flags, Rng, float_value};
 use super::program::*;
 use crate::x86::asm::Assembler;
+use crate::x86::processor::Processor;
 use crate::x86::*;
 
 unsafe extern "C" {
@@ -313,7 +314,7 @@ fn random_float(rng: &mut Rng, width: Width, general: Gpr) -> Inst {
             dst,
             src,
         },
-        7 if is_x86_feature_detected!("fma") => Inst::MultiplyAdd {
+        7 if Processor::current().fma => Inst::MultiplyAdd {
             precision,
             negate_product: flags[0],
             negate_addend: flags[1],
@@ -327,7 +328,7 @@ fn random_float(rng: &mut Rng, width: Width, general: Gpr) -> Inst {
             a: dst,
             b: src,
         },
-        10 if is_x86_feature_detected!("sse4.1") => Inst::RoundFloat {
+        10 if Processor::current().sse4_1 => Inst::RoundFloat {
             precision,
             to: rng.pick(&[
                 RoundTo::Nearest,
@@ -350,8 +351,8 @@ fn random_float(rng: &mut Rng, width: Width, general: Gpr) -> Inst {
             dst,
             src: general,
         },
-        13 if is_x86_feature_detected!("f16c") => Inst::HalfToSingle { dst, src },
-        14 if is_x86_feature_detected!("f16c") => Inst::SingleToHalf { dst, src },
+        13 if Processor::current().f16c => Inst::HalfToSingle { dst, src },
+        14 if Processor::current().f16c => Inst::SingleToHalf { dst, src },
         _ => Inst::ConvertFloat {
             from: precision,
             dst,

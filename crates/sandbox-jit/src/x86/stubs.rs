@@ -45,6 +45,9 @@ use crate::state::{self, JumpEntry, LinkSlot};
 #[cfg(test)]
 mod tests;
 
+/// ブロックの間を埋める INT3
+pub const FILLER: [u8; 1] = [0xcc];
+
 /// 共通コードの機械語。位置によらず、どこに置いても動く
 pub struct Common {
     pub code: Vec<u8>,
@@ -326,6 +329,15 @@ pub fn jump_to(pc: u64) -> Translation {
     }
 }
 
+/// `code` の `at` の、[`StubRef`] の分岐の飛び先を書く。`offset` は、`at` から共通コードまでの距離。
+/// 範囲の外なら、何もせずに false を返す
+pub fn aim_stub(code: &mut [u8], at: usize, offset: i64) -> bool {
+    // 距離は、4 バイトの欄の後ろから数える。領域は 2 GiB より小さく、必ず届く
+    let relative = offset as i32 - 4;
+    let place = code.get_mut(at..).and_then(|rest| rest.first_chunk_mut());
+    place.map(|place| *place = relative.to_le_bytes()).is_some()
+}
+
 /// 機械語に入り、[`Stub::Exit`] で戻るまで動かす。命令数の残りを返す。
 ///
 /// 汎用レジスタを消すのは、Rust が残した値 (書き込み用の写しの番地など) を機械語に渡さないため。XMM は消さず、同じ値が
@@ -381,6 +393,13 @@ pub unsafe extern "sysv64" fn enter(entry: u64, block: u64, base: u64, budget: i
         mxcsr = const state::MXCSR,
     )
 }
+
+/// 書いた範囲を、命令の読み込みに見えるようにする。x86_64 では、キャッシュは常に揃っていて、何も要らない。
+///
+/// # Safety
+///
+/// aarch64 の同じ関数と形を揃えるためだけにあり、条件はない。
+pub unsafe fn publish(_writable: *const u8, _executable: *const u8, _len: usize) {}
 
 /// 別の番地から書いた機械語を、この後の実行で必ず使わせる。
 ///

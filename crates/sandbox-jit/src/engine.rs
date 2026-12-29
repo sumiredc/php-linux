@@ -40,9 +40,9 @@
 //!
 //! # 浮動小数点
 //!
-//! ゲストの丸めは、入るたびに FPCR から MXCSR に入れる。起きた例外は MXCSR のフラグに残し、出た後に FPSR に足す。
+//! x86_64 では、ゲストの丸めは、入るたびに FPCR から MXCSR に入れる。起きた例外は MXCSR のフラグに残し、出た後に FPSR に足す。
 //! Rust と C のコードには、[`crate::x86::stubs::enter`] が、いつも元の MXCSR に戻して返す。FPCR と FPSR に書く
-//! 命令では、一度ここに戻る。
+//! 命令では、一度ここに戻る。aarch64 は、浮動小数点をまだ変換しない (#64)。
 //!
 //! # 出来事
 //!
@@ -58,13 +58,12 @@ use crate::code::{CodeArea, Unplaced};
 use crate::contract::*;
 use crate::features::Features;
 use crate::guest::{Guest, Words, untag};
+use crate::host::translate as host;
 use crate::insn::Insn;
 use crate::lend::{Extent, stretch, translatable};
 use crate::state;
 use crate::tlb::{Tlb, target};
 use crate::versions::Versions;
-use crate::x86::processor::Processor;
-use crate::x86::translate as host;
 use crate::{Flush, Settings, Stats};
 
 pub struct Engine {
@@ -161,8 +160,7 @@ impl<'a> Run<'a> {
 
 impl Engine {
     pub fn new(settings: Settings, limits: Limits) -> io::Result<Self> {
-        // CPUID は、システムコールを絞る前に済ませる
-        Processor::current();
+        host::detect_processor();
         Ok(Self {
             area: CodeArea::new()?,
             blocks: Blocks::new(limits),
@@ -542,15 +540,14 @@ impl Engine {
         state.interrupt_word = run.interrupt_word as u64;
         state.vector_registers = guest.vectors();
         state.counter = icount.wrapping_add(given);
-        state.mxcsr = host::mxcsr(state.fp_control).into();
+        host::set_rounding(state);
         // SAFETY: この番号のブロックは、置いてから捨てていない。ジャンプキャッシュと連結も、捨てるときに同時に空にする。
         // TLB は、このゲストのメモリの物だけを持つ (Tlb::enter)。番地の入る欄は、上で置いた
         let rest = unsafe { self.area.run(self.blocks.get(index).address, given as i64) };
         let (reason, pc, unused) = self.exit();
         // FPSR に書いた後なら、それより前に起きた分は残さない
         if reason != ExitReason::Status {
-            let state = self.area.state();
-            state.fp_status |= host::fp_flags(state.mxcsr);
+            host::collect_float_flags(self.area.state());
         }
         let rest = u64::try_from(rest + unused).ok();
         let ran = rest.and_then(|rest| given.checked_sub(rest));

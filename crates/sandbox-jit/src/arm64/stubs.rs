@@ -1,0 +1,451 @@
+//! 全てのブロックで使う共通コード ([`Stub`]) と、Rust からの出入口、機械語を書いた後の同期。
+//!
+//! go-linux の `internal/translate` の `stubs_unix_arm64.go`、`enter_arm64.s`、`arena_unix_arm64.go` を手本にした
+//! (`LICENSE-go-linux`)。連結、TLB、浮動小数点に使う物はまだない。
+//!
+//! # 機械語の決まり
+//!
+//! | レジスタ | 中身 |
+//! | --- | --- |
+//! | [`STATE`] (X25) | 基準 ([`crate::state::BASE`])。書かない |
+//! | [`BUDGET`] (X26) | 命令数の残り (符号付き)。入るときは 0 以上 |
+//! | [`registers::home`] のレジスタ | 同じ番号のゲストのレジスタ |
+//! | NZCV | ゲストの NZCV |
+//! | [`SCRATCH`] (X16、X17、X24、X27) | 作業用。ブロックの始まりでは不定と見なす |
+//! | X18、X28、X29、SP | 触らない (共通コードは、戻り番地だけを SP から読み書きする) |
+//!
+//! ホストのレジスタにあるゲストの値は、入るときに [`crate::state::State`] から読み、[`Stub::Exit`] で書く。どこで戻っても
+//! [`Stub::Exit`] を通るため、実行ループが見るときの `State` は、いつも正しい。
+//!
+//! ブロックは、[`Stub`] に飛ぶ前に、渡す値を [`ARGUMENT`] に入れる。[`Stub::Exit`] だけは、理由も [`REASON`] に
+//! 入れる。共通コードは、作業用のレジスタを壊すが、フラグは変えない。
+//!
+//! # Rust との出入り
+//!
+//! [`enter`] で入り、[`Stub::Exit`] の RET だけで戻る。
+//!
+//! - 呼び出し規約が保存を求めるレジスタは、[`enter`] が全て守る。V レジスタと FPCR、FPSR には触らない。
+//! - スタックは [`enter`] の 112 バイトだけを使う。
+//! - 機械語から関数は呼ばない。kwemu もタスクの切り替えも、戻った後に Rust から行う。そのため、タスクが中断や
+//!   trap で捨てられるときに、スタックに機械語のフレームが残っていることはない。
+//! - 機械語の中のアクセス違反と例外は、変換器か検証器の不具合で、ゲストの正しい動作では起きない。ワーカーは
+//!   これを trap にせず、プロセスごと終わる (`sandbox-worker` のホスト関数の中と同じ扱い)。
+
+use std::mem::offset_of;
+
+use super::asm::{Assembler, aimed, shifted};
+use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE};
+use super::*;
+use crate::block::{ExitReason, Stub, StubRef, Translation};
+use crate::insn::{
+    Access, AccessOp, AddressMode, BitfieldOp, Data, DataRegisters, Extend, LogicOp, Operand,
+    Shift, SystemRegister, SystemValue,
+};
+use crate::state::{self, JumpEntry};
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests;
+
+const FLAGS: SystemRegister = SystemRegister::Flags;
+
+/// ブロックの間を埋める BRK #0
+pub const FILLER: [u8; 4] = 0xd420_0000_u32.to_le_bytes();
+
+/// 共通コードの機械語。位置によらず、どこに置いても動く
+pub struct Common {
+    pub code: Vec<u8>,
+    /// [`enter`] に渡す入口の位置
+    pub entry: usize,
+    /// [`Stub`] の値の順
+    offsets: [usize; 7],
+}
+
+impl Common {
+    pub fn offset(&self, stub: Stub) -> usize {
+        self.offsets[stub as usize]
+    }
+}
+
+/// 組で読み書きする、[`registers::home`] のレジスタ
+const PAIRS: [(u8, u8); 11] = [
+    (0, 1),
+    (2, 3),
+    (4, 5),
+    (6, 7),
+    (8, 9),
+    (10, 11),
+    (12, 13),
+    (14, 15),
+    (19, 20),
+    (21, 22),
+    // 隣の欄は、ホストのレジスタに置かない X24 なので、1 つずつ読み書きする
+    (23, 30),
+];
+
+impl Assembler {
+    /// ゲストのレジスタを、状態との間で全て移す。
+    fn move_guest(&mut self, op: AccessOp) {
+        for (first, second) in PAIRS {
+            let (first, second) = (Reg::X(first), Reg::X(second));
+            let [at, next] = [first, second].map(|reg| state::register(reg).expect("XZR ではない"));
+            if next == at + 8 {
+                let pair = DataRegisters::GeneralPair(first, second);
+                self.access(op, 3, pair, STATE, at);
+            } else {
+                self.access(op, 3, DataRegisters::General(first), STATE, at);
+                self.access(op, 3, DataRegisters::General(second), STATE, next);
+            }
+        }
+    }
+
+    /// `rn` の `low` ビット目からの `width` ビットを取り出す。
+    fn extract(&mut self, op: BitfieldOp, rd: Reg, rn: Reg, low: u32, width: u32) {
+        self.data(Data::Bitfield {
+            sf: true,
+            op,
+            rd,
+            rn,
+            rotate: low as u8,
+            last: (low + width - 1) as u8,
+        });
+    }
+
+    /// `rt` が 0 でなければ分岐する。
+    fn jump_if_set(&mut self, sf: bool, rt: Reg) -> usize {
+        self.open(Insn::CompareBranch {
+            sf,
+            nonzero: true,
+            rt,
+            offset: 0,
+        })
+    }
+
+    /// `rd` を、`rn` へ分岐したときに届く番地にする。ビット 55 が 0 なら、上位 8 ビットを外す
+    fn untag(&mut self, rd: Reg, rn: Reg) {
+        let other = SCRATCH[3];
+        self.extract(BitfieldOp::Signed, other, rn, 0, 56);
+        self.logic(LogicOp::And, rd, rn, other);
+    }
+}
+
+/// 共通コードを作る。
+pub fn common() -> Common {
+    let mut asm = Assembler::default();
+    let mut offsets = [usize::MAX; 7];
+
+    // 入口。REASON のブロックへ飛ぶ。X30 はゲストのレジスタにも使うため、戻り番地は `enter` の空けた所に置く
+    let entry = asm.position();
+    asm.store(Reg::X(30), Reg::Sp, 0);
+    asm.move_guest(AccessOp::Load);
+    asm.load(ARGUMENT, STATE, state::FLAGS);
+    asm.emit(Insn::WriteSystem {
+        rt: ARGUMENT,
+        register: FLAGS,
+    });
+    asm.set(ARGUMENT, 0);
+    asm.jump_register(REASON);
+
+    let exit = asm.position();
+    offsets[Stub::Exit as usize] = exit;
+    asm.store(REASON, STATE, state::EXIT_REASON);
+    asm.store(ARGUMENT, STATE, state::EXIT_PC);
+    asm.emit(Insn::ReadSystem {
+        rt: REASON,
+        value: SystemValue::Register(FLAGS),
+    });
+    asm.store(REASON, STATE, state::FLAGS);
+    asm.move_guest(AccessOp::Store);
+    asm.load(Reg::X(30), Reg::Sp, 0);
+    asm.ret();
+
+    for (stub, reason) in [
+        (Stub::Budget, ExitReason::Budget),
+        (Stub::LoopInterrupt, ExitReason::LoopInterrupt),
+        (Stub::Miss, ExitReason::Miss),
+        (Stub::Step, ExitReason::Step),
+    ] {
+        offsets[stub as usize] = asm.position();
+        leave(&mut asm, reason, exit);
+    }
+
+    offsets[Stub::Dispatch as usize] = asm.position();
+    dispatch(&mut asm, exit);
+
+    // 連結はまだ作らず (#63)、検証器が断る。届かない
+    offsets[Stub::Unlinked as usize] = asm.position();
+    asm.word(u32::from_le_bytes(FILLER));
+
+    Common {
+        code: asm.finish(),
+        entry,
+        offsets,
+    }
+}
+
+/// `reason` で戻る。
+fn leave(asm: &mut Assembler, reason: ExitReason, exit: usize) {
+    asm.set(REASON, reason as u64);
+    let at = asm.jump();
+    asm.patch(at, exit);
+}
+
+/// [`Stub::Dispatch`]
+fn dispatch(asm: &mut Assembler, exit: usize) {
+    const PAGE_BITS: u32 = 12;
+    let [first, _, tag, other] = SCRATCH;
+    // 1. 割り込み
+    asm.read_interrupt(first);
+    let interrupted = asm.jump_if_set(false, first);
+
+    // 2. tag = タグ (`state::jump_tag`)
+    let lookup = asm.position();
+    asm.extract(BitfieldOp::Unsigned, first, ARGUMENT, 48, 16);
+    let high = asm.jump_if_set(true, first);
+    let epoch_bits = state::EPOCH_ENTRIES.ilog2();
+    asm.extract(BitfieldOp::Unsigned, tag, ARGUMENT, PAGE_BITS, epoch_bits);
+    asm.add_sub(
+        false,
+        tag,
+        tag,
+        Operand::Immediate(state::EPOCHS as u64 / 8),
+    );
+    asm.emit(Insn::Access(Access {
+        op: AccessOp::Load,
+        size: 3,
+        data: DataRegisters::General(tag),
+        address: AddressMode::Indexed {
+            base: STATE,
+            index: tag,
+            extend: Extend {
+                signed: false,
+                size: 3,
+            },
+            amount: 3,
+        },
+        aligned: false,
+    }));
+    asm.logic(LogicOp::Xor, tag, tag, ARGUMENT);
+
+    // first = 項目の番地 (`state::jump_entry`)。組の 1 つ目と 2 つ目を順に見る
+    let entry_bits = state::JUMP_ENTRIES.ilog2();
+    let mut missed = 0;
+    for second in [false, true] {
+        asm.data(Data::Logic {
+            sf: true,
+            op: LogicOp::Xor,
+            invert: false,
+            set_flags: false,
+            rd: first,
+            rn: ARGUMENT,
+            operand: shifted(ARGUMENT, Shift::LogicalRight, entry_bits),
+        });
+        asm.extract(BitfieldOp::Unsigned, first, first, 2, entry_bits);
+        if second {
+            asm.data(Data::Logic {
+                sf: true,
+                op: LogicOp::Xor,
+                invert: false,
+                set_flags: false,
+                rd: first,
+                rn: first,
+                operand: Operand::Immediate(state::JUMP_SECOND_WAY as u64),
+            });
+        }
+        let scale = size_of::<JumpEntry>().ilog2();
+        asm.add_sub(false, first, STATE, shifted(first, Shift::Left, scale));
+        // 近い部分は LDP の距離に、残りは足し算に入れる
+        let near = state::JUMP_CACHE & 0xfff;
+        let far = Operand::Immediate((state::JUMP_CACHE - near) as u64);
+        asm.add_sub(false, first, first, far);
+        const { assert!(offset_of!(JumpEntry, tag) == 0 && offset_of!(JumpEntry, code) == 8) };
+        let entry = DataRegisters::GeneralPair(other, first);
+        asm.access(AccessOp::Load, 3, entry, first, near);
+        asm.logic(LogicOp::Xor, other, other, tag);
+        missed = asm.jump_if_set(true, other);
+        asm.jump_register(first);
+        if !second {
+            asm.patch_here(missed);
+        }
+    }
+
+    // 3. 上位 8 ビットを外す。外した値は 2^48 未満か、これ以上変わらないため、やり直すのは 1 度だけ
+    asm.patch_here(high);
+    asm.untag(first, ARGUMENT);
+    asm.logic(LogicOp::Xor, tag, first, ARGUMENT);
+    asm.copy(ARGUMENT, first);
+    let again = asm.jump_if_set(true, tag);
+    asm.patch(again, lookup);
+
+    asm.patch_here(missed);
+    leave(asm, ExitReason::Lookup, exit);
+
+    asm.patch_here(interrupted);
+    asm.untag(ARGUMENT, ARGUMENT);
+    leave(asm, ExitReason::Interrupt, exit);
+}
+
+/// `pc` へ [`Stub::Dispatch`] で飛ぶだけの、1 命令のブロック。共通コードが動くことを確かめるのに使う。
+/// 他のブロックと同じく検証器を通る
+pub fn jump_to(pc: u64) -> Translation {
+    let mut asm = Assembler::default();
+    asm.add_sub(true, BUDGET, BUDGET, Operand::Immediate(1));
+    let short = asm.jump_if_exhausted();
+    asm.set(ARGUMENT, pc);
+    let dispatch = asm.jump();
+    asm.patch_here(short);
+    let start = asm.code_address(ARGUMENT);
+    asm.patch(start, 0);
+    let budget = asm.jump();
+    let stub = |at, stub| StubRef { at, stub };
+    Translation {
+        code: asm.finish(),
+        insns: 1,
+        stubs: vec![stub(dispatch, Stub::Dispatch), stub(budget, Stub::Budget)],
+        ..Translation::default()
+    }
+}
+
+impl Assembler {
+    /// 命令数の残りが負なら分岐する。
+    pub(super) fn jump_if_exhausted(&mut self) -> usize {
+        self.open(Insn::TestBranch {
+            nonzero: true,
+            rt: BUDGET,
+            bit: 63,
+            offset: 0,
+        })
+    }
+}
+
+/// `code` の `at` の、[`StubRef`] の分岐の飛び先を書く。`offset` は、`at` から共通コードまでの距離。
+/// 範囲の外なら、何もせずに false を返す
+pub fn aim_stub(code: &mut [u8], at: usize, offset: i64) -> bool {
+    let place = code.get_mut(at..).and_then(|rest| rest.first_chunk_mut());
+    // 領域は 128 MiB より小さく、必ず届く
+    place
+        .map(|place| *place = aimed(u32::from_le_bytes(*place), offset).to_le_bytes())
+        .is_some()
+}
+
+/// 機械語に入り、[`Stub::Exit`] で戻るまで動かす。命令数の残りを返す。
+///
+/// 機械語が使う汎用レジスタを全て消すのは、Rust が残した値 (書き込み用の写しの番地など) を機械語に渡さないため。
+/// ゲストのレジスタは入口で読み込むが、CPU が分岐を予測して先にブロックを動かしても、Rust の値をゲストの値として
+/// 使わせない。X17 には、入口の番地だけが残り、入口が消す。X18 と X29 と V レジスタは消さないが、検証器は、どれを
+/// 使う命令も通さない。
+///
+/// # Safety
+///
+/// - `entry` は、実行できる所に置いた [`Common::entry`]、`block` は、同じ領域に置いた正しいブロックであること。
+/// - `base` は、[`crate::state::State`] の基準の番地で、機械語が触る欄と表が全て正しいこと。
+/// - 書いた範囲の [`publish`] と、その後の [`synchronize`] が済んでいること。
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn enter(entry: u64, block: u64, base: u64, budget: i64) -> i64 {
+    std::arch::naked_asm!(
+        // [SP] は、入口が戻り番地を置く所
+        "sub sp, sp, #112",
+        "stp x29, x30, [sp, #16]",
+        "stp x19, x20, [sp, #32]",
+        "stp x21, x22, [sp, #48]",
+        "stp x23, x24, [sp, #64]",
+        "stp x25, x26, [sp, #80]",
+        "stp x27, x28, [sp, #96]",
+        "mov x17, x0",
+        "mov x16, x1",
+        "mov x25, x2",
+        "mov x26, x3",
+        "mov x0, xzr",
+        "mov x1, xzr",
+        "mov x2, xzr",
+        "mov x3, xzr",
+        "mov x4, xzr",
+        "mov x5, xzr",
+        "mov x6, xzr",
+        "mov x7, xzr",
+        "mov x8, xzr",
+        "mov x9, xzr",
+        "mov x10, xzr",
+        "mov x11, xzr",
+        "mov x12, xzr",
+        "mov x13, xzr",
+        "mov x14, xzr",
+        "mov x15, xzr",
+        "mov x19, xzr",
+        "mov x20, xzr",
+        "mov x21, xzr",
+        "mov x22, xzr",
+        "mov x23, xzr",
+        "mov x24, xzr",
+        "mov x27, xzr",
+        "mov x28, xzr",
+        "blr x17",
+        "mov x0, x26",
+        "ldp x27, x28, [sp, #96]",
+        "ldp x25, x26, [sp, #80]",
+        "ldp x23, x24, [sp, #64]",
+        "ldp x21, x22, [sp, #48]",
+        "ldp x19, x20, [sp, #32]",
+        "ldp x29, x30, [sp, #16]",
+        "add sp, sp, #112",
+        "ret",
+    )
+}
+
+/// `writable` に書いた `len` バイトを、別の番地 `executable` からの命令の読み込みに見えるようにする。
+///
+/// aarch64 では、命令キャッシュはデータキャッシュに追従しない。seccomp の後は `membarrier` を使えないため、ユーザー空間の
+/// 命令だけで、Arm ARM (DDI 0487) の "Synchronization and coherency issues between data and instruction accesses" の順に行う。
+///
+/// 1. DC CVAU で、書いた値を、命令とデータのキャッシュが合流する所 (PoU) まで出す。データキャッシュの保守は、同じ物理
+///    メモリのどの番地で行っても、全ての写しに効くため、書いた番地を使う。`CTR_EL0.IDC` が 1 なら要らない
+/// 2. DSB ISH で、1 (か、書き込み自体) の完了を待つ
+/// 3. IC IVAU で、古い命令を捨てる。命令キャッシュが仮想番地で引かれる CPU では、使った番地の写しにしか効かないため、
+///    必ず**実行する**番地を使う。`CTR_EL0.DIC` が 1 なら要らない
+/// 4. DSB ISH で、3 が全ての CPU で終わるのを待つ
+/// 5. 動かすスレッドの ISB ([`synchronize`])
+///
+/// `CTR_EL0` は、カーネルが EL0 からの読み取りを許すか、代わりに答える。CPU ごとに違うときや、CPU の不具合を避けるときは、
+/// 安全な側の値になる。`DC CVAU` と `IC IVAU` も EL0 で使え、どちらの番地も読めるため、フォールトしない。
+///
+/// # Safety
+///
+/// どちらも、`len` バイトを読めること。
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn publish(writable: *const u8, executable: *const u8, len: usize) {
+    use std::arch::asm;
+    let cache: u64;
+    // SAFETY: 読むだけ
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) cache, options(nomem, nostack, preserves_flags)) };
+    let lines = |start: *const u8, log2_words: u64| {
+        let line = 4_usize << (log2_words & 0xf);
+        let start = start as usize;
+        (start & !(line - 1)..start + len).step_by(line)
+    };
+    let (data_is_coherent, instructions_are) = (cache >> 28 & 1 == 1, cache >> 29 & 1 == 1);
+    if !data_is_coherent {
+        for at in lines(writable, cache >> 16) {
+            // SAFETY: 読める行の、値を変えない保守
+            unsafe { asm!("dc cvau, {}", in(reg) at, options(nostack, preserves_flags)) };
+        }
+    }
+    // SAFETY: 待つだけ
+    unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
+    if !instructions_are {
+        for at in lines(executable, cache) {
+            // SAFETY: 読める行の、値を変えない保守
+            unsafe { asm!("ic ivau, {}", in(reg) at, options(nostack, preserves_flags)) };
+        }
+    }
+    // SAFETY: 待つだけ
+    unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
+}
+
+/// [`publish`] の前に、このスレッドの CPU が先に読み込んだ古い命令を捨てる。書いた後、機械語に入る前に、動かすスレッドで呼ぶ。
+///
+/// この後に別の CPU へ移されても、カーネルから戻る例外の復帰が、移った先で ISB と同じ働きをする。
+#[cfg(target_arch = "aarch64")]
+pub fn synchronize() {
+    // SAFETY: 命令を読み込み直すだけ
+    unsafe { std::arch::asm!("isb", options(nostack, preserves_flags)) };
+}

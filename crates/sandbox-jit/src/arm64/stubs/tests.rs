@@ -1,0 +1,464 @@
+//! 共通コードと出入口を、手書きの短いブロックで動かす。
+
+use std::mem::offset_of;
+use std::ptr;
+
+use super::*;
+use crate::code::CodeArea;
+use crate::state::State;
+
+const BUDGET_GIVEN: i64 = 1000;
+
+/// 割り込みのワードを持つ領域
+struct Machine {
+    area: CodeArea,
+    interrupt: Box<u32>,
+}
+
+/// 戻った理由と、`exit_pc`
+type End = (u64, u64);
+
+fn end(reason: ExitReason, pc: u64) -> End {
+    (reason as u64, pc)
+}
+
+impl Machine {
+    fn new() -> Self {
+        let mut machine = Self {
+            area: CodeArea::new().unwrap(),
+            interrupt: Box::new(0),
+        };
+        machine.area.state().interrupt_word = &raw const *machine.interrupt as u64;
+        machine
+    }
+
+    fn place(&mut self, block: Block) -> u64 {
+        // SAFETY: 検証器の代わりに、このファイルで正しく書く
+        unsafe { self.area.place_unverified(0, &block.finish()) }
+            .unwrap()
+            .code
+    }
+
+    fn run(&mut self, code: u64) -> End {
+        // SAFETY: 渡すのは、捨てていないブロックだけ
+        assert_eq!(unsafe { self.area.run(code, BUDGET_GIVEN) }, BUDGET_GIVEN);
+        let state = self.area.state();
+        (state.exit_reason, state.exit_pc)
+    }
+
+    /// `pc` の機械語を、ジャンプキャッシュに入れる。
+    fn cache(&mut self, pc: u64, code: u64, second: bool) {
+        let state = self.area.state();
+        let page = state::epoch_entry(pc >> 12);
+        state.epochs[page] = state::epoch(7);
+        let way = if second { state::JUMP_SECOND_WAY } else { 0 };
+        state.jump_cache[state::jump_entry(pc) ^ way] = JumpEntry {
+            tag: state::jump_tag(pc, state::epoch(7)).unwrap(),
+            code,
+        };
+    }
+
+    fn dispatch(&mut self, pc: u64) -> End {
+        let mut block = Block::default();
+        block.asm.set(ARGUMENT, pc);
+        block.jump(Stub::Dispatch);
+        let code = self.place(block);
+        self.run(code)
+    }
+}
+
+/// 手書きのブロック
+#[derive(Default)]
+struct Block {
+    asm: Assembler,
+    stubs: Vec<StubRef>,
+}
+
+impl Block {
+    fn jump(&mut self, stub: Stub) {
+        let at = self.asm.jump();
+        self.stubs.push(StubRef { at, stub });
+    }
+
+    fn exit(reason: ExitReason, pc: u64) -> Self {
+        let mut block = Self::default();
+        block.leave(reason, pc);
+        block
+    }
+
+    fn leave(&mut self, reason: ExitReason, pc: u64) {
+        self.asm.set(REASON, reason as u64);
+        self.asm.set(ARGUMENT, pc);
+        self.jump(Stub::Exit);
+    }
+
+    fn finish(self) -> Translation {
+        Translation {
+            code: self.asm.finish(),
+            stubs: self.stubs,
+            ..Translation::default()
+        }
+    }
+}
+
+const TARGET: u64 = 0x40_1238;
+/// 飛び先に着いた印
+const ARRIVED: u64 = 0xabcd;
+
+fn arrived() -> End {
+    end(ExitReason::Syscall, ARRIVED)
+}
+
+fn field(guest: u8) -> i32 {
+    state::register(Reg::X(guest)).unwrap()
+}
+
+#[test]
+fn exit_reports_the_reason_and_the_pc() {
+    let mut machine = Machine::new();
+    let pc = 0x7f12_3456_789a_bcde;
+    let code = machine.place(Block::exit(ExitReason::Syscall, pc));
+    assert_eq!(machine.run(code), end(ExitReason::Syscall, pc));
+}
+
+#[test]
+fn the_budget_is_returned() {
+    let mut machine = Machine::new();
+    let mut block = Block::default();
+    let three = Operand::Immediate(3);
+    block.asm.add_sub(true, BUDGET, BUDGET, three);
+    block.leave(ExitReason::Syscall, 0);
+    let code = machine.place(block);
+    for (given, left) in [(10, 7), (1, -2), (i64::MAX, i64::MAX - 3)] {
+        // SAFETY: 置いたばかりのブロック
+        assert_eq!(unsafe { machine.area.run(code, given) }, left);
+    }
+}
+
+#[test]
+fn simple_stubs_pass_on_their_argument() {
+    let mut machine = Machine::new();
+    for (stub, reason) in [
+        (Stub::Budget, ExitReason::Budget),
+        (Stub::LoopInterrupt, ExitReason::LoopInterrupt),
+        (Stub::Miss, ExitReason::Miss),
+        (Stub::Step, ExitReason::Step),
+    ] {
+        let mut block = Block::default();
+        let at = block.asm.code_address(ARGUMENT);
+        block.asm.patch(at, 0);
+        block.jump(stub);
+        let code = machine.place(block);
+        assert_eq!(machine.run(code), end(reason, code), "{stub:?}");
+    }
+}
+
+/// ゲストのレジスタとフラグは、同じ場所に読み込まれ、書いた値が戻る。ホストのレジスタにない物は、触らない。
+#[test]
+fn guest_registers_go_in_and_out() {
+    let mut machine = Machine::new();
+    let guest = |index: usize| 0x1111_0000_0000 + index as u64;
+    let before: [u64; 32] = std::array::from_fn(guest);
+    let one = Operand::Immediate(1);
+    for change in [false, true] {
+        machine.area.state().registers = before;
+        machine.area.state().flags = 0x9000_0000;
+        let mut block = Block::default();
+        // 作業用のレジスタを通して、入ったときのフラグを TPIDR に残す
+        block.asm.emit(Insn::ReadSystem {
+            rt: SCRATCH[2],
+            value: SystemValue::Register(FLAGS),
+        });
+        let tpidr = state::THREAD_POINTER;
+        block.asm.store(SCRATCH[2], STATE, tpidr);
+        if change {
+            for number in 0..31 {
+                let reg = Reg::X(number);
+                if registers::home(reg) {
+                    block.asm.add_sub(false, reg, reg, one);
+                }
+            }
+            block.asm.emit(Insn::WriteSystem {
+                rt: Reg::Zr,
+                register: FLAGS,
+            });
+        }
+        block.leave(ExitReason::Syscall, 0);
+        let code = machine.place(block);
+        machine.run(code);
+        let state = machine.area.state();
+        assert_eq!(state.thread_pointer, 0x9000_0000);
+        assert_eq!(state.flags, if change { 0 } else { 0x9000_0000 });
+        for (index, value) in state.registers.iter().enumerate() {
+            let changed = change && index < 31 && registers::home(Reg::X(index as u8));
+            assert_eq!(*value, guest(index) + u64::from(changed), "X{index}");
+        }
+    }
+}
+
+/// 呼び出し側がどのレジスタに何を残していても、ブロックには渡らない。
+#[test]
+fn the_callers_values_do_not_reach_a_block() {
+    /// 引数の他の汎用レジスタに、同じ値を入れて `enter` を呼ぶ。
+    #[unsafe(naked)]
+    unsafe extern "C" fn dirty(entry: u64, block: u64, base: u64, budget: i64) -> i64 {
+        std::arch::naked_asm!(
+            "sub sp, sp, #96",
+            "stp x29, x30, [sp]",
+            "stp x19, x20, [sp, #16]",
+            "stp x21, x22, [sp, #32]",
+            "stp x23, x24, [sp, #48]",
+            "stp x25, x26, [sp, #64]",
+            "stp x27, x28, [sp, #80]",
+            "mov x4, #0x5ec2",
+            "mov x16, x4", "mov x17, x4", "mov x24, x4", "mov x25, x4",
+            "mov x26, x4", "mov x27, x4", "mov x28, x4",
+            "bl {enter}",
+            "ldp x27, x28, [sp, #80]",
+            "ldp x25, x26, [sp, #64]",
+            "ldp x23, x24, [sp, #48]",
+            "ldp x21, x22, [sp, #32]",
+            "ldp x19, x20, [sp, #16]",
+            "ldp x29, x30, [sp]",
+            "add sp, sp, #96",
+            "ret",
+            enter = sym enter,
+        )
+    }
+    let mut machine = Machine::new();
+    let mut block = Block::default();
+    // X16 はブロックの番地。X25 と X26 は決まった値
+    let seen = [16, 17, 24, 25, 26, 27, 28];
+    for (index, reg) in seen.into_iter().enumerate() {
+        block.asm.store(Reg::X(reg), STATE, 128 + 8 * index as i32);
+    }
+    block.leave(ExitReason::Syscall, 0);
+    let code = machine.place(block);
+    machine.run(code); // 同期も済ませる
+    let entry = machine.area.entry();
+    let base = ptr::from_mut(machine.area.state()) as u64 + state::BASE as u64;
+    // SAFETY: run と同じ引数
+    assert_eq!(
+        unsafe { dirty(entry, code, base, BUDGET_GIVEN) },
+        BUDGET_GIVEN
+    );
+    // 欄は reserved の中
+    let start = (state::BASE + 128 - offset_of!(State, reserved)) / 8;
+    let state = machine.area.state();
+    let expected = [code, 0, 0, base, BUDGET_GIVEN as u64, 0, 0];
+    assert_eq!(state.reserved[start..start + seen.len()], expected);
+    state.reserved.fill(0);
+}
+
+/// ゲストのレジスタは入口が上書きするため、消したことは実行しても見えない。投機実行への備えなので、命令の並びで固定する。
+#[test]
+fn registers_are_cleared_right_before_the_call() {
+    // SAFETY: enter は、これより長い
+    let code = unsafe { std::slice::from_raw_parts((enter as *const u32).add(11), 25) };
+    let cleared = (0..16).chain(19..25).chain(27..29);
+    // MOV Xn, XZR と BLR X17
+    let expected: Vec<_> = cleared
+        .map(|n| 0xaa1f_03e0 | n)
+        .chain([0xd63f_0220])
+        .collect();
+    assert_eq!(code, expected);
+}
+
+/// 機械語が使える全てのレジスタを壊しても、呼び出し側が守られると期待する物は元のまま。
+#[test]
+fn the_callers_registers_are_preserved() {
+    /// 保存されるはずのレジスタに値を入れて `enter` を呼び、変わったビットを集めて返す。
+    #[unsafe(naked)]
+    unsafe extern "C" fn check(entry: u64, block: u64, base: u64, budget: i64) -> u64 {
+        std::arch::naked_asm!(
+            "sub sp, sp, #112",
+            "stp x29, x30, [sp]",
+            "stp x19, x20, [sp, #16]",
+            "stp x21, x22, [sp, #32]",
+            "stp x23, x24, [sp, #48]",
+            "stp x25, x26, [sp, #64]",
+            "stp x27, x28, [sp, #80]",
+            "str d8, [sp, #96]",
+            "str d15, [sp, #104]",
+            "mov x19, #0x101", "mov x20, #0x102", "mov x21, #0x103", "mov x22, #0x104",
+            "mov x23, #0x105", "mov x24, #0x106", "mov x25, #0x107", "mov x26, #0x108",
+            "mov x27, #0x109", "mov x28, #0x10a", "mov x29, #0x10b",
+            "fmov d8, x19", "fmov d15, x20",
+            "bl {enter}",
+            "fmov x1, d8", "fmov x2, d15",
+            "eor x1, x1, #1", "eor x2, x2, #2",
+            "eor x1, x1, #0x100", "eor x2, x2, #0x100",
+            "orr x0, x1, x2",
+            "sub x19, x19, #0x101", "sub x20, x20, #0x102", "sub x21, x21, #0x103",
+            "sub x22, x22, #0x104", "sub x23, x23, #0x105", "sub x24, x24, #0x106",
+            "sub x25, x25, #0x107", "sub x26, x26, #0x108", "sub x27, x27, #0x109",
+            "sub x28, x28, #0x10a", "sub x29, x29, #0x10b",
+            "orr x0, x0, x19", "orr x0, x0, x20", "orr x0, x0, x21", "orr x0, x0, x22",
+            "orr x0, x0, x23", "orr x0, x0, x24", "orr x0, x0, x25", "orr x0, x0, x26",
+            "orr x0, x0, x27", "orr x0, x0, x28", "orr x0, x0, x29",
+            "ldr d15, [sp, #104]",
+            "ldr d8, [sp, #96]",
+            "ldp x27, x28, [sp, #80]",
+            "ldp x25, x26, [sp, #64]",
+            "ldp x23, x24, [sp, #48]",
+            "ldp x21, x22, [sp, #32]",
+            "ldp x19, x20, [sp, #16]",
+            "ldp x29, x30, [sp]",
+            "add sp, sp, #112",
+            "ret",
+            enter = sym enter,
+        )
+    }
+    let mut machine = Machine::new();
+    let mut block = Block::default();
+    let used = (0..31).map(Reg::X).filter(|reg| registers::home(*reg));
+    for reg in used.chain(SCRATCH) {
+        block.asm.set(reg, 0xdead_beef_dead_beef);
+    }
+    block.leave(ExitReason::Syscall, 0);
+    let code = machine.place(block);
+    // SAFETY: 置いたばかりのブロック。同期も済ませる
+    unsafe { machine.area.run(code, 0) };
+    let entry = machine.area.entry();
+    let base = ptr::from_mut(machine.area.state()) as u64 + state::BASE as u64;
+    // SAFETY: run と同じ引数
+    assert_eq!(unsafe { check(entry, code, base, 0) }, 0);
+}
+
+#[test]
+fn dispatch_finds_the_code_in_both_ways() {
+    let mut machine = Machine::new();
+    let target = machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    let missing = end(ExitReason::Lookup, TARGET);
+    assert_eq!(machine.dispatch(TARGET), missing);
+    for second in [false, true] {
+        for pc in [TARGET, 0, (1 << 48) - 4, 0x7fff_1234_5678] {
+            machine.area.state().clear_jump_cache();
+            machine.cache(pc, target, second);
+            assert_eq!(machine.dispatch(pc), arrived(), "{pc:#x} {second}");
+        }
+    }
+    // 同じ場所を使う別の pc
+    machine.cache(TARGET, target, false);
+    let other = TARGET ^ 1 << 40;
+    assert_eq!(state::jump_entry(other), state::jump_entry(TARGET));
+    assert_eq!(machine.dispatch(other), end(ExitReason::Lookup, other));
+    // ページの版が変われば、一致しない
+    let page = state::epoch_entry(TARGET >> 12);
+    for epoch in [0, state::epoch(8)] {
+        machine.area.state().epochs[page] = epoch;
+        assert_eq!(machine.dispatch(TARGET), missing);
+    }
+}
+
+/// どの pc でも、Rust の側の決めた場所を引く。
+#[test]
+fn dispatch_agrees_with_the_layout() {
+    use crate::arm64::translate::tests::Rng;
+    let mut machine = Machine::new();
+    let target = machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    let mut rng = Rng(62);
+    for round in 0..500 {
+        let pc = rng.next() >> 16 >> rng.below(30);
+        machine.cache(pc, target, round % 2 == 0);
+        assert_eq!(machine.dispatch(pc), arrived(), "{pc:#x}");
+    }
+}
+
+#[test]
+fn dispatch_removes_the_top_byte() {
+    let mut machine = Machine::new();
+    let target = machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    machine.cache(TARGET, target, false);
+    let tagged = 0x5a << 56 | TARGET;
+    assert_eq!(machine.dispatch(tagged), arrived());
+    let missing = TARGET + 4;
+    assert_eq!(
+        machine.dispatch(0xff << 56 | missing),
+        end(ExitReason::Lookup, missing)
+    );
+    // (渡す pc, 戻る pc)。引いてはならない番地は、空きや版と混ざる物でも見つからない
+    let cases = [
+        (u64::MAX, u64::MAX),
+        (1 << 48 | TARGET, 1 << 48 | TARGET),
+        (7 << 48 | TARGET, 7 << 48 | TARGET),
+        (0x12 << 56 | 1 << 48, 1 << 48),
+        (0x12 << 56 | 1 << 55, 0x12 << 56 | 1 << 55),
+    ];
+    for (pc, expected) in cases {
+        assert_eq!(machine.dispatch(pc), end(ExitReason::Lookup, expected));
+    }
+    *machine.interrupt = 1;
+    for (pc, expected) in cases.into_iter().chain([(tagged, TARGET)]) {
+        assert_eq!(machine.dispatch(pc), end(ExitReason::Interrupt, expected));
+    }
+}
+
+/// 2^48 以上の pc は、版と混ざってタグが一致しても、引かない。
+#[test]
+fn a_high_pc_does_not_match_another_version() {
+    let mut machine = Machine::new();
+    let target = machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    machine.cache(TARGET, target, false); // 版は 7
+    for version in [6, 8] {
+        let epoch = state::epoch(version);
+        machine.area.state().epochs[state::epoch_entry(TARGET >> 12)] = epoch;
+        let pc = u64::from(7 ^ version) << 48 | TARGET;
+        assert_eq!(state::jump_entry(pc), state::jump_entry(TARGET));
+        assert_eq!(machine.dispatch(pc), end(ExitReason::Lookup, pc));
+    }
+}
+
+#[test]
+fn an_interrupt_comes_before_the_lookup() {
+    let mut machine = Machine::new();
+    let target = machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    machine.cache(TARGET, target, false);
+    for word in [1, 1 << 31] {
+        *machine.interrupt = word;
+        assert_eq!(machine.dispatch(TARGET), end(ExitReason::Interrupt, TARGET));
+    }
+    *machine.interrupt = 0;
+    assert_eq!(machine.dispatch(TARGET), arrived());
+}
+
+/// 共通コードは、ゲストのフラグを変えない。
+#[test]
+fn flags_survive_the_stubs() {
+    let mut machine = Machine::new();
+    let target = machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    machine.cache(TARGET, target, true);
+    for flags in 0..16 {
+        for pc in [TARGET, TARGET + 4, 0x5a << 56 | TARGET, u64::MAX] {
+            machine.area.state().flags = flags << 28;
+            machine.dispatch(pc);
+            assert_eq!(machine.area.state().flags, flags << 28);
+        }
+    }
+}
+
+/// 同じ番地に書き直し、次の実行で新しい方が動く。
+///
+/// 命令キャッシュが追従する CPU では、同期を忘れても正しく動く。同期が要る状態の移り変わりも確かめる。
+#[test]
+fn rewritten_code_runs_at_once() {
+    let mut machine = Machine::new();
+    let mut previous = None;
+    assert!(!machine.area.is_fresh());
+    for round in 0..3000 {
+        machine.area.clear();
+        // 行の境目がずれるように、前に置く物の長さを変える
+        let mut block = Block::default();
+        for _ in 0..round % 40 {
+            block.asm.copy(Reg::X(0), Reg::X(0));
+        }
+        block.leave(ExitReason::Syscall, round);
+        let code = machine.place(block);
+        assert_eq!(*previous.get_or_insert(code), code);
+        assert!(machine.area.is_fresh());
+        for _ in 0..3 {
+            assert_eq!(machine.run(code), end(ExitReason::Syscall, round));
+            assert!(!machine.area.is_fresh());
+        }
+    }
+}

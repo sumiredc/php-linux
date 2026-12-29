@@ -1241,6 +1241,7 @@ fn other_encodings_are_refused() {
         ("c4e27113c1", "vcvtph2ps の、使わないレジスタの欄"),
         ("c4e2f913c1", "vcvtph2ps の W"),
         ("c4e3791dc800", "vcvtps2ph の、決まった丸め"),
+        ("c4e3791dc805", "vcvtps2ph の、要らないビットの付いた丸め"),
         ("48c4e2f1b9c2", "VEX の前の REX"),
         ("66c4e2f1b9c2", "VEX の前の 66"),
         ("c5f358c2", "vaddsd"),

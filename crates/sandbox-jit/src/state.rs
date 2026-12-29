@@ -62,7 +62,7 @@ pub struct State {
     pub exit_reason: u64,
     /// 意味は `exit_reason` による
     pub exit_pc: u64,
-    /// ゲストの NZCV。形式はホストの CPU ごとに変換器が決める (x86_64 では LAHF と SETO の結果)
+    /// ゲストの NZCV。形式はホストの CPU ごとに変換器が決める (x86_64 では LAHF と SETO の結果、aarch64 では NZCV そのまま)
     pub flags: u64,
     /// `kw_regs` の V0 の、ホストの番地。ベクトルレジスタは移さず、`kw_regs` の物を直接使う
     pub vector_registers: u64,

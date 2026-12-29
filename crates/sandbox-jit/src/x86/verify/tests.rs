@@ -408,7 +408,6 @@ fn others(metered: bool) -> Program {
     b.finish()
 }
 
-/// LSE と排他の読み込み。書き込みの照合だけで、読んでから書く
 /// 浮動小数点。XMM と MXCSR
 fn floats(metered: bool) -> Program {
     let mut b = Block::new(5, metered);

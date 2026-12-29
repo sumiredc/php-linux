@@ -18,6 +18,7 @@
 use super::integer::width;
 use super::*;
 use crate::insn::{BinaryOp, Float, Format, IntegerRegister, Place, Reg, Rounding, SignOp};
+use crate::state::State;
 use Gpr::{R9, Rax, Rcx, Rdx, Rsi};
 use Precision::{Double, Single};
 use Xmm::{Xmm0, Xmm1, Xmm2};
@@ -27,8 +28,23 @@ const FLUSH_TO_ZERO: i32 = 1 << 24;
 const ALTERNATIVE_HALF: i32 = 1 << 26;
 const ROUNDING: u32 = 22;
 
+/// CPUID を、システムコールを絞る前に済ませる
+pub fn detect_processor() {
+    Processor::current();
+}
+
+/// 機械語に入る前に、ゲストの丸めを MXCSR に入れる値にする
+pub fn set_rounding(state: &mut State) {
+    state.mxcsr = mxcsr(state.fp_control).into();
+}
+
+/// 機械語から出た後に、起きた例外を FPSR に足す
+pub fn collect_float_flags(state: &mut State) {
+    state.fp_status |= fp_flags(state.mxcsr);
+}
+
 /// ゲストの FPCR の丸めを入れた MXCSR。フラグは空にする
-pub fn mxcsr(fpcr: u64) -> u32 {
+pub(super) fn mxcsr(fpcr: u64) -> u32 {
     let rounding = match fpcr >> ROUNDING & 3 {
         0 => 0, // 一番近い値
         1 => 2, // 上
@@ -39,7 +55,7 @@ pub fn mxcsr(fpcr: u64) -> u32 {
 }
 
 /// MXCSR に残ったフラグの、FPSR での形。非正規化数の印 (DE) は、ARM では FZ が 1 のときだけなので捨てる
-pub fn fp_flags(mxcsr: u64) -> u64 {
+pub(super) fn fp_flags(mxcsr: u64) -> u64 {
     mxcsr & 1 | mxcsr >> 1 & 0x1e
 }
 

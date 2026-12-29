@@ -37,7 +37,7 @@ pub use flags::{pack_flags, unpack_flags};
     not(target_arch = "x86_64"),
     allow(unused_imports, reason = "実行ループだけが使う")
 )]
-pub use float::{fp_flags, mxcsr};
+pub use float::{collect_float_flags, detect_processor, set_rounding};
 
 /// この命令を変換できるか。できなければ、kwemu に任せる。拡張が有効かは、解読のときに決まっている
 pub fn supports(insn: &Insn) -> bool {

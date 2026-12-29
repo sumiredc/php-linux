@@ -169,6 +169,9 @@ pub const FLOATS: &[Form] = &[
     form(0xd53b_4400, 0x0000_0020, &[Rd]),
 ];
 
+/// [`FLOATS`] の中の、倍精度から半精度への FCVT の番号
+pub const DOUBLE_TO_HALF: usize = 9;
+
 /// FPCR と FPSR に書く。[`integer`] と同じ記録の仕方では、続く CHECK の結果が変わるため、1 命令ずつの確認にだけ使う
 const FLOAT_CONTROL: &[Form] = &[form(0xd51b_4400, 0x0000_0020, &[Rt])];
 
