@@ -94,6 +94,7 @@ pub use message::{
 ///
 /// - 2: [`IMAGE_FD`] を足した。版が 1 のワーカーは、これを無視して root の基本シェルで動く
 /// - 3: [`Open`] にセッションの期限を、[`Failure`] に [`Expired`](Failure::Expired) を足した
+/// - 4: [`Open`] に jit を足した
 pub const PROTOCOL_VERSION: u32 = 4;
 
 /// バイト列のフレームの本体の上限。

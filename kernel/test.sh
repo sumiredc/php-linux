@@ -69,6 +69,10 @@ void w2c_kernel_kw_flush_tlb_all(w2c_kernel* instance) {
 void w2c_kernel_kw_flush_tlb_range(w2c_kernel* instance, u64 var_p0, u64 var_p1, u64 var_p2) {
     var_i0 = w2c_kernel_kw_run(instance, var_j0, var_j1);
 END
+  local name
+  for name in run{,} set_pgd{,,} flush_tlb_all{,} flush_tlb_range{,,,,,}; do
+    echo "    w2c_kernel_kw_$name(instance);"
+  done >"$tmp/c/kernel_9.c"
 }
 converted ''
 check '定義を改名する' 成功 'kw_run: kernel_0.c' ./hook.sh "$tmp/c"
@@ -82,6 +86,9 @@ check '引数が違えば失敗' 失敗 'kw_set_pgd の定義が想定と違う'
 converted ''
 cp "$tmp/c/kernel_0.c" "$tmp/c/kernel_1.c"
 check '定義が 2 つあれば失敗' 失敗 'kw_run の定義が想定と違う' ./hook.sh "$tmp/c"
+converted ''
+sed -i '$d' "$tmp/c/kernel_9.c"
+check '呼び出しが減れば失敗' 失敗 'kw_flush_tlb_range の呼び出しの数が想定と違う: 5' ./hook.sh "$tmp/c"
 
 # --- キー ---
 before=$(./build.sh key)

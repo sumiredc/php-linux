@@ -84,15 +84,21 @@ pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
         .spawn(move || terminate(control.run()))
         .expect("スレッドを作れない");
 
-    let open: Open = open.recv().expect("control はプロセスの終了まで残る");
+    // 分解して受け取り、渡し忘れた設定を未使用の警告で見つける
+    let Open {
+        memory_limit_mb: memory_mb,
+        jit,
+        session_timeout_ms: _,
+        idle_timeout_ms: _,
+    } = open.recv().expect("control はプロセスの終了まで残る");
     let reason = match Image::new(image) {
         Ok(image) => {
             let config = Config {
-                memory_mb: open.memory_limit_mb,
+                memory_mb,
                 cmdline: cmdline.to_vec(),
                 initrd: initrd.to_vec(),
                 image: Some(image),
-                jit: open.jit,
+                jit,
             };
             match run_vm(config, handle) {
                 Ok(exit) => describe(exit),
