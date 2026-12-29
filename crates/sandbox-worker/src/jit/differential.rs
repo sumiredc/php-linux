@@ -20,7 +20,10 @@ use crate::vm::{Config, Exit, Halt, Vm};
 #[expect(dead_code, reason = "tests/jit.rs だけが使う物がある")]
 mod random_words;
 
-use random_words::{MemoryWord, Random, Registers, any_word, integer_word, memory_word};
+use random_words::{
+    FLOATS, MemoryWord, Random, Registers, any_float_word, any_word, float_control, float_integer,
+    float_value, integer_word, memory_word,
+};
 
 thread_local! {
     /// このスレッドで次に起動する、JIT を使う VM で動かす物
@@ -529,13 +532,14 @@ fn an_exclusive_loop_runs_only_in_machine_code() {
 /// 有効でない拡張の命令は変換せず、kwemu が違法な命令にする。他の排他アクセスは、機械語で動く。
 #[test]
 fn disabled_extensions_are_illegal() {
-    const WORDS: [u32; 7] = [
+    const WORDS: [u32; 8] = [
         0x9ac3_4c41, // crc32x w1, w2, x3
         0x1ac3_5041, // crc32cb w1, w2, w3
         0xf823_0086, // ldadd x3, x6, [x4]
         0xb823_8086, // swp w3, w6, [x4]
         0xc8a6_7c83, // cas x6, x3, [x4]
         0x4826_7c82, // casp x6, x7, x2, x3, [x4]
+        0x1e7e_0086, // fjcvtzs w6, d4
         0xc85f_7c86, // ldxr x6, [x4]
     ];
     for (options, enabled) in [("", true), (" kw.isa=armv8", false)] {
@@ -554,11 +558,16 @@ fn disabled_extensions_are_illegal() {
                     }
                     all
                 });
-                let runs = ENABLED.get() || index == 6;
+                let runs = ENABLED.get() || index == 7;
                 let kind = lab.word(lab.cpu + EVENT_KIND) as u32;
                 assert_eq!(kind, if runs { KIND_SYSCALL } else { ILLEGAL }, "{word:#x}");
-                // 前の NOP は、いつも変換する
-                let expected = if runs { 9 } else { 3 };
+                // 前の NOP と後の SVC は、いつも変換する。aarch64 では、浮動小数点をまだ変換しない (#64)
+                let float = index == 6 && cfg!(target_arch = "aarch64");
+                let expected = match (runs, float) {
+                    (true, false) => 9,
+                    (true, true) => 6,
+                    (false, _) => 3,
+                };
                 assert_eq!(translated, expected, "{word:#x}");
             }
             lab.finish();
@@ -912,6 +921,224 @@ fn every_translated_form_matches_kwemu() {
 
 /// [`every_translated_form_matches_kwemu`] で、コードを書き直す回数。1 回で約 3,000 の語を試す
 const WORDS: u64 = if cfg!(debug_assertions) { 4 } else { 60 };
+
+/// 浮動小数点の全ての形を、全ての丸めと、NaN、無限大、非正規化数、範囲の端の値で動かす。FPSR のフラグも比べる。
+/// 普通の値では、機械語だけで動く。
+#[test]
+fn every_float_form_matches_kwemu() {
+    check(|lab| {
+        lab.reset();
+        let random = &mut Random(0x57);
+        // 形ごとの、試した数と、kwemu に任せずに済んだ数
+        let mut counts = [(0_u32, 0_u32); FLOATS.len()];
+        for round in 0..float_rounds() {
+            // 1 つだけか、いくつか続けた後の SVC まで
+            let (slot, count) = if round % 4 == 0 { (16, 13) } else { (2, 1) };
+            let mut forms = Vec::new();
+            for page in 0..CODE_PAGES {
+                let words: Vec<_> = (0..1024)
+                    .map(|index| {
+                        if index % slot >= count {
+                            return SVC;
+                        }
+                        // 続けるときは、前への条件分岐と、フラグを使う整数の命令も挟む
+                        if count > 1 && random.below(6) == 0 {
+                            let skip = 2 + random.below((count - index % slot) as u32);
+                            return 0x5400_0000 | skip << 5 | random.below(16); // b.cond
+                        }
+                        if count > 1 && random.below(6) == 0 {
+                            let rd = random.below(31);
+                            return integer_word(random, rd);
+                        }
+                        let (form, word) = any_float_word(random);
+                        if count == 1 {
+                            forms.push(form);
+                        }
+                        word
+                    })
+                    .collect();
+                lab.code(page, 0, &words);
+            }
+            lab.flush();
+            for number in 0..CODE_PAGES * 1024 / slot {
+                let pc = LOW + 4 * slot * number;
+                for budget in [1000, 1000, 1 + u64::from(random.below(slot as u32))] {
+                    let regs = float_registers(random, pc);
+                    let whole = compare_floats(lab, pc, &regs, budget);
+                    if let Some(Some(form)) = forms.get(number as usize).copied()
+                        && budget == 1000
+                    {
+                        counts[form].0 += 1;
+                        counts[form].1 += u32::from(whole);
+                    }
+                }
+            }
+        }
+        let stats = lab.stats();
+        println!("{stats:?}、形ごと {counts:?}");
+        assert_eq!(stats.refused, 0);
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("sse4.1")
+            && is_x86_feature_detected!("avx")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+        {
+            // 特別な値を多く混ぜても、どの形も多くは機械語だけで終わる
+            for (form, (tried, whole)) in counts.iter().enumerate() {
+                // 倍精度から半精度へは、単精度で表せる値しか変換しないため、約 7%
+                let least = if form == random_words::DOUBLE_TO_HALF {
+                    2
+                } else {
+                    25
+                };
+                assert!(
+                    whole * 100 > *tried * least,
+                    "{form}: {tried} 回のうち {whole} 回"
+                );
+            }
+        }
+        lab.finish();
+    });
+}
+
+/// 乱数では当たりにくい、境目の値。
+#[test]
+fn edges_of_floats_match_kwemu() {
+    const NEAREST: u32 = 0;
+    const UP: u32 = 1 << 22;
+    // 語、V1、V2、X1、FPCR
+    const EDGES: [(u32, u64, u64, u64, u32); 4] = [
+        // fmul s0, s1, s2。丸める前は最小の正規化数より小さく、丸めた後は等しい
+        (0x1e22_0820, 0x007f_ffff, 0xbf80_0001, 0, NEAREST),
+        // 同じことが起こる、fcvt s0, d1 と fcvt h0, s1
+        (0x1e62_4020, 0x380f_ffff_f000_0000, 0, 0, UP),
+        (0x1e23_c020, 0x387f_ffef, 0, 0, UP),
+        // scvtf s0, x1。倍精度に丸めてから単精度に丸めると、違う値になる
+        (0x9e22_0020, 0, 0, 0x0200_0002_0000_0001, NEAREST),
+    ];
+    check(|lab| {
+        lab.reset();
+        let random = &mut Random(0x5e);
+        let words: Vec<_> = EDGES.iter().flat_map(|edge| [edge.0, SVC]).collect();
+        lab.code(0, 0, &words);
+        lab.flush();
+        for (number, (_, v1, v2, x1, control)) in (0..).zip(EDGES) {
+            let pc = LOW + 8 * number;
+            let mut regs = random_registers(random, pc);
+            set_register(&mut regs, 1, x1);
+            for (at, value) in [(VECTORS + 16, v1), (VECTORS + 32, v2)] {
+                regs[at as usize..at as usize + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            for (at, value) in [(FPCR, control), (FPSR, 0)] {
+                regs[at as usize..at as usize + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            compare_floats(lab, pc, &regs, 1000);
+        }
+        assert_eq!(lab.stats().refused, 0);
+        lab.finish();
+    });
+}
+
+/// 浮動小数点とベクトルの符号の、レジスタの欄を除く全て。違法な命令と、変換しない命令を取り違えない。
+#[test]
+fn every_float_encoding_matches_kwemu() {
+    // debug では間を空ける
+    const STEP: usize = if cfg!(debug_assertions) { 16 } else { 1 };
+    check(|lab| {
+        lab.reset();
+        let random = &mut Random(0x5f);
+        let words: Vec<u32> = (0..1_u32 << 19)
+            .step_by(STEP)
+            .map(|index| (index >> 15) << 28 | 0x0e00_0000 | (index & 0x7fff) << 10)
+            .collect();
+        for words in words.chunks(CODE_PAGES as usize * 512) {
+            // FCMP などは、下位の 5 ビットも命令の種類になる
+            let words: Vec<_> = words
+                .iter()
+                .map(|word| {
+                    let low = random.next() as u32;
+                    word | low & if random.below(2) == 0 { 0x3ff } else { 0x3f8 }
+                })
+                .collect();
+            for (page, words) in (0..).zip(words.chunks(512)) {
+                let code: Vec<_> = words.iter().flat_map(|word| [*word, SVC]).collect();
+                lab.code(page, 0, &code);
+            }
+            lab.flush();
+            for number in 0..words.len() as u64 {
+                let pc = LOW + 8 * number;
+                compare_floats(lab, pc, &float_registers(random, pc), 1000);
+            }
+        }
+        assert_eq!(lab.stats().refused, 0);
+        lab.finish();
+    });
+}
+
+/// `pc` から、kwemu だけと JIT で動かして比べる。JIT が kwemu を使わなかったかを返す
+fn compare_floats(lab: &Lab, pc: u64, regs: &[u8], budget: u64) -> bool {
+    let left = lab.stats().kwemu;
+    let [expected, actual] = [false, true].map(|jit| {
+        lab.host.memory.write(lab.regs(0), regs).unwrap();
+        lab.put(lab.cpu + ICOUNT, 1000);
+        lab.set_monitor(CLOSED);
+        lab.run(jit, 0, budget)
+    });
+    if expected != actual {
+        let page = lab.page(CODE) + pc - LOW;
+        let words: Vec<_> = (0..16)
+            .map(|index| lab.word(page + 4 * index) as u32)
+            .take_while(|word| *word != SVC)
+            .collect();
+        let regs: Vec<_> = regs
+            .as_chunks()
+            .0
+            .iter()
+            .map(|word| u64::from_le_bytes(*word))
+            .collect();
+        let differ: Vec<_> = (0..expected.regs.len())
+            .filter(|at| expected.regs[*at] != actual.regs[*at])
+            .map(|at| (at, expected.regs[at], actual.regs[at]))
+            .collect();
+        panic!("{words:08x?} {budget} {regs:x?}\n{differ:x?}\n{expected:x?}\n{actual:x?}");
+    }
+    lab.stats().kwemu == left
+}
+
+/// 手元で長く試すときは、環境変数で増やす
+fn float_rounds() -> u64 {
+    let rounds = std::env::var("SANDBOX_JIT_FLOAT_ROUNDS").ok();
+    rounds.map_or(FLOAT_ROUNDS, |rounds| rounds.parse().unwrap())
+}
+
+/// コードを書き直す回数。1 回で約 6,000 の語を試す
+const FLOAT_ROUNDS: u64 = if cfg!(debug_assertions) { 4 } else { 40 };
+
+fn float_registers(random: &mut Random, pc: u64) -> Vec<u8> {
+    let mut regs = random_registers(random, pc);
+    for register in 0..31 {
+        set_register(&mut regs, register, float_integer(random));
+    }
+    // 近い値どうしの計算も試す
+    let common = float_value(random);
+    for register in 0..32 {
+        let low = match random.below(8) {
+            0 => common,
+            1 => common ^ 1 << 63,
+            2 => common.wrapping_add(1),
+            _ => float_value(random),
+        };
+        let at = VECTORS as usize + 16 * register;
+        regs[at..at + 8].copy_from_slice(&low.to_le_bytes());
+        regs[at + 8..at + 16].copy_from_slice(&random.next().to_le_bytes());
+    }
+    let status = random.next() as u32 & 0x0800_009f;
+    let status = if random.below(2) == 0 { 0 } else { status };
+    for (at, value) in [(FPCR, float_control(random)), (FPSR, status)] {
+        regs[at as usize..at as usize + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    regs
+}
 
 /// 計算の端の値と、BR などで届くコードの番地を入れた `kw_regs`
 fn random_registers(random: &mut Random, pc: u64) -> Vec<u8> {

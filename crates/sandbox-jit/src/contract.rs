@@ -26,6 +26,8 @@ pub const REGS_SIZE: u64 = 800;
 pub const REGS_ALIGN: u64 = 16;
 pub const PC: u64 = 256;
 pub const NZCV: u64 = 264;
+pub const FPCR: u64 = 268;
+pub const FPSR: u64 = 272;
 pub const THREAD_POINTER: u64 = 280;
 pub const VECTORS: u64 = 288;
 

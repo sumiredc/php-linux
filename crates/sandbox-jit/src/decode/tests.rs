@@ -662,6 +662,87 @@ fn exclusives_and_atomics() {
     ]);
 }
 
+#[test]
+#[rustfmt::skip]
+fn scalar_floats() {
+    use IntegerRegister::{General, Vector};
+    use Float::*;
+    let expected = [
+        (0x1e6e1003, Constant { rd: 3, value: 1.0_f64.to_bits() }), // fmov d3, #1.0
+        (0x1e781003, Constant { rd: 3, value: (-0.125_f64).to_bits() }), // fmov d3, #-0.125
+        (0x1e27f003, Constant { rd: 3, value: 31.0_f32.to_bits().into() }), // fmov s3, #31.0
+        (0x1e301003, Constant { rd: 3, value: (-2.0_f32).to_bits().into() }), // fmov s3, #-2.0
+        (0x1e604041, Sign { double: true, op: SignOp::Copy, rd: 1, rn: 2 }), // fmov d1, d2
+        (0x1e204041, Sign { double: false, op: SignOp::Copy, rd: 1, rn: 2 }), // fmov s1, s2
+        (0x1e60c041, Sign { double: true, op: SignOp::Absolute, rd: 1, rn: 2 }), // fabs d1, d2
+        (0x1e214041, Sign { double: false, op: SignOp::Negate, rd: 1, rn: 2 }), // fneg s1, s2
+        (0x1e270041, FromGeneral { place: Place::Low32, rd: 1, rn: X(2) }), // fmov s1, w2
+        (0x1e260041, ToGeneral { place: Place::Low32, rd: X(1), rn: 2 }), // fmov w1, s2
+        (0x9e6703e1, FromGeneral { place: Place::Low64, rd: 1, rn: Zr }), // fmov d1, xzr
+        (0x9e660041, ToGeneral { place: Place::Low64, rd: X(1), rn: 2 }), // fmov x1, d2
+        (0x9eaf0041, FromGeneral { place: Place::High64, rd: 1, rn: X(2) }), // fmov v1.d[1], x2
+        (0x9eae0041, ToGeneral { place: Place::High64, rd: X(1), rn: 2 }), // fmov x1, v2.d[1]
+        (0x1e63ac41, Select { double: true, condition: 10, rd: 1, rn: 2, rm: 3 }), // fcsel d1, d2, d3, ge
+        (0x1e23fc41, Select { double: false, condition: 15, rd: 1, rn: 2, rm: 3 }), // fcsel s1, s2, s3, nv
+        (0x1e630841, Binary { double: true, op: BinaryOp::Multiply, rd: 1, rn: 2, rm: 3 }), // fmul d1, d2, d3
+        (0x1e231841, Binary { double: false, op: BinaryOp::Divide, rd: 1, rn: 2, rm: 3 }), // fdiv s1, s2, s3
+        (0x1e632841, Binary { double: true, op: BinaryOp::Add, rd: 1, rn: 2, rm: 3 }), // fadd d1, d2, d3
+        (0x1e233841, Binary { double: false, op: BinaryOp::Subtract, rd: 1, rn: 2, rm: 3 }), // fsub s1, s2, s3
+        (0x1e634841, Binary { double: true, op: BinaryOp::Maximum, rd: 1, rn: 2, rm: 3 }), // fmax d1, d2, d3
+        (0x1e235841, Binary { double: false, op: BinaryOp::Minimum, rd: 1, rn: 2, rm: 3 }), // fmin s1, s2, s3
+        (0x1e636841, Binary { double: true, op: BinaryOp::MaximumNumber, rd: 1, rn: 2, rm: 3 }), // fmaxnm d1, d2, d3
+        (0x1e237841, Binary { double: false, op: BinaryOp::MinimumNumber, rd: 1, rn: 2, rm: 3 }), // fminnm s1, s2, s3
+        (0x1e638841, Binary { double: true, op: BinaryOp::MultiplyNegate, rd: 1, rn: 2, rm: 3 }), // fnmul d1, d2, d3
+        (0x1e61c041, SquareRoot { double: true, rd: 1, rn: 2 }), // fsqrt d1, d2
+        (0x1f431041, MultiplyAdd { double: true, negate_product: false, negate_addend: false, rd: 1, rn: 2, rm: 3, ra: 4 }), // fmadd d1, d2, d3, d4
+        (0x1f039041, MultiplyAdd { double: false, negate_product: true, negate_addend: false, rd: 1, rn: 2, rm: 3, ra: 4 }), // fmsub s1, s2, s3, s4
+        (0x1f631041, MultiplyAdd { double: true, negate_product: true, negate_addend: true, rd: 1, rn: 2, rm: 3, ra: 4 }), // fnmadd d1, d2, d3, d4
+        (0x1f239041, MultiplyAdd { double: false, negate_product: false, negate_addend: true, rd: 1, rn: 2, rm: 3, ra: 4 }), // fnmsub s1, s2, s3, s4
+        (0x1e622020, Compare { double: true, signal: false, rn: 1, rm: Some(2) }), // fcmp d1, d2
+        (0x1e222030, Compare { double: false, signal: true, rn: 1, rm: Some(2) }), // fcmpe s1, s2
+        (0x1e202028, Compare { double: false, signal: false, rn: 1, rm: None }), // fcmp s1, #0.0
+        (0x1e602038, Compare { double: true, signal: true, rn: 1, rm: None }), // fcmpe d1, #0.0
+        (0x1e62b425, CompareIf { double: true, signal: false, condition: 11, otherwise: 5, rn: 1, rm: 2 }), // fccmp d1, d2, #5, lt
+        (0x1e220430, CompareIf { double: false, signal: true, condition: 0, otherwise: 0, rn: 1, rm: 2 }), // fccmpe s1, s2, #0, eq
+        (0x1e22c041, Convert { from: Format::Single, to: Format::Double, rd: 1, rn: 2 }), // fcvt d1, s2
+        (0x1e23c041, Convert { from: Format::Single, to: Format::Half, rd: 1, rn: 2 }), // fcvt h1, s2
+        (0x1e624041, Convert { from: Format::Double, to: Format::Single, rd: 1, rn: 2 }), // fcvt s1, d2
+        (0x1e63c041, Convert { from: Format::Double, to: Format::Half, rd: 1, rn: 2 }), // fcvt h1, d2
+        (0x1ee24041, Convert { from: Format::Half, to: Format::Single, rd: 1, rn: 2 }), // fcvt s1, h2
+        (0x1ee2c041, Convert { from: Format::Half, to: Format::Double, rd: 1, rn: 2 }), // fcvt d1, h2
+        (0x1e644041, Round { double: true, rounding: Rounding::Nearest, exact: false, rd: 1, rn: 2 }), // frintn d1, d2
+        (0x1e24c041, Round { double: false, rounding: Rounding::Up, exact: false, rd: 1, rn: 2 }), // frintp s1, s2
+        (0x1e654041, Round { double: true, rounding: Rounding::Down, exact: false, rd: 1, rn: 2 }), // frintm d1, d2
+        (0x1e25c041, Round { double: false, rounding: Rounding::Zero, exact: false, rd: 1, rn: 2 }), // frintz s1, s2
+        (0x1e664041, Round { double: true, rounding: Rounding::NearestAway, exact: false, rd: 1, rn: 2 }), // frinta d1, d2
+        (0x1e274041, Round { double: false, rounding: Rounding::Current, exact: true, rd: 1, rn: 2 }), // frintx s1, s2
+        (0x1e67c041, Round { double: true, rounding: Rounding::Current, exact: false, rd: 1, rn: 2 }), // frinti d1, d2
+        (0x1e600041, ToInteger { double: true, rounding: Rounding::Nearest, unsigned: false, sf: false, fraction: 0, rd: General(X(1)), rn: 2 }), // fcvtns w1, d2
+        (0x9e290041, ToInteger { double: false, rounding: Rounding::Up, unsigned: true, sf: true, fraction: 0, rd: General(X(1)), rn: 2 }), // fcvtpu x1, s2
+        (0x9e700041, ToInteger { double: true, rounding: Rounding::Down, unsigned: false, sf: true, fraction: 0, rd: General(X(1)), rn: 2 }), // fcvtms x1, d2
+        (0x1e39005f, ToInteger { double: false, rounding: Rounding::Zero, unsigned: true, sf: false, fraction: 0, rd: General(Zr), rn: 2 }), // fcvtzu wzr, s2
+        (0x9e640041, ToInteger { double: true, rounding: Rounding::NearestAway, unsigned: false, sf: true, fraction: 0, rd: General(X(1)), rn: 2 }), // fcvtas x1, d2
+        (0x1e250041, ToInteger { double: false, rounding: Rounding::NearestAway, unsigned: true, sf: false, fraction: 0, rd: General(X(1)), rn: 2 }), // fcvtau w1, s2
+        (0x1e58e441, ToInteger { double: true, rounding: Rounding::Zero, unsigned: false, sf: false, fraction: 7, rd: General(X(1)), rn: 2 }), // fcvtzs w1, d2, #7
+        (0x9e190041, ToInteger { double: false, rounding: Rounding::Zero, unsigned: true, sf: true, fraction: 64, rd: General(X(1)), rn: 2 }), // fcvtzu x1, s2, #64
+        (0x5e61a841, ToInteger { double: true, rounding: Rounding::Nearest, unsigned: false, sf: true, fraction: 0, rd: Vector(1), rn: 2 }), // fcvtns d1, d2
+        (0x7ea1a841, ToInteger { double: false, rounding: Rounding::Up, unsigned: true, sf: false, fraction: 0, rd: Vector(1), rn: 2 }), // fcvtpu s1, s2
+        (0x5e21b841, ToInteger { double: false, rounding: Rounding::Down, unsigned: false, sf: false, fraction: 0, rd: Vector(1), rn: 2 }), // fcvtms s1, s2
+        (0x7ee1b841, ToInteger { double: true, rounding: Rounding::Zero, unsigned: true, sf: true, fraction: 0, rd: Vector(1), rn: 2 }), // fcvtzu d1, d2
+        (0x5e61c841, ToInteger { double: true, rounding: Rounding::NearestAway, unsigned: false, sf: true, fraction: 0, rd: Vector(1), rn: 2 }), // fcvtas d1, d2
+        (0x1e620041, FromInteger { double: true, unsigned: false, sf: false, fraction: 0, rd: 1, rn: General(X(2)) }), // scvtf d1, w2
+        (0x9e230041, FromInteger { double: false, unsigned: true, sf: true, fraction: 0, rd: 1, rn: General(X(2)) }), // ucvtf s1, x2
+        (0x1e028041, FromInteger { double: false, unsigned: false, sf: false, fraction: 32, rd: 1, rn: General(X(2)) }), // scvtf s1, w2, #32
+        (0x9e43fc41, FromInteger { double: true, unsigned: true, sf: true, fraction: 1, rd: 1, rn: General(X(2)) }), // ucvtf d1, x2, #1
+        (0x5e61d841, FromInteger { double: true, unsigned: false, sf: true, fraction: 0, rd: 1, rn: Vector(2) }), // scvtf d1, d2
+        (0x7e21d841, FromInteger { double: false, unsigned: true, sf: false, fraction: 0, rd: 1, rn: Vector(2) }), // ucvtf s1, s2
+        (0x1e7e0041, ToJavaScript { rd: X(1), rn: 2 }), // fjcvtzs w1, d2
+    ];
+    for (word, float) in expected {
+        assert_eq!(decode(word, ALL), Some(Insn::Float(float)), "{word:#010x}");
+    }
+}
+
 /// kwemu が違法とする物と、kwemu に任せる物
 #[test]
 fn everything_else_is_left_to_kwemu() {
@@ -719,7 +800,54 @@ fn everything_else_is_left_to_kwemu() {
         0xd5380601, // mrs x1, id_aa64isar0_el1
         0xd50b7521, // ic ivau, x1
         0xd50b7b21, // dc cvau, x1
-        0x1e622820, // fadd d0, d1, d2
+        // 浮動小数点の、未割り当ての符号
+        0x1ee0a800, // 半精度の演算の欄が 1010
+        0x1ea22820, // 精度の欄が 10
+        0x1e629820, // 演算の欄が 1001
+        0x1e209020, // fmov (即値) の、使われない欄
+        0x1ec00000, // fcvtns w0, h0 の、使われない欄
+        0x1e7f0000, // fjcvtzs の隣
+        0x9e7e0000, // fjcvtzs の sf が 1
+        0x1e62c000, // 倍精度から倍精度への fcvt
+        0x1e224000, // 単精度から単精度への fcvt
+        0x1ee3c000, // 半精度から半精度への fcvt
+        0x1e234000, // fcvt の先の欄が 10
+        0x1e26c000, // frint の丸めの欄が 101
+        0x1e2a0000, // scvtf の丸めの欄
+        0x1e020000, // scvtf w0 の小数部が 32 を超える
+        0x1e580000, // fcvtzs w0 の小数部が 32 を超える
+        0x1e0a8000, // 小数部のある scvtf の丸めの欄
+        0x1e202001, // fcmp の下位の欄
+        0x1e206000, // fcmp の上位の欄
+        0x9e6e0000, // fmov x0, v0.d[1] の精度が違う
+        0x1e660000, // fmov w0, d0
+        0x9e260000, // fmov x0, s0
+        0x9e200800, // fmul の sf が 1
+        0x9f000000, // fmadd の sf が 1
+        0x1f800000, // fmadd の精度の欄が 10
+        0x3e220000, // scvtf の S が 1
+        // 浮動小数点の、後の版の命令
+        0x1ee22820, // fadd h0, h1, h2
+        0x1e284000, // frint32z s0, s0
+        0x1e68c000, // frint32x d0, d0
+        0x1e634000, // bfcvt h0, s0
+        0x5e79d820, // scvtf h0, h1
+        // kwemu は実行するが、任せる物
+        0x1e222008, // fcmp s0, #0.0 の、使われない欄が 0 でない
+        0x5ea1d820, // frecpe s0, s1
+        0x7ee1d820, // frsqrte d0, d1
+        0x5e62fc20, // frecps d0, d1, d2
+        0x5ee2fc20, // frsqrts d0, d1, d2
+        0x5ee1f820, // frecpx d0, d1
+        0x7e616820, // fcvtxn s0, d1
+        0x7e70d820, // faddp d0, v1.2d
+        0x5ee0d820, // fcmeq d0, d1, #0.0
+        0x5f7ce420, // scvtf d0, d1, #4
+        0x5f7cfc20, // fcvtzs d0, d1, #4
+        0x4e61d820, // scvtf v0.2d, v1.2d
+        0x0e222820, // Q が 0 の符号。スカラーの fadd s0, s1, s2 と 1 ビット違う
+        0x0ea28420, // add v0.2s, v1.2s, v2.2s
+        0x0f0c8420, // shrn v0.8b, v1.8h, #4
         0x4ea28420, // add v0.4s, v1.4s, v2.4s
         0x4e284820, // aese v0.16b, v1.16b
         0x4c407020, // ld1 {v0.16b}, [x1]
@@ -736,9 +864,10 @@ fn disabled_features_are_refused() {
         (0xf8e18062, Features::LSE),   // swpal x1, x2, [x3]
         (0x88e1fc62, Features::LSE),   // casal w1, w2, [x3]
         (0x48227cc4, Features::LSE),   // casp x2, x3, x4, x5, [x6]
+        (0x1e7e0041, Features::JSCVT), // fjcvtzs w1, d2
     ] {
         assert_eq!(decode(word, Features::NONE), None, "{word:#010x}");
-        let others = [Features::CRC32, Features::LSE]
+        let others = [Features::CRC32, Features::LSE, Features::JSCVT]
             .into_iter()
             .filter(|other| *other != feature);
         for other in others {
@@ -753,10 +882,19 @@ fn disabled_features_are_refused() {
 #[test]
 fn blocks_end_where_the_next_instruction_may_not_run() {
     let ends = |word| decode(word, ALL).unwrap().ends_block();
-    for word in [0x17ffffff, 0x95ffffff, 0xd61f0020, 0xd65f03c0, 0xd4000001] {
+    for word in [
+        0x17ffffff, 0x95ffffff, 0xd61f0020, 0xd65f03c0, 0xd4000001,
+        0xd51b4401, // msr fpcr, x1
+        0xd51b4421, // msr fpsr, x1
+    ] {
         assert!(ends(word), "{word:#010x}");
     }
-    for word in [0x5400004b, 0xb5800001, 0xb70c0003, 0xd503201f, 0xf9400041] {
+    for word in [
+        0x5400004b, 0xb5800001, 0xb70c0003, 0xd503201f, 0xf9400041,
+        0xd51b4201, // msr nzcv, x1
+        0xd53b4401, // mrs x1, fpcr
+        0x1e622820, // fadd d0, d1, d2
+    ] {
         assert!(!ends(word), "{word:#010x}");
     }
 }

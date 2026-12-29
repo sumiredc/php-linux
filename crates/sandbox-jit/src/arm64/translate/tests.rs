@@ -248,7 +248,9 @@ fn other_instructions_are_left_to_kwemu() {
             Insn::ReadSystem { rt, value },
         ]
     });
-    for insn in others {
+    // fmov d0, x1、fadd d0, d1, d2、fcvtzs x0, d1、fcmp d1, d2
+    let floats = decoded(&[0x9e67_0020, 0x1e62_2820, 0x9e78_0020, 0x1e62_2020]);
+    for insn in others.chain(floats) {
         assert!(!supports(&insn), "{insn:?}");
     }
 }

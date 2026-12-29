@@ -14,6 +14,7 @@ use program::{Block, FIRST_SLOT, Item, LINK_JUMP, PC, Program, at, check, indexe
 use AluOp::{Add, And, Cmp, Sub, Xor};
 use Gpr::*;
 use Width::{W32, W64};
+use Xmm::{Xmm0, Xmm1, Xmm2};
 
 /// 試す数。環境変数 `VERIFY_ROUNDS` を掛けて、手元で重く動かせる
 fn rounds(light: usize) -> usize {
@@ -407,7 +408,73 @@ fn others(metered: bool) -> Program {
     b.finish()
 }
 
-/// LSE と排他の読み込み。書き込みの照合だけで、読んでから書く
+/// 浮動小数点。XMM と MXCSR
+fn floats(metered: bool) -> Program {
+    let mut b = Block::new(5, metered);
+    let add = |b: &mut Block, op, dst, src| {
+        b.emit(Inst::Float {
+            precision: Precision::Double,
+            op,
+            dst,
+            src,
+        });
+    };
+    // fadd d0, d1, d2。FZ と NaN は任せる
+    b.load(R9, at(STATE, state::VECTOR_REGISTERS));
+    b.load(Rax, at(STATE, state::FP_CONTROL));
+    b.emit(Inst::TestImmediate {
+        width: W32,
+        reg: Rax,
+        imm: 1 << 24,
+    });
+    b.step_if(Cond::NotEqual);
+    b.load_xmm(Xmm0, at(R9, 16));
+    b.load_xmm(Xmm1, at(R9, 32));
+    add(&mut b, FloatOp::Add, Xmm0, Xmm1);
+    b.compare_float(Xmm0, Xmm0);
+    b.step_if(Cond::Parity);
+    b.read_xmm(Rax, Xmm0);
+    b.store(at(R9, 0), Rax);
+    b.imm(Rdx, 0);
+    b.store(at(R9, 8), Rdx);
+    b.next(); // scvtf d3, x2。残りの部分も自分で書いた物にする
+    b.load(R9, at(STATE, state::VECTOR_REGISTERS));
+    b.emit(Inst::ClearXmm { reg: Xmm2 });
+    b.emit(Inst::IntegerToFloat {
+        precision: Precision::Double,
+        dst: Xmm2,
+        src: R10,
+    });
+    b.read_xmm(Rax, Xmm2);
+    b.store(at(R9, 48), Rax);
+    b.next(); // fcvtzs x3, d0
+    b.load(R9, at(STATE, state::VECTOR_REGISTERS));
+    b.load_xmm(Xmm0, at(R9, 0));
+    b.emit(Inst::DoubleToInteger {
+        width: W64,
+        dst: Rax,
+        src: Xmm0,
+    });
+    b.mov(R11, Rax);
+    b.store(slot(3), Rax);
+    b.next(); // mrs x4, fpsr
+    b.emit(Inst::StoreControl {
+        mem: at(STATE, state::MXCSR),
+    });
+    b.load_part(Size::B4, Rax, at(STATE, state::MXCSR));
+    b.load(Rcx, at(STATE, state::FP_STATUS));
+    b.alu(W64, AluOp::Or, Rax, Rcx);
+    b.store(slot(4), Rax);
+    b.next(); // msr fpcr, x2
+    b.mov(Rax, R10);
+    b.alu_imm(W32, And, Rax, 0x07c0_0000);
+    b.store(at(STATE, state::FP_CONTROL), Rax);
+    b.imm(ARGUMENT, PC + 20);
+    b.imm(REASON, ExitReason::Control as u64);
+    b.put(Item::Stub(Stub::Exit));
+    b.finish()
+}
+
 fn atomics(metered: bool) -> Program {
     let mut b = Block::new(4, metered);
     let host = indexed(Rdi, R8, 0);
@@ -470,13 +537,14 @@ fn unreachable(metered: bool) -> Program {
 
 fn good() -> Vec<(&'static str, Program)> {
     type Make = fn(bool) -> Program;
-    let makers: [(&str, Make); 9] = [
+    let makers: [(&str, Make); 10] = [
         ("integers", integers),
         ("memory", memory),
         ("vectors", vectors),
         ("branches", branches),
         ("others", others),
         ("atomics", atomics),
+        ("floats", floats),
         ("repeats", repeats),
         ("syscall", syscall),
         ("unreachable", unreachable),
@@ -508,7 +576,7 @@ fn handwritten_blocks_are_accepted_and_run_safely() {
         }
         // 途中で戻る道も通っている
         let expected = match name {
-            "memory" | "vectors" | "atomics" => 3, // 終わり、残りの不足、Site
+            "memory" | "vectors" | "atomics" | "floats" => 3, // 終わり、残りの不足、Site
             "repeats" | "branches" => 3,
             _ => 2,
         };
@@ -1932,7 +2000,16 @@ fn exits_pass_what_the_run_loop_expects() {
         &exit(3, syscall, PC + 8),
         Reason::StubArgument,
     );
-    for reason in [0, 1, 3, 5, 7, 8] {
+    // FPCR か FPSR に書いた後も、ブロックを終える
+    for reason in [ExitReason::Control, ExitReason::Status] {
+        assert_eq!(exit(3, reason as u64, PC + 12).verify(), Ok(()));
+        refused(
+            "次でない pc",
+            &exit(3, reason as u64, PC),
+            Reason::StubArgument,
+        );
+    }
+    for reason in [0, 1, 3, 5, 7, 10] {
         refused("別の理由", &exit(1, reason, PC + 4), Reason::StubArgument);
     }
     for stub in [
@@ -1969,6 +2046,224 @@ fn exits_pass_what_the_run_loop_expects() {
         b.load(Rcx, slot(0));
         b.emit(inst);
         refused(name, &b.finish(), Reason::IndirectBranch);
+    }
+}
+
+/// XMM に残るホストの値と、MXCSR。go-linux の浮動小数点の拒否の例のうち、共通コードを呼ぶ形の物の他を移した。
+/// ここでは、ゲストの MXCSR は入口が置くため、ブロックは呼ばない。
+#[test]
+fn holes_of_the_model_in_floats() {
+    use Reason::{HostValue, ReservedRegister, StateAccess};
+    type Body = fn(&mut Block);
+    const DOUBLE: Precision = Precision::Double;
+    let cases: [(&str, Reason, Body); 26] = [
+        ("書いていない XMM を読む", HostValue, |b| {
+            b.read_xmm(Rax, Xmm2)
+        }),
+        ("書いていない XMM の比較", HostValue, |b| {
+            b.compare_float(Xmm2, Xmm2);
+        }),
+        ("比較の片方", HostValue, |b| {
+            b.compare_float(Xmm0, Xmm2)
+        }),
+        ("計算の元", HostValue, |b| {
+            b.float(FloatOp::Add, Xmm0, Xmm2)
+        }),
+        ("計算の先", HostValue, |b| {
+            b.float(FloatOp::Add, Xmm2, Xmm0)
+        }),
+        ("平方根の先に残る部分", HostValue, |b| {
+            b.float(FloatOp::Sqrt, Xmm2, Xmm0);
+        }),
+        (
+            "整数からの変換の先に残る部分",
+            HostValue,
+            |b| {
+                b.emit(Inst::IntegerToFloat {
+                    precision: DOUBLE,
+                    dst: Xmm2,
+                    src: Rbx,
+                });
+            },
+        ),
+        ("精度の変換の先に残る部分", HostValue, |b| {
+            b.emit(Inst::ConvertFloat {
+                from: DOUBLE,
+                dst: Xmm2,
+                src: Xmm0,
+            });
+        }),
+        ("整数への丸めの先に残る部分", HostValue, |b| {
+            b.emit(Inst::RoundFloat {
+                precision: DOUBLE,
+                to: RoundTo::Zero,
+                inexact: false,
+                dst: Xmm2,
+                src: Xmm0,
+            });
+        }),
+        ("整数への変換の元", HostValue, |b| {
+            b.emit(Inst::DoubleToInteger {
+                width: W64,
+                dst: Rax,
+                src: Xmm2,
+            });
+        }),
+        ("FMA の足す数", HostValue, |b| {
+            b.multiply_add(Xmm2, Xmm0, Xmm1)
+        }),
+        ("FMA の掛ける数", HostValue, |b| {
+            b.multiply_add(Xmm0, Xmm2, Xmm1);
+        }),
+        ("FMA のもう片方", HostValue, |b| {
+            b.multiply_add(Xmm0, Xmm1, Xmm2);
+        }),
+        ("半精度への変換の元", HostValue, |b| {
+            b.emit(Inst::SingleToHalf {
+                dst: Xmm0,
+                src: Xmm2,
+            });
+        }),
+        ("半精度からの変換の元", HostValue, |b| {
+            b.emit(Inst::HalfToSingle {
+                dst: Xmm0,
+                src: Xmm2,
+            });
+        }),
+        ("片方の道だけで書いた XMM", HostValue, |b| {
+            let over = b.label();
+            b.test(W64, Rbx);
+            b.put(Item::JumpIf(Cond::Equal, over));
+            b.emit(Inst::ClearXmm { reg: Xmm2 });
+            b.put(Item::Label(over));
+            b.read_xmm(Rax, Xmm2);
+        }),
+        ("機械語の番地を XMM へ", HostValue, |b| {
+            b.put(Item::CodeAddress(Rcx, 0));
+            b.gpr_to_xmm(Xmm0, Rcx);
+        }),
+        ("状態の番地の変換", HostValue, |b| {
+            b.emit(Inst::IntegerToFloat {
+                precision: DOUBLE,
+                dst: Xmm0,
+                src: STATE,
+            });
+        }),
+        ("ページの番地を XMM へ", HostValue, |b| {
+            b.mov(Rax, Rbx);
+            b.tlb(false, 8);
+            b.gpr_to_xmm(Xmm0, Rdi);
+        }),
+        (
+            "使わないレジスタへの変換",
+            ReservedRegister,
+            |b| {
+                b.emit(Inst::DoubleToInteger {
+                    width: W64,
+                    dst: Rbp,
+                    src: Xmm0,
+                });
+            },
+        ),
+        ("状態の基準への書き込み", ReservedRegister, |b| {
+            b.read_xmm(STATE, Xmm0);
+        }),
+        // MXCSR
+        ("MXCSR を別の欄へ", StateAccess, |b| {
+            b.emit(Inst::StoreControl {
+                mem: at(STATE, state::FP_STATUS),
+            });
+        }),
+        ("MXCSR をベクトルレジスタへ", StateAccess, |b| {
+            b.emit(Inst::StoreControl { mem: at(R9, 0) });
+        }),
+        ("次に入れる MXCSR を書く", StateAccess, |b| {
+            b.store(at(STATE, state::MXCSR), Rbx);
+        }),
+        ("MXCSR の欄の 4 バイトを書く", StateAccess, |b| {
+            b.store_part(Size::B4, at(STATE, state::MXCSR), Rbx);
+        }),
+        ("MXCSR の欄を大きく読む", StateAccess, |b| {
+            b.load(Rax, at(STATE, state::MXCSR));
+        }),
+    ];
+    for (name, reason, body) in cases {
+        let program = block(3, |b| {
+            b.load(R9, at(STATE, state::VECTOR_REGISTERS));
+            b.load_xmm(Xmm0, at(R9, 0));
+            b.load_xmm(Xmm1, at(R9, 16));
+            body(b);
+        });
+        refused(name, &program, reason);
+    }
+}
+
+/// CPU にない命令は、変換器が作っても動かさない。
+#[test]
+fn instructions_the_processor_lacks_are_refused() {
+    type Body = fn(&mut Block);
+    let cases: [(Processor, Body); 4] = [
+        (
+            Processor {
+                sse4_1: false,
+                ..Processor::ALL
+            },
+            |b| {
+                b.emit(Inst::RoundFloat {
+                    precision: Precision::Single,
+                    to: RoundTo::Current,
+                    inexact: true,
+                    dst: Xmm0,
+                    src: Xmm0,
+                });
+            },
+        ),
+        (
+            Processor {
+                fma: false,
+                ..Processor::ALL
+            },
+            |b| b.multiply_add(Xmm0, Xmm0, Xmm0),
+        ),
+        (
+            Processor {
+                f16c: false,
+                ..Processor::ALL
+            },
+            |b| {
+                b.emit(Inst::HalfToSingle {
+                    dst: Xmm0,
+                    src: Xmm0,
+                });
+            },
+        ),
+        (
+            Processor {
+                f16c: false,
+                ..Processor::ALL
+            },
+            |b| {
+                b.emit(Inst::SingleToHalf {
+                    dst: Xmm0,
+                    src: Xmm0,
+                });
+            },
+        ),
+    ];
+    for (processor, body) in cases {
+        let program = block(1, |b| {
+            b.emit(Inst::ClearXmm { reg: Xmm0 });
+            body(b);
+        });
+        let translation = program.translation();
+        assert_eq!(check(&translation), Ok(()));
+        let slots = FIRST_SLOT..FIRST_SLOT + translation.links.len() as u32;
+        let result = verify_for(processor, PC, &translation, false, slots);
+        assert_eq!(
+            result.unwrap_err().reason,
+            Reason::Processor,
+            "{processor:?}"
+        );
     }
 }
 

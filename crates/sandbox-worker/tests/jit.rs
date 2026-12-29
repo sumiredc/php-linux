@@ -76,18 +76,22 @@ mod linked {
         // カーネルが書いた後の動き方は、機械語の割合では決まらない
         Case::new("read"),
         Case {
-            // 有効な拡張か kwemu の版で値が変わる ID レジスタ 3 つと、FPCR と FPSR の読み書き 14 個
-            kwemu_per_round: || common_kwemu(4, 3 + 14),
+            // 有効な拡張か kwemu の版で値が変わる ID レジスタ 3 つと、aarch64 では、FPCR と FPSR の読み書き 14 個
+            kwemu_per_round: || common_kwemu(4, if TRANSLATES_FLOATS { 3 } else { 3 + 14 }),
             ..Case::new("system")
         },
         Case {
             kwemu_per_round: || common_kwemu(8, 0),
             ..Case::new("atomic")
         },
-        Case::new("float"),
+        Case {
+            // ベクトルの演算、FZ が 1 の 1 周分、NaN と範囲の外の値
+            kwemu_per_round: || float_kwemu(128),
+            ..Case::new("float")
+        },
         Case {
             // 読み書きの他の、ベクトルの命令
-            kwemu_per_round: || common_kwemu(2, 55),
+            kwemu_per_round: || common_kwemu(2, if TRANSLATES_FLOATS { 42 } else { 55 }),
             ..Case::new("vector")
         },
         Case {
@@ -96,14 +100,40 @@ mod linked {
             kwemu_per_round: || common_kwemu(24, 2),
             ..Case::new("random-integer")
         },
+        Case {
+            source: |_| random::float(16),
+            // NaN、範囲の外の値、FZ
+            kwemu_per_round: || float_kwemu(45),
+            ..Case::new("random-float")
+        },
     ];
 
     /// ケースの `others` 個の他に kwemu で動く、どのケースにも共通の命令の数。
     ///
-    /// 周の始めと終わりと、`checks` 個の CHECK のそれぞれで、FPCR と FPSR を読み書きする
+    /// 周の始めと終わりと、`checks` 個の CHECK のそれぞれで、FPCR と FPSR を読み書きする。aarch64 では、まだ変換しない
     fn common_kwemu(checks: u64, others: u64) -> Option<u64> {
-        Some(2 + 2 * checks + others)
+        let common = if TRANSLATES_FLOATS { 0 } else { 2 + 2 * checks };
+        Some(common + others)
     }
+
+    /// 浮動小数点を全て変換できるホストだけで確かめるケースの、kwemu で動いてよい命令の数
+    fn float_kwemu(insns: u64) -> Option<u64> {
+        translates_floats().then_some(insns)
+    }
+
+    /// 浮動小数点の、どの命令も変換するホストか。x86_64 でも、CPU か OS が対応しなければ、一部を kwemu に任せる
+    fn translates_floats() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return is_x86_feature_detected!("sse4.1")
+            && is_x86_feature_detected!("avx")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c");
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    /// FPCR と FPSR の読み書きと、FMOV などを変換するホストか (#64)
+    const TRANSLATES_FLOATS: bool = cfg!(target_arch = "x86_64");
 
     impl Case {
         const fn new(name: &'static str) -> Self {
@@ -155,7 +185,8 @@ mod linked {
         Program::new(
             "浮動小数点",
             "awk 'BEGIN { for (i = 1; i < 500; i++) x += sin(i) / i; print x, exp(1) }'",
-        ),
+        )
+        .percent(|| translates_floats().then_some(98)),
         Program::new("sha256sum", "head -c 400000 /dev/zero | sha256sum").percent(|| Some(99)),
         Program::new(
             "ハッシュ",

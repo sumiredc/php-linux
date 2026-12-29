@@ -257,9 +257,9 @@ fn the_callers_values_do_not_reach_a_block() {
 /// [`PINS`] は入口が上書きするため、消したことは実行しても見えない。投機実行への備えなので、命令の並びで固定する。
 #[test]
 fn registers_are_cleared_right_before_the_call() {
-    // PUSH が 5 つ (9 バイト) と MOV が 4 つ (12 バイト) の後
+    // PUSH が 6 つ (10 バイト)、MXCSR の保存と読み込み (4 + 4 バイト) と、MOV が 4 つ (12 バイト) の後
     // SAFETY: enter は、これより長い
-    let code = unsafe { std::slice::from_raw_parts((enter as *const u8).add(21), 28) };
+    let code = unsafe { std::slice::from_raw_parts((enter as *const u8).add(30), 28) };
     let expected: [&[u8]; 11] = [
         &[0x31, 0xdb],       // XOR EBX, EBX
         &[0x31, 0xc9],       // ECX
@@ -274,6 +274,77 @@ fn registers_are_cleared_right_before_the_call() {
         &[0xff, 0xd2],       // CALL RDX
     ];
     assert_eq!(code, expected.concat());
+}
+
+/// どの理由で戻っても、呼び出し側の MXCSR は元のままで、機械語が動く間の値は状態に残る。
+#[test]
+fn the_callers_mxcsr_is_restored() {
+    use Xmm::{Xmm0, Xmm1};
+    use std::arch::asm;
+    fn mxcsr() -> u32 {
+        let mut value = 0_u32;
+        // SAFETY: 4 バイトを書くだけ
+        unsafe { asm!("stmxcsr [{}]", in(reg) &raw mut value, options(nostack)) };
+        value
+    }
+    let set = |value: u32| {
+        // SAFETY: 例外は全て止めたまま。Rust の計算をする前に元に戻す
+        unsafe { asm!("ldmxcsr [{}]", in(reg) &raw const value, options(nostack)) };
+    };
+    // 1 ÷ 3 を上に丸め、不正確の印を立ててから、`stub` へ進む
+    let third = |stub: Stub| {
+        let mut block = Block::default();
+        for (dst, value) in [(Xmm0, 1.0_f64), (Xmm1, 3.0)] {
+            block.asm.set(Gpr::Rdx, value.to_bits());
+            let width = Width::W64;
+            let src = Gpr::Rdx;
+            block.asm.emit(Inst::GprToXmm { width, dst, src });
+        }
+        block.asm.emit(Inst::Float {
+            precision: Precision::Double,
+            op: FloatOp::Div,
+            dst: Xmm0,
+            src: Xmm1,
+        });
+        block.asm.emit(Inst::XmmToGpr {
+            width: Width::W64,
+            dst: Gpr::Rdx,
+            src: Xmm0,
+        });
+        let result = field(state::register(Reg::X(9)).unwrap());
+        block.asm.store(result, Gpr::Rdx);
+        block.asm.set(REASON, ExitReason::Syscall as u64);
+        block.asm.set(ARGUMENT, TARGET);
+        block.jump(stub);
+        block
+    };
+    const UP: u32 = 0x5f80;
+    const INEXACT: u32 = 1 << 5;
+    let before = mxcsr();
+    let mut machine = Machine::new();
+    for stub in [
+        Stub::Exit,
+        Stub::Dispatch,
+        Stub::Budget,
+        Stub::LoopInterrupt,
+        Stub::Miss,
+        Stub::Step,
+    ] {
+        let code = machine.place(third(stub));
+        // 呼び出し側の値も、既定の物とは限らない
+        for callers in [state::MXCSR_DEFAULT, 0x7f80 | 1] {
+            machine.area.state().mxcsr = UP.into();
+            set(callers);
+            machine.run(code);
+            let after = mxcsr();
+            set(before);
+            assert_eq!(after, callers, "{stub:?}");
+            let state = machine.area.state();
+            assert_eq!(state.mxcsr, u64::from(UP | INEXACT), "{stub:?}");
+            // 一番近い値は 0x3fd5555555555555
+            assert_eq!(state.registers[9], 0x3fd5_5555_5555_5556, "{stub:?}");
+        }
+    }
 }
 
 /// 機械語が全ての作業用のレジスタを壊しても、呼び出し側が守られると期待する物は元のまま。

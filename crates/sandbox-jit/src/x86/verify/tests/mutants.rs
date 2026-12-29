@@ -127,6 +127,7 @@ fn alter_inst(inst: &mut Inst, rng: &mut Rng) {
             Gpr::R15,
         ])
     };
+    let xmm = |rng: &mut Rng| rng.pick(&[Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2]);
     let number = rng.pick(&[0, 1, -1, 2, 4, 5, 8, 16, 63, 64, 1023, 4095, 4096, i32::MAX]);
     match inst {
         Inst::Move { width, dst, src }
@@ -171,6 +172,47 @@ fn alter_inst(inst: &mut Inst, rng: &mut Rng) {
                 *b = *a;
             }
         },
+        Inst::Float { dst, src, .. }
+        | Inst::ConvertFloat { dst, src, .. }
+        | Inst::RoundFloat { dst, src, .. }
+        | Inst::HalfToSingle { dst, src }
+        | Inst::SingleToHalf { dst, src }
+        | Inst::CompareFloat { a: dst, b: src, .. } => {
+            *(if rng.below(2) == 0 { dst } else { src }) = xmm(rng);
+        }
+        Inst::MultiplyAdd { dst, a, b, .. } => {
+            *(match rng.below(3) {
+                0 => dst,
+                1 => a,
+                _ => b,
+            }) = xmm(rng);
+        }
+        Inst::ClearXmm { reg } => *reg = xmm(rng),
+        Inst::GprToXmm {
+            dst: x, src: other, ..
+        }
+        | Inst::IntegerToFloat {
+            dst: x, src: other, ..
+        }
+        | Inst::XmmToGpr {
+            src: x, dst: other, ..
+        }
+        | Inst::DoubleToInteger {
+            src: x, dst: other, ..
+        } => {
+            if rng.below(2) == 0 {
+                *x = xmm(rng);
+            } else {
+                *other = reg(rng);
+            }
+        }
+        Inst::StoreControl { mem } => {
+            if rng.below(2) == 0 {
+                mem.base = reg(rng);
+            } else {
+                mem.displacement = mem.displacement.wrapping_add(number);
+            }
+        }
         Inst::MoveImmediate { dst, value } => match rng.below(2) {
             0 => *dst = reg(rng),
             _ => *value = number as u64,

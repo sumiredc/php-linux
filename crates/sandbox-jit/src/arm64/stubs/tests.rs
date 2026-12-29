@@ -1,12 +1,13 @@
 //! 共通コードと出入口を、手書きの短いブロックで動かす。
 
 use std::io::{self, Write};
+use std::mem::offset_of;
 use std::ptr;
 
 use super::*;
 use crate::block::LinkRef;
 use crate::code::{CodeArea, LINKS};
-use crate::state::{EPOCH_ENTRIES, LINKED_ENTRIES};
+use crate::state::{EPOCH_ENTRIES, LINKED_ENTRIES, State};
 
 const BUDGET_GIVEN: i64 = 1000;
 
@@ -255,7 +256,7 @@ fn the_callers_values_do_not_reach_a_block() {
         BUDGET_GIVEN
     );
     // 欄は reserved の中
-    let start = (128 - state::COUNTER as usize) / 8 - 1;
+    let start = (state::BASE + 128 - offset_of!(State, reserved)) / 8;
     let state = machine.area.state();
     let expected = [code, 0, 0, base, BUDGET_GIVEN as u64, 0, 0];
     assert_eq!(state.reserved[start..start + seen.len()], expected);
@@ -557,7 +558,8 @@ fn rewritten_code_runs_at_once() {
     unsafe { std::arch::asm!("mrs {}, ctr_el0", out(reg) cache) };
     // CI の CPU が、どちらの同期を省けるかを、いつも記録に残す
     let (idc, dic) = (cache >> 28 & 1, cache >> 29 & 1);
-    writeln!(io::stderr(), "CTR_EL0 {cache:#x}: IDC {idc}、DIC {dic}").unwrap();
+    let line = format!("CTR_EL0 {cache:#x}: IDC {idc}、DIC {dic}\n");
+    io::stderr().write_all(line.as_bytes()).unwrap();
     let mut machine = Machine::new();
     let mut previous = None;
     assert!(!machine.area.is_fresh());

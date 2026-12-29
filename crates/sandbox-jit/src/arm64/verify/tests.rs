@@ -1174,7 +1174,7 @@ fn other_words_are_refused() {
         (0xd53b_d040, Reason::Undecodable),      // mrs x0, tpidr_el0
         (0xd51b_d040, Reason::Undecodable),      // msr tpidr_el0, x0
         (0xd53b_4400, Reason::Undecodable),      // mrs x0, fpcr
-        (0xd51b_4400, Reason::Undecodable),      // msr fpcr, x0
+        (0xd51b_4400, Reason::Barrier),          // msr fpcr, x0
         (0x9000_0011, Reason::Undecodable),      // adrp x17, .
         (0x1000_0000, Reason::Undecodable),      // adr x0, .
         (0x1000_0011 | 1 << 29, Reason::Target), // adr x17, .+1
@@ -1183,6 +1183,10 @@ fn other_words_are_refused() {
         (0x9400_0001, Reason::Barrier),          // bl .+4
         (0xd65f_03c0, Reason::Barrier),          // ret
         (0x1e62_2820, Reason::Undecodable),      // fadd d0, d1, d2
+        (0x9e66_0020, Reason::Undecodable),      // fmov x0, d1
+        (0x9e67_0020, Reason::Undecodable),      // fmov d0, x1
+        (0x9e78_0020, Reason::Undecodable),      // fcvtzs x0, d1
+        (0x1e62_2020, Reason::Undecodable),      // fcmp d1, d2
         (0x4ea1_1c20, Reason::Undecodable),      // mov v0.16b, v1.16b
         (0x3dc0_0320, Reason::Access),           // ldr q0, [x25]
         (0xf840_8721, Reason::Access),           // ldr x1, [x25], #8
@@ -1196,6 +1200,13 @@ fn other_words_are_refused() {
     let mut edit = base.clone();
     edit.words[at] = 0x9ac3_4c20; // crc32x w0, w1, x3
     assert_eq!(edit.check().is_ok(), extensions() != Features::NONE);
+    // FPCR と FPSR に書く命令も、止めてあっても通さない
+    for word in [0xd51b_4400, 0xd51b_4420] {
+        base.refused(&format!("{word:#x}"), Reason::Undecodable, |e| {
+            e.words[2] = word;
+            e.words[3..5].copy_from_slice(&SPECULATION_BARRIER);
+        });
+    }
     // BL は、止めてあっても通さない
     let jump = base.stub(Stub::Budget);
     base.refused("BL", Reason::Undecodable, |e| {

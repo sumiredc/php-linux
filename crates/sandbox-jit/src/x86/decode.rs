@@ -65,7 +65,20 @@ impl Decoded {
             | Inst::ComplementCarry
             | Inst::FlagsToAh
             | Inst::AhToFlags
-            | Inst::AddAl { .. } => Flow::Next,
+            | Inst::AddAl { .. }
+            | Inst::GprToXmm { .. }
+            | Inst::XmmToGpr { .. }
+            | Inst::ClearXmm { .. }
+            | Inst::Float { .. }
+            | Inst::MultiplyAdd { .. }
+            | Inst::CompareFloat { .. }
+            | Inst::ConvertFloat { .. }
+            | Inst::RoundFloat { .. }
+            | Inst::DoubleToInteger { .. }
+            | Inst::IntegerToFloat { .. }
+            | Inst::HalfToSingle { .. }
+            | Inst::SingleToHalf { .. }
+            | Inst::StoreControl { .. } => Flow::Next,
         }
     }
 
@@ -130,24 +143,24 @@ const ALU: [AluOp; 8] = [
     AluOp::Cmp,
 ];
 
-/// 命令の下位 4 ビットの順。間の 2 つは PF を使う
-const CONDITIONS: [Option<Cond>; 16] = [
-    Some(Cond::Overflow),
-    Some(Cond::NotOverflow),
-    Some(Cond::Below),
-    Some(Cond::AboveOrEqual),
-    Some(Cond::Equal),
-    Some(Cond::NotEqual),
-    Some(Cond::BelowOrEqual),
-    Some(Cond::Above),
-    Some(Cond::Sign),
-    Some(Cond::NotSign),
-    None,
-    None,
-    Some(Cond::Less),
-    Some(Cond::GreaterOrEqual),
-    Some(Cond::LessOrEqual),
-    Some(Cond::Greater),
+/// 命令の下位 4 ビットの順
+const CONDITIONS: [Cond; 16] = [
+    Cond::Overflow,
+    Cond::NotOverflow,
+    Cond::Below,
+    Cond::AboveOrEqual,
+    Cond::Equal,
+    Cond::NotEqual,
+    Cond::BelowOrEqual,
+    Cond::Above,
+    Cond::Sign,
+    Cond::NotSign,
+    Cond::Parity,
+    Cond::NotParity,
+    Cond::Less,
+    Cond::GreaterOrEqual,
+    Cond::LessOrEqual,
+    Cond::Greater,
 ];
 
 const REX_W: u8 = 8;
@@ -186,11 +199,30 @@ impl ModRm {
         }
     }
 
+    /// rm の欄の番号を XMM と読む。REX.B は、呼ぶ側が先に拒否する
+    fn xmm(&self) -> Option<Xmm> {
+        match self.register()? {
+            Gpr::Rax => Some(Xmm::Xmm0),
+            Gpr::Rcx => Some(Xmm::Xmm1),
+            Gpr::Rdx => Some(Xmm::Xmm2),
+            _ => None,
+        }
+    }
+
     fn memory(&self) -> Option<Mem> {
         match self.rm {
             Rm::Mem(mem) => Some(mem),
             Rm::Reg(_) | Rm::Code(_) => None,
         }
+    }
+}
+
+fn xmm_register(number: u8) -> Option<Xmm> {
+    match number {
+        0 => Some(Xmm::Xmm0),
+        1 => Some(Xmm::Xmm1),
+        2 => Some(Xmm::Xmm2),
+        _ => None,
     }
 }
 
@@ -208,16 +240,23 @@ fn shift_op(digit: u8) -> Option<ShiftOp> {
 impl Decoder<'_> {
     fn instruction(&mut self) -> Option<Inst> {
         let mut opcode = self.byte()?;
-        let half = opcode == 0x66;
-        if half {
+        if opcode == 0xc4 {
+            return self.vex();
+        }
+        let prefix = [0x66, 0xf2, 0xf3].contains(&opcode).then_some(opcode);
+        if prefix.is_some() {
             opcode = self.byte()?;
         }
         if opcode & 0xf0 == 0x40 {
             self.rex = Some(opcode & 0xf);
             opcode = self.byte()?;
         }
-        if half {
-            return self.store_half(opcode);
+        if let Some(prefix) = prefix {
+            return match opcode {
+                0x0f => self.scalar(prefix),
+                _ if prefix == 0x66 => self.store_half(opcode),
+                _ => None,
+            };
         }
         if opcode == 0x0f {
             let opcode = self.byte()?;
@@ -444,7 +483,7 @@ impl Decoder<'_> {
             Width::W32 => Extend::Sign32,
             Width::W64 => Extend::Sign64,
         };
-        let cond = || CONDITIONS[usize::from(opcode & 0xf)];
+        let cond = CONDITIONS[usize::from(opcode & 0xf)];
         Some(match opcode {
             0xb6 | 0xb7 => {
                 self.narrow()?;
@@ -497,7 +536,7 @@ impl Decoder<'_> {
                 let modrm = self.modrm()?;
                 Inst::MoveIf {
                     width,
-                    cond: cond()?,
+                    cond,
                     dst: modrm.reg,
                     src: modrm.register()?,
                 }
@@ -510,17 +549,192 @@ impl Decoder<'_> {
                     return None;
                 }
                 self.byte_register = Some(dst);
-                Inst::SetIf { cond: cond()?, dst }
+                Inst::SetIf { cond, dst }
             }
             0x80..=0x8f => {
                 self.rex_within(0)?;
                 Inst::JumpIf {
-                    cond: cond()?,
+                    cond,
                     relative: self.imm32()?,
+                }
+            }
+            0x2e | 0x2f => self.compare_float(Precision::Single, opcode)?,
+            0x57 => {
+                self.narrow()?;
+                let (reg, same) = self.xmm_pair()?;
+                (reg == same).then_some(Inst::ClearXmm { reg })?
+            }
+            0xae => {
+                self.narrow()?;
+                let modrm = self.modrm()?;
+                if modrm.digit? != 3 {
+                    return None;
+                }
+                Inst::StoreControl {
+                    mem: modrm.memory()?,
                 }
             }
             _ => return None,
         })
+    }
+
+    fn compare_float(&mut self, precision: Precision, opcode: u8) -> Option<Inst> {
+        self.narrow()?;
+        let (a, b) = self.xmm_pair()?;
+        Some(Inst::CompareFloat {
+            precision,
+            signal: opcode == 0x2f,
+            a,
+            b,
+        })
+    }
+
+    /// 66、F2、F3 と 0x0f に続く命令。どれも XMM を使う
+    fn scalar(&mut self, prefix: u8) -> Option<Inst> {
+        let width = self.width();
+        let opcode = self.byte()?;
+        if prefix == 0x66 {
+            return match opcode {
+                0x6e | 0x7e => {
+                    let modrm = self.modrm()?;
+                    let (reg, other) = (xmm_register(modrm.digit?)?, modrm.register()?);
+                    Some(if opcode == 0x6e {
+                        Inst::GprToXmm {
+                            width,
+                            dst: reg,
+                            src: other,
+                        }
+                    } else {
+                        Inst::XmmToGpr {
+                            width,
+                            dst: other,
+                            src: reg,
+                        }
+                    })
+                }
+                0x2e | 0x2f => self.compare_float(Precision::Double, opcode),
+                0x3a => self.round_float(),
+                _ => None,
+            };
+        }
+        let precision = if prefix == 0xf2 {
+            Precision::Double
+        } else {
+            Precision::Single
+        };
+        let op = match opcode {
+            0x2a => {
+                self.wide()?;
+                let modrm = self.modrm()?;
+                return Some(Inst::IntegerToFloat {
+                    precision,
+                    dst: xmm_register(modrm.digit?)?,
+                    src: modrm.register()?,
+                });
+            }
+            0x2c if precision == Precision::Double => {
+                self.rex_within(REX_W | REX_R)?;
+                let modrm = self.modrm()?;
+                return Some(Inst::DoubleToInteger {
+                    width,
+                    dst: modrm.reg,
+                    src: modrm.xmm()?,
+                });
+            }
+            0x5a => {
+                self.narrow()?;
+                let (dst, src) = self.xmm_pair()?;
+                return Some(Inst::ConvertFloat {
+                    from: precision,
+                    dst,
+                    src,
+                });
+            }
+            0x51 => FloatOp::Sqrt,
+            0x58 => FloatOp::Add,
+            0x59 => FloatOp::Mul,
+            0x5c => FloatOp::Sub,
+            0x5e => FloatOp::Div,
+            _ => return None,
+        };
+        self.narrow()?;
+        let (dst, src) = self.xmm_pair()?;
+        Some(Inst::Float {
+            precision,
+            op,
+            dst,
+            src,
+        })
+    }
+
+    fn round_float(&mut self) -> Option<Inst> {
+        self.narrow()?;
+        let precision = match self.byte()? {
+            0x0a => Precision::Single,
+            0x0b => Precision::Double,
+            _ => return None,
+        };
+        let (dst, src) = self.xmm_pair()?;
+        let mode = self.byte()?;
+        let to = match mode & !8 {
+            0 => RoundTo::Nearest,
+            1 => RoundTo::Down,
+            2 => RoundTo::Up,
+            3 => RoundTo::Zero,
+            4 => RoundTo::Current,
+            _ => return None,
+        };
+        Some(Inst::RoundFloat {
+            precision,
+            to,
+            inexact: mode & 8 == 0,
+            dst,
+            src,
+        })
+    }
+
+    /// 3 バイトの VEX に続く命令。拡張のビット (反転して入る) と L は使わない
+    fn vex(&mut self) -> Option<Inst> {
+        let [map, rest] = self.take()?;
+        let wide = rest & 0x80 != 0;
+        let second = !(rest >> 3) & 0xf;
+        if map & 0xe0 != 0xe0 || rest & 7 != 1 {
+            return None;
+        }
+        let opcode = self.byte()?;
+        match (map & 0x1f, opcode) {
+            (2, 0xb9 | 0xbb | 0xbd | 0xbf) => {
+                let (dst, b) = self.xmm_pair()?;
+                Some(Inst::MultiplyAdd {
+                    precision: if wide {
+                        Precision::Double
+                    } else {
+                        Precision::Single
+                    },
+                    negate_product: opcode & 4 != 0,
+                    negate_addend: opcode & 2 != 0,
+                    dst,
+                    a: xmm_register(second)?,
+                    b,
+                })
+            }
+            (2, 0x13) if !wide && second == 0 => {
+                let (dst, src) = self.xmm_pair()?;
+                Some(Inst::HalfToSingle { dst, src })
+            }
+            (3, 0x1d) if !wide && second == 0 => {
+                let (src, dst) = self.xmm_pair()?;
+                (self.byte()? == 4).then_some(Inst::SingleToHalf { dst, src })
+            }
+            _ => None,
+        }
+    }
+
+    /// ModRM の reg と rm の欄が、どちらも XMM
+    fn xmm_pair(&mut self) -> Option<(Xmm, Xmm)> {
+        self.rex_within(REX_W)?;
+        let modrm = self.modrm()?;
+        Some((xmm_register(modrm.digit?)?, modrm.xmm()?))
     }
 
     /// 広げながら読む命令。元はメモリかレジスタ

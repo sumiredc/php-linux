@@ -9,6 +9,8 @@ impl Features {
     pub const CRC32: Self = Self(1 << 4);
     /// CAS、SWP、LDADD など
     pub const LSE: Self = Self(1 << 5);
+    /// FJCVTZS
+    pub const JSCVT: Self = Self(1 << 8);
 
     /// `kw_set_isa` などの値から作る。
     pub const fn from_bits(bits: u64) -> Self {

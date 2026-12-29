@@ -7,7 +7,7 @@
 //!
 //! 作業用のレジスタは RAX (番地)、RCX、RDX、RSI、RDI (ページ)、R8 (ページの中の位置)、R9 (V0 の番地)。
 //!
-//! ベクトルレジスタの値も、汎用レジスタで運ぶ。XMM を使わないので、検証器は XMM の中身を追わなくてよい。
+//! ベクトルレジスタの値も、汎用レジスタで運ぶ。XMM は、計算する命令 (`float.rs`) だけで使う。
 
 use super::*;
 use crate::insn::{Access, AccessOp, AddressMode, DataRegisters};
@@ -106,7 +106,7 @@ impl Builder {
     ) {
         let site = self.check(address, bytes, write);
         if let Some(jump) = misaligned {
-            self.cold.push_back(Cold::Misaligned { jump, site });
+            self.cold.push_back(Cold::Step { jump, site });
         }
     }
 

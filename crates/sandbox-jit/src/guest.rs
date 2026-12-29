@@ -187,14 +187,15 @@ impl Guest {
         self.write(self.regs + offset, value.to_le_bytes());
     }
 
-    pub(crate) fn nzcv(&self) -> u32 {
-        self.read(self.regs + NZCV)
+    /// `kw_regs` の 4 バイトの欄 (NZCV、FPCR、FPSR)
+    pub(crate) fn regs_half(&self, offset: u64) -> u32 {
+        self.read(self.regs + offset)
             .map(u32::from_le_bytes)
             .expect("範囲を確かめてある")
     }
 
-    pub(crate) fn set_nzcv(&self, value: u32) {
-        self.write(self.regs + NZCV, value.to_le_bytes());
+    pub(crate) fn set_regs_half(&self, offset: u64, value: u32) {
+        self.write(self.regs + offset, value.to_le_bytes());
     }
 
     pub(crate) fn monitor_size(&self) -> u32 {
