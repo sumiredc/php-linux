@@ -103,7 +103,8 @@ final class FpmTest extends TestCase
             $sh = fn(string $script) => $session->exec(['sh', '-c', $script], timeoutMs: 60_000)->stdout;
             $sh("echo >/tmp/{$me}; sleep {$me} &");
             $meet('ready');
-            $seen = $sh('ls /work; cd /tmp; ls -d [0-9]*; ps | grep -o "sleep [0-9]*$"');
+            // どの VM にも、ワーカーが残した sleep 1 がある
+            $seen = $sh('ls /work; cd /tmp; ls -d [0-9]*; ps | grep -o "sleep [0-9][0-9][0-9]*$"');
             $meet('seen');
             echo json_encode([getmypid(), trim(file_get_contents('/proc/thread-self/children')), $seen]);
             PHP;
@@ -124,7 +125,7 @@ final class FpmTest extends TestCase
             // 閉じずに終わる
             $response = self::request(<<<'PHP'
                 $session = PhpLinux\Sandbox::open();
-                $script = 'ls -A /work; ls /tmp; ps | grep "sleep [0-9]*$"; echo >/work/f; echo >/tmp/f; sleep 1000 &';
+                $script = 'ls -A /work; ls /tmp; ps | grep "sleep [0-9][0-9][0-9]*$"; echo >/work/f; echo >/tmp/f; sleep 1000 &';
                 echo getmypid(), ' ', $session->exec(['sh', '-c', $script], timeoutMs: 60_000)->stdout;
                 PHP);
             self::assertMatchesRegularExpression('/^\d+ $/', $response);
