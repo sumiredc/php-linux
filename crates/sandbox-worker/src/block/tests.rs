@@ -204,7 +204,7 @@ fn one_read_only_disk_is_reported() {
     assert_eq!(data(&host, 100, 16), expected);
     assert_eq!(info(&host, 1, 100), ENODEV);
     assert_eq!(info(&host, u32::MAX, 100), ENODEV);
-    for address in [MEMORY - 15, MEMORY, u64::MAX] {
+    for address in [MEMORY - 15, MEMORY, 1 << 32, u64::MAX] {
         assert_eq!(info(&host, 0, address), EFAULT);
     }
     // SAFETY: host は生きている
@@ -326,7 +326,9 @@ fn malformed_requests_write_nothing() {
         refuse(EFAULT, &|r| r.segments[1].0 = address);
     }
 
-    for address in [MEMORY - 31, MEMORY, u64::MAX - 31, u64::MAX] {
+    // 上位を捨てると、直前の正しい要求を指す位置も含める
+    assert_eq!(good().submit(&host), 0);
+    for address in [MEMORY - 31, MEMORY, 1 << 32, u64::MAX - 31, u64::MAX] {
         assert_eq!(submit(&host, address), EFAULT);
     }
     // ヘッダーは読めるが、セグメントの並びがメモリからはみ出す

@@ -705,6 +705,16 @@ fn invalid_packets_are_errors() {
         assert_eq!(guest.host.vsock_send(bad, PAYLOAD_AT, 8), EFAULT);
         assert_eq!(guest.host.vsock_send(HEADER_AT, bad, 8), EFAULT);
     }
+    // 上位を捨てると、正しい位置になる
+    let high = 1 << 32;
+    assert_eq!(
+        guest.host.vsock_send(high + HEADER_AT, PAYLOAD_AT, 8),
+        EFAULT
+    );
+    assert_eq!(
+        guest.host.vsock_send(HEADER_AT, high + PAYLOAD_AT, 8),
+        EFAULT
+    );
     for len in [0, 7, 9, MAX_PAYLOAD + 1, u32::MAX] {
         assert_eq!(guest.host.vsock_send(HEADER_AT, PAYLOAD_AT, len), EINVAL);
     }
@@ -728,7 +738,7 @@ fn invalid_packets_are_errors() {
 
     // 受け取り側。何もなければ 0、範囲外なら捨てる
     assert_eq!(guest.host.vsock_recv(PACKET_AT, 100), 0);
-    for bad in [size - 7, u64::MAX] {
+    for bad in [size - 7, high + PACKET_AT, u64::MAX] {
         (&stream).write_all(b"x").unwrap();
         assert_eq!(guest.host.vsock_recv(bad, 100), EFAULT);
     }

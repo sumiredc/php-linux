@@ -293,6 +293,34 @@ fn replies_that_do_not_fit_the_request_kill_the_worker() {
     }
 }
 
+/// 応答を待っていない間に届いたフレームも、見逃さずに止める。
+#[test]
+fn unexpected_frames_kill_the_worker_without_waiting() {
+    let open = |script: &str| {
+        let install = perl(&format!(
+            "sysread($s, my $open, 36); put($greet . $done); {script} sleep 60;"
+        ));
+        install.load().open(&json!({})).ok().unwrap()
+    };
+    let extra = r#"put("\x84\1\0\0\0x");"#;
+
+    // 次の要求を送る前
+    let session = open(extra);
+    thread::sleep(Duration::from_millis(300));
+    let outcome = within(0, || session.exec(&command(&["a"]), b""));
+    outcome.assert_dead("session_closed", "順序");
+    assert_eq!(children(), Vec::<i32>::new());
+
+    // 終了を伝えた後、残りの stdin を送っている間。結果は返し、VM だけを破棄する
+    let exited = r#"sysread($s, my $exec, 10); put("\x82\x0a\0\0\0{\"code\":3}");"#;
+    let session = open(&format!("{exited} {extra}"));
+    let input = vec![0; 4 << 20];
+    let outcome = within(0, || session.exec(&command(&["a"]), &input));
+    assert_eq!(outcome.status(), "exited");
+    assert_eq!(outcome.meta["session_alive"], false);
+    assert_eq!(children(), Vec::<i32>::new());
+}
+
 #[test]
 fn messages_from_the_worker_are_bounded() {
     const MAX: usize = 64 * 1024;
