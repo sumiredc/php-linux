@@ -52,11 +52,42 @@ check '中身が一致する' 成功 '' test "$(cat "$tmp/a")" = xy
 check 'セクションがない' 失敗 'ちょうど 1 つ必要' ./assets.py section "$tmp/one.wasm" b "$tmp/b"
 check 'セクションが重複' 失敗 'ちょうど 1 つ必要' ./assets.py section "$tmp/two.wasm" a "$tmp/b"
 
+# --- 差し替える関数の改名 ---
+converted() { # 定義の行を変える sed の式
+  rm -rf "$tmp/c"
+  mkdir "$tmp/c"
+  cat >"$tmp/c/kernel-impl.h" <<'END'
+u32 w2c_kernel_kw_run(w2c_kernel*, u64, u64);
+void w2c_kernel_kw_set_pgd(w2c_kernel*, u64);
+void w2c_kernel_kw_flush_tlb_all(w2c_kernel*);
+void w2c_kernel_kw_flush_tlb_range(w2c_kernel*, u64, u64, u64);
+END
+  sed "$1" >"$tmp/c/kernel_0.c" <<'END'
+u32 w2c_kernel_kw_run(w2c_kernel* instance, u64 var_p0, u64 var_p1) {
+void w2c_kernel_kw_set_pgd(w2c_kernel* instance, u64 var_p0) {
+void w2c_kernel_kw_flush_tlb_all(w2c_kernel* instance) {
+void w2c_kernel_kw_flush_tlb_range(w2c_kernel* instance, u64 var_p0, u64 var_p1, u64 var_p2) {
+    var_i0 = w2c_kernel_kw_run(instance, var_j0, var_j1);
+END
+}
+converted ''
+check '定義を改名する' 成功 'kw_run: kernel_0.c' ./hook.sh "$tmp/c"
+check '呼び出しは元の名前のまま' 成功 '' test "$(grep -c '^[a-z].* kwemu_kw_' "$tmp/c/kernel_0.c") $(grep -c w2c_kernel_kw_ "$tmp/c/kernel_0.c")" = '4 1'
+check '宣言は両方とも残る' 成功 '' test "$(grep -c kwemu_kw_ "$tmp/c/kernel-impl.h") $(grep -c w2c_kernel_kw_ "$tmp/c/kernel-impl.h")" = '4 4'
+check '改名済みなら失敗' 失敗 'kw_run の定義が想定と違う' ./hook.sh "$tmp/c"
+converted '/kw_flush_tlb_all/d'
+check '定義がなければ失敗' 失敗 'kw_flush_tlb_all の定義が想定と違う' ./hook.sh "$tmp/c"
+converted 's/kw_set_pgd(.*/kw_set_pgd(w2c_kernel* instance) {/'
+check '引数が違えば失敗' 失敗 'kw_set_pgd の定義が想定と違う' ./hook.sh "$tmp/c"
+converted ''
+cp "$tmp/c/kernel_0.c" "$tmp/c/kernel_1.c"
+check '定義が 2 つあれば失敗' 失敗 'kw_run の定義が想定と違う' ./hook.sh "$tmp/c"
+
 # --- キー ---
 before=$(./build.sh key)
 echo '# 変更' >>README.md
 check '文書だけならキーは同じ' 成功 '' test "$(./build.sh key)" = "$before"
-for file in pins.toml Dockerfile compile.sh assets.py include/wasm-rt.h; do
+for file in pins.toml Dockerfile compile.sh hook.sh assets.py include/wasm-rt.h; do
   before=$(./build.sh key)
   echo >>"$file"
   check "$file でキーが変わる" 成功 '' test "$(./build.sh key)" != "$before"

@@ -16,7 +16,7 @@ use common::{
 use serde_json::{Value, json};
 
 /// 版の挨拶と、`Open` への応答
-const GREET: &str = r"printf 'phpl\003\000\000\000' >&3";
+const GREET: &str = r"printf 'phpl\004\000\000\000' >&3";
 const DONE: &str = r"printf '\201\000\000\000\000' >&3";
 /// 切断されるまで動き続ける
 const STAY: &str = "exec cat <&3 >/dev/null";
@@ -199,10 +199,10 @@ fn a_broken_image_registry_is_an_engine_error() {
 
 #[test]
 fn an_incompatible_worker_is_an_engine_error() {
-    let version_4 = format!(r"printf 'phpl\004\000\000\000' >&3; {STAY}");
-    engine_error(&version_4, "版が違う (.so は 3、ワーカーは 4)");
+    let version_5 = format!(r"printf 'phpl\005\000\000\000' >&3; {STAY}");
+    engine_error(&version_5, "版が違う (.so は 4、ワーカーは 5)");
     // 版の違いに気付いて、先に終わる
-    engine_error(r"printf 'phpl\004\000\000\000' >&3; exit 2", "ワーカーは 4");
+    engine_error(r"printf 'phpl\005\000\000\000' >&3; exit 2", "ワーカーは 5");
     let other = format!("echo 'HTTP/1.1 200 OK' >&3; {STAY}");
     engine_error(&other, "このプロトコルを話していない");
 }
@@ -358,7 +358,7 @@ fn a_worker_that_stops_reading_does_not_cause_a_busy_loop() {
         sysread($socket, my $head, 13);
         sysread($socket, my $request, unpack('V', substr($head, 9)));
         shutdown($socket, 0) or die;
-        syswrite($socket, "phpl\3\0\0\0\x81\0\0\0\0");
+        syswrite($socket, "phpl\4\0\0\0\x81\0\0\0\0");
         sleep 1;
         syswrite($socket, "\x82\x0a\0\0\0{\"code\":0}");
         sleep 30;
@@ -562,7 +562,7 @@ fn perl(script: &str) -> Install {
             while (length $data) { my $n = syswrite($s, $data) or exit; substr($data, 0, $n) = ''; }
         }
         sub nap { select(undef, undef, undef, 0.001) }
-        my $greet = "phpl\3\0\0\0";
+        my $greet = "phpl\4\0\0\0";
         my $done = "\x81\0\0\0\0";
         # 挨拶と Open を読み、答える
         sub opened {

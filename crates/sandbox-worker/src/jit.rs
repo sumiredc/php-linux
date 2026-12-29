@@ -1,0 +1,404 @@
+//! カーネルが kwemu (ゲスト CPU の模倣) を呼ぶ 4 つの関数を差し替えて、JIT につなぐ (PRD §5.4)。
+//!
+//! 変換後の C の定義は `kernel/hook.sh` が `kwemu_*` に改名し、呼び出しは元の名前のまま、ここへ届く。
+//! JIT を使わない VM でも通り、元の関数をそのまま呼ぶ。
+//!
+//! 排他モニタ (LDXR と STXR) には触らない。固定した版では、カーネルが例外からの復帰として
+//! `kw_run` の前に解除していて、ここで足すと、kwemu だけのときと結果が変わりうる。
+
+use std::cell::Cell;
+
+use sandbox_jit::Flush;
+
+use crate::host::call_c;
+use crate::memory::Memory;
+use crate::vm::{Event, Host, RawKernel};
+use crate::{Trap, host_functions};
+
+unsafe extern "C" {
+    fn w2c_kernel_kw_abi_version(kernel: *mut RawKernel) -> u32;
+    fn kwemu_kw_run(kernel: *mut RawKernel, cpu: u64, regs: u64) -> u32;
+    // 次の 2 つは、変換前の最適化で cpu の引数が消えている
+    fn kwemu_kw_set_pgd(kernel: *mut RawKernel, pgd: u64);
+    fn kwemu_kw_flush_tlb_all(kernel: *mut RawKernel);
+    fn kwemu_kw_flush_tlb_range(kernel: *mut RawKernel, cpu: u64, start: u64, end: u64);
+}
+
+/// JIT を使う VM の状態
+#[derive(Default)]
+pub(crate) struct Jit {
+    jit: sandbox_jit::Jit,
+    /// カーネルが最後に `kw_set_pgd` に渡した値
+    pgd: Cell<Option<u64>>,
+    /// [`Contract`] の照合が済んだ
+    checked: Cell<bool>,
+}
+
+/// 差し替えた関数を、JIT を使う VM が通った回数
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JitCalls {
+    pub run: u64,
+    pub set_pgd: u64,
+    pub flush_all: u64,
+    pub flush_range: u64,
+}
+
+/// kwemu の版を確かめる。カーネルを起動する前に呼ぶ。
+///
+/// # Safety
+///
+/// `kernel` は、instantiate の済んだ物であること。
+pub(crate) unsafe fn check_version(kernel: *mut RawKernel) -> Result<(), &'static str> {
+    // SAFETY: 呼び出し側の条件による
+    match unsafe { w2c_kernel_kw_abi_version(kernel) } {
+        contract::ABI_VERSION => Ok(()),
+        _ => Err("KW_ABI_VERSION が想定と違う"),
+    }
+}
+
+/// `kw_emu.h` (ABI 7) のうち、照合に使う値。構造体の中の位置は、バイト単位
+mod contract {
+    pub(super) const ABI_VERSION: u32 = 7;
+
+    pub(super) const CPU_SIZE: u64 = 9 << 20;
+    pub(super) const CPU_ALIGN: u64 = 8;
+    pub(super) const PHYS_BASE: u64 = 0;
+    pub(super) const PGD: u64 = 8;
+    pub(super) const IRQ_PENDING: u64 = 16;
+    pub(super) const BUDGET: u64 = 24;
+    pub(super) const ICOUNT: u64 = 32;
+    pub(super) const EVENT_KIND: u64 = 40;
+    pub(super) const EVENT_ACCESS: u64 = 44;
+    pub(super) const EVENT_ADDRESS: u64 = 48;
+
+    pub(super) const REGS_SIZE: u64 = 800;
+    pub(super) const REGS_ALIGN: u64 = 16;
+    pub(super) const PC: u64 = 256;
+
+    pub(super) const KIND_FAULT: u32 = 2;
+    pub(super) const KIND_LAST: u32 = 6;
+    pub(super) const ACCESS_EXEC: u32 = 2;
+}
+
+/// `kw_run` の前後で、`struct kw_cpu` と `struct kw_regs` の配置が想定どおりかを確かめる。
+///
+/// 配置は変換後の C に定数として埋め込まれていて、直接は読めない。別の方法で分かる値と比べる。
+struct Contract<'a> {
+    memory: &'a Memory,
+    cpu: u64,
+    regs: u64,
+    budget: u64,
+    icount: u64,
+}
+
+impl<'a> Contract<'a> {
+    fn before(
+        memory: &'a Memory,
+        irq_word: Option<u64>,
+        pgd: Option<u64>,
+        cpu: u64,
+        regs: u64,
+    ) -> Result<Self, &'static str> {
+        use contract::*;
+        let fits = |address: u64, size, align| {
+            address.is_multiple_of(align) && memory.check(address, size).is_ok()
+        };
+        if !fits(cpu, CPU_SIZE, CPU_ALIGN) || !fits(regs, REGS_SIZE, REGS_ALIGN) {
+            return Err("kw_cpu か kw_regs の場所が不正");
+        }
+        let mut contract = Self {
+            memory,
+            cpu,
+            regs,
+            budget: 0,
+            icount: 0,
+        };
+        if irq_word.is_none() || Some(contract.word(cpu + IRQ_PENDING)) != irq_word {
+            return Err("kw_cpu の irq_pending が想定と違う");
+        }
+        let root = contract.word(cpu + PGD);
+        let table = contract.word(cpu + PHYS_BASE).checked_add(root);
+        if pgd != Some(root) || !table.is_some_and(|table| fits(table, 4096, 4096)) {
+            return Err("kw_cpu の phys_base か pgd が想定と違う");
+        }
+        contract.budget = contract.word(cpu + BUDGET);
+        contract.icount = contract.word(cpu + ICOUNT);
+        Ok(contract)
+    }
+
+    /// `kind` は `kw_run` の戻り値。命令が 1 つも進まず、まだ確かめ切れていなければ false を返す。
+    fn after(&self, kind: u32) -> Result<bool, &'static str> {
+        use contract::*;
+        let half = |offset| self.memory.read_u32(self.cpu + offset).unwrap();
+        if kind > KIND_LAST || half(EVENT_KIND) != kind {
+            return Err("kw_cpu の ev が想定と違う");
+        }
+        // 命令を読めなかったときの ev.addr は、pc と同じページを指す
+        if kind == KIND_FAULT && half(EVENT_ACCESS) == ACCESS_EXEC {
+            let page = |address| self.word(address) >> 12;
+            if page(self.cpu + EVENT_ADDRESS) != page(self.regs + PC) {
+                return Err("kw_cpu の ev か kw_regs の pc が想定と違う");
+            }
+        }
+        let used = self.budget.wrapping_sub(self.word(self.cpu + BUDGET));
+        let retired = self.word(self.cpu + ICOUNT).wrapping_sub(self.icount);
+        if used != retired || used > self.budget {
+            return Err("kw_cpu の budget か icount が想定と違う");
+        }
+        Ok(retired > 0)
+    }
+
+    /// 範囲は `before` で確かめてある。
+    fn word(&self, address: u64) -> u64 {
+        u64::from_le_bytes(self.memory.read_array(address, 0).unwrap())
+    }
+}
+
+/// 契約が違うまま JIT を使うと、ゲストの状態を壊す。VM を止める。
+fn violated(host: &Host, text: &'static str) -> Trap {
+    host.suspend(Event::Violation(text)); // 二度と再開されない
+    Trap::Unreachable
+}
+
+/// # Safety
+///
+/// カーネルから呼ばれた関数に渡された `kernel` であること。
+unsafe fn host<'a>(kernel: *mut RawKernel) -> &'a Host {
+    // SAFETY: instantiate で渡した Host で、カーネルより長く生きている
+    unsafe { &*(*kernel).unkernel.cast::<Host>() }
+}
+
+// どれも、元の関数を呼ぶ間は、ロックと借用を持たない (call_c の条件)
+
+host_functions! {
+    fn w2c_kernel_kw_run(kernel: *mut RawKernel, cpu: u64, regs: u64) -> u32 {
+        // SAFETY: カーネルが渡した引数を、そのまま使う
+        let (host, kwemu) = unsafe {
+            (host(kernel), || call_c(|| kwemu_kw_run(kernel, cpu, regs)))
+        };
+        let Some(Jit { jit, pgd, checked }) = &host.jit else {
+            return Ok(kwemu());
+        };
+        host.handle.count_jit(|calls| &calls.run);
+        if checked.get() {
+            return Ok(jit.run(kwemu));
+        }
+        let contract = Contract::before(&host.memory, host.irq_word(), pgd.get(), cpu, regs)
+            .map_err(|text| violated(host, text))?;
+        let kind = jit.run(kwemu);
+        checked.set(contract.after(kind).map_err(|text| violated(host, text))?);
+        Ok(kind)
+    }
+
+    fn w2c_kernel_kw_set_pgd(kernel: *mut RawKernel, pgd: u64) {
+        // SAFETY: カーネルが渡した引数を、そのまま使う
+        let host = unsafe {
+            call_c(|| kwemu_kw_set_pgd(kernel, pgd));
+            host(kernel)
+        };
+        if let Some(jit) = &host.jit {
+            host.handle.count_jit(|calls| &calls.set_pgd);
+            jit.pgd.set(Some(pgd));
+            jit.jit.flush(Flush::AddressSpace(pgd));
+        }
+        Ok(())
+    }
+
+    fn w2c_kernel_kw_flush_tlb_all(kernel: *mut RawKernel) {
+        // SAFETY: カーネルが渡した引数を、そのまま使う
+        let host = unsafe {
+            call_c(|| kwemu_kw_flush_tlb_all(kernel));
+            host(kernel)
+        };
+        if let Some(jit) = &host.jit {
+            host.handle.count_jit(|calls| &calls.flush_all);
+            jit.jit.flush(Flush::All);
+        }
+        Ok(())
+    }
+
+    fn w2c_kernel_kw_flush_tlb_range(kernel: *mut RawKernel, cpu: u64, start: u64, end: u64) {
+        // SAFETY: カーネルが渡した引数を、そのまま使う
+        let host = unsafe {
+            call_c(|| kwemu_kw_flush_tlb_range(kernel, cpu, start, end));
+            host(kernel)
+        };
+        if let Some(jit) = &host.jit {
+            host.handle.count_jit(|calls| &calls.flush_range);
+            jit.jit.flush(Flush::Range { start, end });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, kernel_linked))]
+mod tests {
+    use super::contract::*;
+    use super::*;
+    use crate::handle::Handle;
+    use crate::vm::tests::{halt, run_entry};
+    use crate::vm::{Exit, Halt};
+
+    const CPU: u64 = 1 << 20;
+    const REGS: u64 = CPU + CPU_SIZE;
+    const IRQ_WORD: u64 = 64;
+    const ROOT: u64 = 8192;
+
+    fn put(memory: &Memory, address: u64, value: u64) {
+        memory
+            .write_array(address, 0, &value.to_le_bytes())
+            .unwrap();
+    }
+
+    /// 命令を 10 個実行できる状態
+    fn prepared() -> Memory {
+        let memory = Memory::new(256, 256).unwrap();
+        for (offset, value) in [
+            (PHYS_BASE, 4096),
+            (PGD, ROOT),
+            (IRQ_PENDING, IRQ_WORD),
+            (BUDGET, 10),
+            (ICOUNT, 100),
+        ] {
+            put(&memory, CPU + offset, value);
+        }
+        memory
+    }
+
+    fn before(memory: &Memory) -> Result<Contract<'_>, &'static str> {
+        Contract::before(memory, Some(IRQ_WORD), Some(ROOT), CPU, REGS)
+    }
+
+    #[test]
+    fn a_different_layout_is_found_before_running() {
+        assert!(before(&prepared()).is_ok());
+        for (offset, value) in [
+            (PHYS_BASE, 1),
+            (PHYS_BASE, u64::MAX),
+            (PGD, 0),
+            (IRQ_PENDING, 0),
+        ] {
+            let memory = prepared();
+            put(&memory, CPU + offset, value);
+            assert!(before(&memory).is_err(), "{offset} {value}");
+        }
+        let memory = prepared();
+        for (irq_word, pgd, cpu, regs) in [
+            (None, Some(ROOT), CPU, REGS),
+            (Some(IRQ_WORD), None, CPU, REGS),
+            (Some(IRQ_WORD), Some(ROOT), CPU + 4, REGS),
+            (Some(IRQ_WORD), Some(ROOT), memory.size() - 8, REGS),
+            (Some(IRQ_WORD), Some(ROOT), CPU, REGS + 8),
+            (Some(IRQ_WORD), Some(ROOT), CPU, u64::MAX - 15),
+        ] {
+            assert!(Contract::before(&memory, irq_word, pgd, cpu, regs).is_err());
+        }
+    }
+
+    #[test]
+    fn a_different_layout_is_found_after_running() {
+        // (kind, ev.kind と ev.access, ev.addr, pc, 残りの budget, icount)
+        let after = |kind, event: [u32; 2], address, pc, budget, icount| {
+            let memory = prepared();
+            let contract = before(&memory).unwrap();
+            let event = u64::from(event[0]) | u64::from(event[1]) << 32;
+            put(&memory, CPU + EVENT_KIND, event);
+            put(&memory, CPU + EVENT_ADDRESS, address);
+            put(&memory, REGS + PC, pc);
+            put(&memory, CPU + BUDGET, budget);
+            put(&memory, CPU + ICOUNT, icount);
+            contract.after(kind)
+        };
+        assert_eq!(after(1, [1, 0], 0, 0x5000, 7, 103), Ok(true));
+        // 1 つも進んでいなければ、次も確かめる
+        assert_eq!(after(2, [2, 2], 0x5fff, 0x5000, 10, 100), Ok(false));
+        assert_eq!(after(2, [2, 1], 0x9000, 0x5000, 9, 101), Ok(true));
+
+        assert!(after(1, [2, 0], 0, 0, 7, 103).is_err());
+        assert!(after(7, [7, 0], 0, 0, 7, 103).is_err());
+        assert!(after(2, [2, 2], 0x6000, 0x5000, 10, 100).is_err());
+        assert!(after(1, [1, 0], 0, 0, 7, 100).is_err());
+        assert!(after(1, [1, 0], 0, 0, 11, 99).is_err());
+    }
+
+    /// どこも指さないアドレス
+    const OUTSIDE: u64 = 0xfff0_0000;
+
+    #[test]
+    fn a_trap_in_kwemu_ends_the_vm() {
+        unsafe extern "C" fn run(kernel: *mut RawKernel) {
+            // SAFETY: タスクの中で呼ばれる。範囲外アクセスは trap になる
+            unsafe {
+                if let Some(jit) = &host(kernel).jit {
+                    jit.checked.set(true); // 照合ではなく、kwemu で止める
+                }
+                w2c_kernel_kw_run(kernel, OUTSIDE, OUTSIDE);
+            }
+        }
+        unsafe extern "C" fn flush(kernel: *mut RawKernel) {
+            // SAFETY: 同上
+            unsafe { w2c_kernel_kw_flush_tlb_range(kernel, OUTSIDE, 0, 4096) };
+        }
+        for jit in [false, true] {
+            for entry in [run, flush] {
+                let handle = Handle::new().unwrap();
+                let exit = run_entry(jit, handle, entry);
+                assert_eq!(exit, Exit::Trap(Trap::OutOfBounds), "jit: {jit}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_broken_contract_ends_the_vm() {
+        unsafe extern "C" fn run(kernel: *mut RawKernel) {
+            // SAFETY: タスクの中で呼ばれる
+            unsafe { w2c_kernel_kw_run(kernel, OUTSIDE, OUTSIDE) };
+        }
+        let exit = run_entry(true, Handle::new().unwrap(), run);
+        assert!(matches!(exit, Exit::Violation(_)), "{exit:?}");
+    }
+
+    /// スタックが足りない所から呼ばれても、異常終了しない。
+    #[test]
+    fn a_stack_overflow_ends_the_vm() {
+        #[allow(unconditional_recursion, reason = "スタックを使い切る")]
+        unsafe extern "C" fn recurse(kernel: *mut RawKernel) {
+            // SAFETY: タスクの中で呼ばれる。範囲が空なので、cpu は使われない
+            unsafe {
+                w2c_kernel_kw_flush_tlb_range(kernel, OUTSIDE, 0, 0);
+                recurse(std::hint::black_box(kernel));
+            }
+            std::hint::black_box(kernel); // 末尾呼び出しにさせない
+        }
+        for jit in [false, true] {
+            let exit = run_entry(jit, Handle::new().unwrap(), recurse);
+            assert_eq!(exit, Exit::Trap(Trap::StackExhausted), "jit: {jit}");
+        }
+    }
+
+    #[test]
+    fn every_flush_reaches_kwemu_and_the_jit() {
+        unsafe extern "C" fn flush(kernel: *mut RawKernel) {
+            // SAFETY: タスクの中で呼ばれる
+            unsafe {
+                w2c_kernel_kw_set_pgd(kernel, 0x1234_5000);
+                w2c_kernel_kw_flush_tlb_all(kernel);
+                w2c_kernel_kw_flush_tlb_range(kernel, OUTSIDE, 0, 0);
+                halt(kernel);
+            }
+        }
+        for jit in [false, true] {
+            let handle = Handle::new().unwrap();
+            let exit = run_entry(jit, handle.clone(), flush);
+            assert_eq!(exit, Exit::Halt(Halt::Halt));
+            let expected = JitCalls {
+                run: 0,
+                set_pgd: 1,
+                flush_all: 1,
+                flush_range: 1,
+            };
+            let expected = if jit { expected } else { JitCalls::default() };
+            assert_eq!(handle.jit_calls(), expected);
+        }
+    }
+}

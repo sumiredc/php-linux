@@ -16,6 +16,7 @@ path = "src/main.rs"
 # 既定の機能は使わない。スタックは自前で確保し、task の中の panic は巻き戻さずに abort させる
 corosensei = { version = "0.3.4", default-features = false }
 libc = "0.2"
+sandbox-jit = { path = "../sandbox-jit" }
 sandbox-proto = { path = "../sandbox-proto" }
 
 [build-dependencies]

@@ -12,6 +12,7 @@ use std::ptr::NonNull;
 use crate::block::Image;
 use crate::handle::Handle;
 use crate::host_functions;
+use crate::jit::{self, Jit};
 use crate::memory::{Memory, RawMemory, WASM_PAGE_SIZE};
 use crate::table::RawFuncRefTable;
 use crate::task::{Stack, Step, Suspender, Task};
@@ -53,6 +54,8 @@ pub struct Config {
     pub initrd: Vec<u8>,
     /// ルートにするイメージ。None なら、initramfs の基本シェルで起動する
     pub image: Option<Image>,
+    /// ゲストの計算に JIT を使う。結果は変わらない
+    pub jit: bool,
 }
 
 /// カーネルが止まった理由
@@ -95,6 +98,8 @@ pub(crate) struct Host {
     pub(crate) handle: Handle,
     pub(crate) wasi: Wasi,
     pub(crate) image: Option<Image>,
+    /// JIT を使わなければ None
+    pub(crate) jit: Option<Jit>,
     /// カーネルの割り込みのワード (`wasm_host_irqs`) のアドレス。起動するまでは None
     irq_word: Cell<Option<u64>>,
     /// 動いているタスクの物
@@ -110,6 +115,8 @@ pub(crate) enum Event {
     Exit(u32),
     /// カーネルが、上限を超える fork を断った
     ForkRejected,
+    /// カーネルがホストとの決まりを破った
+    Violation(&'static str),
 }
 
 pub(crate) struct Switch {
@@ -148,6 +155,7 @@ impl Vm {
             Wasi::new(config.cmdline, config.initrd),
         );
         host.image = config.image;
+        host.jit = config.jit.then(Jit::default);
         Ok(Self {
             kernel: Kernel::new(),
             host: Box::new(host),
@@ -172,6 +180,11 @@ impl Vm {
                 let instance = host.cast();
                 wasm2c_kernel_instantiate(kernel, instance, instance, instance);
                 (*host).set_irq_word(*w2c_kernel_wasm_host_irqs(kernel));
+                if (*host).jit.is_some()
+                    && let Err(text) = jit::check_version(kernel)
+                {
+                    return (*host).suspend(Event::Violation(text));
+                }
                 entry(kernel);
             }
         })?;
@@ -190,6 +203,7 @@ impl Vm {
                 Step::Yield(Event::Switch(switch)) => switch,
                 Step::Yield(Event::Exit(code)) => return Ok(self.exit(code)),
                 Step::Yield(Event::ForkRejected) => return Ok(Exit::TooManyTasks),
+                Step::Yield(Event::Violation(text)) => return Ok(Exit::Violation(text)),
                 Step::Done => return Ok(Exit::Violation("タスクの入口の関数が戻った")),
                 Step::Trap(trap) => return Ok(Exit::Trap(trap)),
             };
@@ -253,6 +267,7 @@ impl Host {
             handle,
             wasi,
             image: None,
+            jit: None,
             irq_word: Cell::new(None),
             suspender: Cell::new(None),
             previous: Cell::new(0),
@@ -271,6 +286,10 @@ impl Host {
 
     pub(crate) fn set_irq_word(&self, address: u64) {
         self.irq_word.set(Some(address));
+    }
+
+    pub(crate) fn irq_word(&self) -> Option<u64> {
+        self.irq_word.get()
     }
 
     /// 別のスレッドから届いた割り込みを、カーネルのワードに移す。カーネルが処理していない
@@ -310,8 +329,8 @@ fn check_page_size(size: libc::c_long) -> io::Result<()> {
 
 /// 変換後の C の `w2c_kernel`
 #[repr(C)]
-struct RawKernel {
-    unkernel: *mut c_void,
+pub(crate) struct RawKernel {
+    pub(crate) unkernel: *mut c_void,
     wasi: *mut c_void,
     memory: *mut RawMemory,
     /// `__stack_pointer` などの変数
@@ -385,7 +404,7 @@ host_functions! {
 mod hostile;
 
 #[cfg(all(test, kernel_linked))]
-mod tests {
+pub(crate) mod tests {
     use std::mem::offset_of;
     use std::ptr;
 
@@ -393,13 +412,33 @@ mod tests {
     use crate::worker::seccomp::tests::{alone, confined};
 
     fn vm() -> Vm {
+        vm_with(false, Handle::new().unwrap())
+    }
+
+    fn vm_with(jit: bool, handle: Handle) -> Vm {
         let config = Config {
             memory_mb: 64,
             cmdline: Vec::new(),
             initrd: Vec::new(),
             image: None,
+            jit,
         };
-        Vm::new(config, Handle::new().unwrap()).unwrap()
+        Vm::new(config, handle).unwrap()
+    }
+
+    /// カーネルを起動する代わりに `entry` を動かす。
+    pub(crate) fn run_entry(
+        jit: bool,
+        handle: Handle,
+        entry: unsafe extern "C" fn(*mut RawKernel),
+    ) -> Exit {
+        vm_with(jit, handle).run_from(entry).unwrap()
+    }
+
+    /// `entry` から VM を止める。
+    pub(crate) unsafe fn halt(kernel: *mut RawKernel) {
+        // SAFETY: タスクの中で呼ばれる
+        unsafe { host(kernel) }.suspend(Event::Exit(1));
     }
 
     #[test]

@@ -44,7 +44,7 @@ uint32_t sandbox_abi_version(void);
 // | `io_timeout_ms` | 整数 | 5000 | `sandbox_write_file` と `sandbox_read_file` 1 回の期限。1 から 86400000 |
 // | `session_timeout_ms` | 整数 | 600000 | セッション全体の期限。この関数の始まりから数える。1 から 86400000 |
 // | `idle_timeout_ms` | 整数 | 120000 | 最後の呼び出しの完了から、次の呼び出しまでの期限。1 から 86400000 |
-// | `jit` | 真偽値 | false | `true` には、まだ対応していない |
+// | `jit` | 真偽値 | false | ゲストの計算に JIT を使う。まだ変換する命令がなく、速さは変わらない |
 //
 // 未知のフィールドと範囲外の値は、無視せずに `invalid_request` にする。同じ名前のフィールドが複数あれば、
 // 最後の物を使う。

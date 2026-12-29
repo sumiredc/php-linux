@@ -64,11 +64,11 @@ pub(crate) fn open(json: &[u8]) -> Result<Config> {
         }
         Some(_) => return Err("image が文字列ではない".into()),
     };
-    match fields.take("jit") {
-        None | Some(Value::Bool(false)) => {}
-        Some(Value::Bool(true)) => return Err("jit には、まだ対応していない".into()),
+    let jit = match fields.take("jit") {
+        None => false,
+        Some(Value::Bool(jit)) => jit,
         Some(_) => return Err("jit が真偽値ではない".into()),
-    }
+    };
     let memory_limit_mb = fields.integer("memory_limit_mb", MEMORY_MB, DEFAULT_MEMORY_MB)? as u32;
     let boot_timeout = fields.timeout("boot_timeout_ms")?;
     let io_timeout = fields.timeout("io_timeout_ms")?;
@@ -82,6 +82,7 @@ pub(crate) fn open(json: &[u8]) -> Result<Config> {
             memory_limit_mb,
             session_timeout_ms,
             idle_timeout_ms,
+            jit,
         },
         boot_timeout,
         io_timeout,
@@ -266,7 +267,7 @@ mod tests {
         let open = |value: Value| open(value.to_string().as_bytes());
         let memory = |value: Value| open(value).unwrap().vm.memory_limit_mb;
         assert_eq!(memory(json!({})), 128);
-        assert_eq!(memory(json!({"image": null, "jit": false})), 128);
+        assert_eq!(memory(json!({"image": null})), 128);
         assert_eq!(memory(json!({"memory_limit_mb": 64})), 64);
         assert_eq!(memory(json!({"memory_limit_mb": 2048})), 2048);
 
@@ -287,7 +288,10 @@ mod tests {
             refused(open(json!({"image": name})), "image が登録名");
         }
         refused(open(json!({"image": 1})), "image が文字列");
-        refused(open(json!({"jit": true})), "jit には、まだ");
+        let jit = |value: Value| open(value).unwrap().vm.jit;
+        assert!(!jit(json!({})));
+        assert!(!jit(json!({"jit": false})));
+        assert!(jit(json!({"jit": true})));
         refused(open(json!({"jit": 0})), "jit が真偽値");
         refused(
             open(json!({"memory_mb": 1})),

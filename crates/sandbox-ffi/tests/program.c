@@ -100,7 +100,7 @@ static void errors(void) {
     CHECK(has(sandbox_read_file(NULL, "/a", 2, 1), invalid));
     CHECK(has(sandbox_open("{}", 2, NULL), invalid));
 
-    const char *configs[] = {"", "{", "[]", "{\"x\":1}", "{\"jit\":true}", "{\"timeout_ms\":1}",
+    const char *configs[] = {"", "{", "[]", "{\"x\":1}", "{\"jit\":1}", "{\"timeout_ms\":1}",
                              "{\"boot_timeout_ms\":0}", "{\"session_timeout_ms\":0}",
                              "{\"image\":\"/a\"}"};
     for (size_t i = 0; i < sizeof configs / sizeof *configs; i++) {

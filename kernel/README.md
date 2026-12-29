@@ -24,6 +24,7 @@ kernel/build.sh check   # 出力の検査と、SHA-256 の不一致などのテ�
 ## リンクする側が用意する物
 
 - `w2c_unkernel_*`、`w2c_wasi__snapshot__preview1_*`、`w2c_env_memory`: ホスト関数。`kernel.h` を参照
+- `w2c_kernel_kw_run`、`w2c_kernel_kw_set_pgd`、`w2c_kernel_kw_flush_tlb_all`、`w2c_kernel_kw_flush_tlb_range`: JIT が差し替える関数。元の関数は `kwemu_kw_*` に改名してある (`hook.sh`)
 - `wasm_rt_*`: `include/wasm-rt.h` を参照
 - `libm`: `floor`、`sqrt` など。リンクの順番は `libkernel.a` より後にする
 

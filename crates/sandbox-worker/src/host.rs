@@ -56,3 +56,19 @@ pub fn host_call<R>(body: impl FnOnce() -> Result<R, Trap>) -> R {
         Err(trap) => trap::raise(trap),
     }
 }
+
+/// [`host_functions!`] の本体から、変換後の C を呼ぶ。`body` の間の trap とスタック溢れは、ワーカーの
+/// 不具合ではなく、普段の C と同じく VM の停止になる。
+///
+/// # Safety
+///
+/// trap すると、ホスト関数のフレームも、デストラクターを動かさずに捨てる。[`Task::new`](crate::Task::new)
+/// の条件を、`body` だけでなく、呼び出し元のホスト関数も満たすこと。
+#[doc(hidden)]
+#[inline(always)]
+pub unsafe fn call_c<R>(body: impl FnOnce() -> R) -> R {
+    let outer = trap::enter_c();
+    let result = body();
+    trap::leave_c(outer);
+    result
+}

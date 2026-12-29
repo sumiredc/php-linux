@@ -55,6 +55,7 @@ check 'カーネル' '["kernel"]' "$(has_rust kernel/pins.toml >/dev/null; "$ci/
 check 'イメージ' '["kernel"]' "$(areas_for images/fetch.sh)"
 check 'ワーカー' '["kernel","rust"]' "$(areas_for crates/sandbox-worker/src/lib.rs)"
 check 'ワーカーが使う crate' '["kernel","rust"]' "$(areas_for crates/sandbox-proto/src/lib.rs)"
+check 'JIT の crate' '["kernel","rust"]' "$(areas_for crates/sandbox-jit/src/lib.rs)"
 check '.so の crate' '["kernel","rust"]' "$(areas_for crates/sandbox-ffi/src/lib.rs)"
 check 'ワーカーに関係しない crate ならカーネルは対象外' '["rust"]' "$(areas_for crates/a/src/lib.rs)"
 check 'PHP だけ' '["kernel","php"]' "$(areas_for php/src/Config.php)"

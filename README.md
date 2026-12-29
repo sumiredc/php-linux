@@ -84,7 +84,7 @@ echo Sandbox::run(['id'])->stdout;
 まだできないこと:
 
 - **信頼できないコードの本番での実行。** 制限と隔離はそろったが、ファジングなどの検証 (PRD の Phase 4) が、まだ済んでいない。
-- `Config` の `jit`。`true` にすると `InvalidArgumentException` になる。
+- JIT による高速化。`Config` の `jit` を `true` にできるが、まだ変換する命令がなく、速さも結果も変わらない。
 
 ### VM の後始末
 

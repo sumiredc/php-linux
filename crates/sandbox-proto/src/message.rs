@@ -16,6 +16,8 @@ pub struct Open {
     pub session_timeout_ms: u64,
     /// 要求を待ち始めてからの期限。要求の処理中は数えない。
     pub idle_timeout_ms: u64,
+    /// ゲストの計算に JIT を使う。結果は変わらない。
+    pub jit: bool,
 }
 
 /// コマンドの実行。既定値は `.so` が埋め、全てのフィールドを必ず送る。
