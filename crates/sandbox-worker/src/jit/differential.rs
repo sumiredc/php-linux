@@ -652,13 +652,19 @@ fn reading_the_features_leaves_no_trace() {
         // ID レジスタを読めない版と、モニタの場所が違う版は、使わない
         assert!(prepare(&|| ILLEGAL).is_err());
         assert!(state() == before);
-        let moved = || {
-            let kind = kwemu();
-            lab.set_monitor((LOW, 8));
-            kind
-        };
-        assert!(prepare(&moved).is_err());
-        assert!(state() == before);
+        for (moved, monitor) in [(1, (LOW + 8, 16)), (2, (0, 16)), (2, (u64::MAX, 8))] {
+            let calls = Cell::new(0);
+            let kwemu = || {
+                let kind = kwemu();
+                calls.set(calls.get() + 1);
+                if calls.get() == moved {
+                    lab.set_monitor(monitor);
+                }
+                kind
+            };
+            assert!(prepare(&kwemu).is_err(), "{moved} {monitor:?}");
+            assert!(state() == before);
+        }
         lab.finish();
     });
 }
