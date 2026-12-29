@@ -11,7 +11,11 @@
 //!   書き込みの照合を通った番地は、読んでもよい。条件分岐の予測が外れて先へ進んだ間も、番地は「TLB にあるページ
 //!   (空きなら 0) + 4096 未満 + 照合した大きさ」に収まる。
 //! - ベクトルレジスタには、[`state::VECTOR_REGISTERS`] から決まった距離の、V0〜V31 に収まる番地だけで触る。
-//!   XMM を使う命令は復号しない ([`crate::x86::decode`])。そのため、XMM に残った値はゲストに届かない。
+//! - XMM は、このブロックで書いてから読む。入ったときに残っている値は、ゲストに届かない。XMM とメモリの間で直接
+//!   読み書きする命令は復号しない ([`crate::x86::decode`])。
+//! - ホストの CPU にある命令だけを使う。
+//! - MXCSR は書き換えず、今の値を [`state::MXCSR`] に書き出すだけ。入るときに決まった値にするため、フラグは
+//!   ゲストの計算の結果だけになる。
 //! - 状態は、[`crate::state`] の表で許した欄だけを触る。ホストの番地と、残りや TLB から作ったフラグは、
 //!   ゲストのレジスタ、フラグ、メモリ、分岐の条件に入らない。
 //! - RSP、RBP、状態のレジスタを書かない。残りは、課金と払い戻しだけで変わる。
@@ -37,6 +41,7 @@
 //! - [`state::INTERRUPT_WORD`] は、読める 4 バイトを指す。[`state::VECTOR_REGISTERS`] は、ゲストの V0〜V31 だけの
 //!   512 バイトを指す。[`state::COUNTER`] に番地を入れない
 //! - ブロックに入るとき、[`STATE`] と [`BUDGET`] を置き、[`PINS`] を状態の欄から読む
+//! - 入るとき、MXCSR のフラグは空で、例外は全て止めてある
 //! - 入るときの残りは 0 以上。負の数から引くと、あふれて正になり、残りがあると見なされうる
 //! - [`Stub::Miss`] と [`Stub::Step`] で戻した後に、進んだ命令の数が 0 の戻りが続いたら、場所によらず kwemu で
 //!   1 命令進める。この 2 つは課金を全て戻しうるため、検証器だけでは、進むことを保証できない。同じ場所かどうかで
@@ -54,6 +59,7 @@ use std::mem::{offset_of, size_of};
 use std::ops::Range;
 
 use super::decode::{Decoded, Flow, decode};
+use super::processor::Processor;
 use super::registers::{ARGUMENT, BUDGET, PINS, REASON, STATE};
 use super::*;
 use crate::block::{ExitReason, MAX_CODE, MAX_INSNS, Stub, Translation};
@@ -73,6 +79,8 @@ pub enum Reason {
     Shape,
     /// 変換器が作らないバイト列
     Undecodable,
+    /// ホストの CPU にない命令
+    Processor,
     /// [`Translation::stubs`] が、飛び先を書き込む前の JMP を指さない
     StubRef,
     /// [`Translation::sites`] が、命令の先頭を位置の順に指さない
@@ -139,7 +147,23 @@ pub fn verify(
     metered: bool,
     links: Range<u32>,
 ) -> Result<(), Refusal> {
-    Verifier::new(pc, translation, metered, links)?.run()
+    verify_for(Processor::current(), pc, translation, metered, links)
+}
+
+/// `processor` で動かす物としての [`verify()`]
+fn verify_for(
+    processor: Processor,
+    pc: u64,
+    translation: &Translation,
+    metered: bool,
+    links: Range<u32>,
+) -> Result<(), Refusal> {
+    let verifier = Verifier::new(pc, translation, metered, links)?;
+    let missing = |decoded: &&Decoded| !processor.runs(&decoded.inst);
+    if let Some(decoded) = verifier.insts.iter().find(missing) {
+        return refuse(decoded.start, Reason::Processor);
+    }
+    verifier.run()
 }
 
 /// ゲストの値の番号。同じ番号なら、同じ値
@@ -275,6 +299,8 @@ struct State {
     registers: [Value; 16],
     /// 状態の欄が持つ、[`PINS`] のゲストのレジスタの値
     slots: [Version; PINS.len()],
+    /// [`Xmm`] の順に、128 ビットの全てがゲストの値か
+    xmm: [bool; 3],
     /// ゲストの計算から決まったフラグ。他は、残りや TLB の比較の結果かもしれない
     flags: Flags,
     fact: Fact,
@@ -679,6 +705,7 @@ impl<'a> Verifier<'a> {
         let mut state = State {
             registers: [Value::Unknown; 16],
             slots: [0; PINS.len()],
+            xmm: [false; 3],
             flags,
             fact: Fact::Nothing,
             quiet: false,
@@ -789,6 +816,9 @@ impl<'a> Verifier<'a> {
         }
         for (old, new) in old.slots.iter_mut().zip(new.slots) {
             *old = merge.version(*old, new);
+        }
+        for (old, new) in old.xmm.iter_mut().zip(new.xmm) {
+            *old &= new;
         }
         old.flags = old.flags.without(Flags::ALL.without(new.flags));
         if old.fact != new.fact {
@@ -925,6 +955,11 @@ impl<'a> Verifier<'a> {
                 state.set(dst, value);
             }
             Inst::Store { size, mem, src } => store(at, state, size, mem, src)?,
+            Inst::StoreControl { mem } => {
+                if field(mem) != Some(state::MXCSR) {
+                    return refuse(at, Reason::StateAccess);
+                }
+            }
             Inst::CompareMemory { reg, mem } => {
                 let fact = tag_check(state, reg, mem);
                 state.host_flags(fact.ok_or(Refusal {
@@ -1056,9 +1091,11 @@ impl<'a> Verifier<'a> {
             _ => None,
         };
         let valid = match stub {
-            // SVC はブロックの最後の命令
+            // SVC と、FPCR と FPSR に書く命令は、ブロックの最後の命令
             Stub::Exit => {
-                known(state.get(REASON)) == Some(ExitReason::Syscall as u64)
+                [ExitReason::Syscall, ExitReason::Control, ExitReason::Status]
+                    .iter()
+                    .any(|reason| known(state.get(REASON)) == Some(*reason as u64))
                     && known(argument) == Some(self.pc.wrapping_add(4 * insns as u64))
                     && state.floor < insns
                     && (!self.translation.metered || state.insn == Some(insns - 1))
@@ -1101,9 +1138,15 @@ impl<'a> Verifier<'a> {
         if let Some(offset) = field(mem) {
             return match (offset, form) {
                 (state::FLAGS, (Size::B2, Extend::Zero))
-                | (state::THREAD_POINTER | state::MONITOR_ADDRESS | state::MONITOR_SIZE, WHOLE) => {
-                    Ok(Value::Guest(self.fresh()))
-                }
+                | (state::MXCSR, (Size::B4, Extend::Zero))
+                | (
+                    state::THREAD_POINTER
+                    | state::MONITOR_ADDRESS
+                    | state::MONITOR_SIZE
+                    | state::FP_CONTROL
+                    | state::FP_STATUS,
+                    WHOLE,
+                ) => Ok(Value::Guest(self.fresh())),
                 (state::COUNTER, WHOLE) => Ok(Value::Counter),
                 (state::INTERRUPT_WORD, WHOLE) => Ok(Value::InterruptPointer),
                 (state::VECTOR_REGISTERS, WHOLE) => Ok(Value::VectorPointer),
@@ -1165,6 +1208,12 @@ impl<'a> Verifier<'a> {
                     return refuse(at, Reason::HostValue);
                 }
             }
+        }
+        if inst.xmm_reads().any(|reg| !state.xmm[reg as usize]) {
+            return refuse(at, Reason::HostValue);
+        }
+        if let Some(reg) = inst.xmm_writes() {
+            state.xmm[reg as usize] = true;
         }
         if inst.can_raise_divide_error() && !division_is_safe(state, inst) {
             return refuse(at, Reason::Division);
@@ -1277,7 +1326,14 @@ fn store(at: usize, state: &mut State, size: Size, mem: Mem, src: Gpr) -> Result
     };
     match (offset, size) {
         (state::FLAGS, Size::B2)
-        | (state::THREAD_POINTER | state::MONITOR_ADDRESS | state::MONITOR_SIZE, Size::B8) => {}
+        | (
+            state::THREAD_POINTER
+            | state::MONITOR_ADDRESS
+            | state::MONITOR_SIZE
+            | state::FP_CONTROL
+            | state::FP_STATUS,
+            Size::B8,
+        ) => {}
         (_, Size::B8) if is_register(offset) => {
             if let (Some(slot), Value::Guest(guest)) = (pin_slot(offset), value) {
                 state.slots[slot] = guest.version;

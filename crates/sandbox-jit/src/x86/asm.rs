@@ -17,6 +17,7 @@ enum Field {
     Byte(Gpr),
     /// 命令の種類
     Digit(u8),
+    Xmm(Xmm),
 }
 
 /// ModRM の rm の欄
@@ -24,6 +25,7 @@ enum Rm {
     Reg(Gpr),
     /// レジスタの下位 8 ビット
     Byte(Gpr),
+    Xmm(Xmm),
     Mem(Mem),
 }
 
@@ -48,6 +50,22 @@ fn number(reg: Gpr) -> u8 {
     }
 }
 
+fn xmm(reg: Xmm) -> u8 {
+    match reg {
+        Xmm::Xmm0 => 0,
+        Xmm::Xmm1 => 1,
+        Xmm::Xmm2 => 2,
+    }
+}
+
+/// スカラーの演算の接頭辞
+fn scalar(precision: Precision) -> u8 {
+    match precision {
+        Precision::Single => 0xf3,
+        Precision::Double => 0xf2,
+    }
+}
+
 fn condition(cond: Cond) -> u8 {
     match cond {
         Cond::Overflow => 0x0,
@@ -60,6 +78,8 @@ fn condition(cond: Cond) -> u8 {
         Cond::Above => 0x7,
         Cond::Sign => 0x8,
         Cond::NotSign => 0x9,
+        Cond::Parity => 0xa,
+        Cond::NotParity => 0xb,
         Cond::Less => 0xc,
         Cond::GreaterOrEqual => 0xd,
         Cond::LessOrEqual => 0xe,
@@ -303,6 +323,117 @@ impl Assembler {
                 self.imm8(imm);
             }
 
+            Inst::GprToXmm { width, dst, src } => {
+                self.code.push(0x66);
+                self.op(width, &[0x0f, 0x6e], Field::Xmm(dst), Rm::Reg(src));
+            }
+            Inst::XmmToGpr { width, dst, src } => {
+                self.code.push(0x66);
+                self.op(width, &[0x0f, 0x7e], Field::Xmm(src), Rm::Reg(dst));
+            }
+            Inst::ClearXmm { reg } => {
+                self.op(W32, &[0x0f, 0x57], Field::Xmm(reg), Rm::Xmm(reg));
+            }
+            Inst::Float {
+                precision,
+                op,
+                dst,
+                src,
+            } => {
+                let opcode = match op {
+                    FloatOp::Sqrt => 0x51,
+                    FloatOp::Add => 0x58,
+                    FloatOp::Mul => 0x59,
+                    FloatOp::Sub => 0x5c,
+                    FloatOp::Div => 0x5e,
+                };
+                self.code.push(scalar(precision));
+                self.op(W32, &[0x0f, opcode], Field::Xmm(dst), Rm::Xmm(src));
+            }
+            Inst::MultiplyAdd {
+                precision,
+                negate_product,
+                negate_addend,
+                dst,
+                a,
+                b,
+            } => {
+                let opcode = match (negate_product, negate_addend) {
+                    (false, false) => 0xb9,
+                    (false, true) => 0xbb,
+                    (true, false) => 0xbd,
+                    (true, true) => 0xbf,
+                };
+                self.vex(2, precision == Precision::Double, a);
+                self.code.push(opcode);
+                self.code.push(0b11 << 6 | xmm(dst) << 3 | xmm(b));
+            }
+            Inst::CompareFloat {
+                precision,
+                signal,
+                a,
+                b,
+            } => {
+                if precision == Precision::Double {
+                    self.code.push(0x66);
+                }
+                let opcode = if signal { 0x2f } else { 0x2e };
+                self.op(W32, &[0x0f, opcode], Field::Xmm(a), Rm::Xmm(b));
+            }
+            Inst::ConvertFloat { from, dst, src } => {
+                self.code.push(scalar(from));
+                self.op(W32, &[0x0f, 0x5a], Field::Xmm(dst), Rm::Xmm(src));
+            }
+            Inst::RoundFloat {
+                precision,
+                to,
+                inexact,
+                dst,
+                src,
+            } => {
+                let opcode = match precision {
+                    Precision::Single => 0x0a,
+                    Precision::Double => 0x0b,
+                };
+                let mode = match to {
+                    RoundTo::Nearest => 0,
+                    RoundTo::Down => 1,
+                    RoundTo::Up => 2,
+                    RoundTo::Zero => 3,
+                    RoundTo::Current => 4,
+                };
+                self.code.push(0x66);
+                let opcode = [0x0f, 0x3a, opcode];
+                self.op(W32, &opcode, Field::Xmm(dst), Rm::Xmm(src));
+                self.code.push(mode | if inexact { 0 } else { 8 });
+            }
+            Inst::DoubleToInteger { width, dst, src } => {
+                self.code.push(0xf2);
+                self.op(width, &[0x0f, 0x2c], Field::Reg(dst), Rm::Xmm(src));
+            }
+            Inst::IntegerToFloat {
+                precision,
+                dst,
+                src,
+            } => {
+                self.code.push(scalar(precision));
+                self.op(W64, &[0x0f, 0x2a], Field::Xmm(dst), Rm::Reg(src));
+            }
+            Inst::HalfToSingle { dst, src } => {
+                self.vex(2, false, Xmm::Xmm0);
+                self.code.push(0x13);
+                self.code.push(0b11 << 6 | xmm(dst) << 3 | xmm(src));
+            }
+            Inst::SingleToHalf { dst, src } => {
+                self.vex(3, false, Xmm::Xmm0);
+                self.code.push(0x1d);
+                self.code.push(0b11 << 6 | xmm(src) << 3 | xmm(dst));
+                self.code.push(4); // MXCSR の丸め
+            }
+            Inst::StoreControl { mem } => {
+                self.op(W32, &[0x0f, 0xae], Field::Digit(3), Rm::Mem(mem));
+            }
+
             Inst::Jump { relative } => {
                 self.code.push(0xe9);
                 self.imm32(relative);
@@ -352,6 +483,14 @@ impl Assembler {
         }
     }
 
+    /// 3 バイトの VEX (L は 0、接頭辞は 66)。`map` は 2 なら 0F38、3 なら 0F3A。`second` は、使わないなら XMM0
+    fn vex(&mut self, map: u8, w: bool, second: Xmm) {
+        // R、X、B と second は反転して入れる。どのレジスタも番号が 8 より小さい
+        self.code.extend([0xc4, 0b111 << 5 | map]);
+        self.code
+            .push(u8::from(w) << 7 | (!xmm(second) & 0xf) << 3 | 1);
+    }
+
     /// REX、命令、ModRM と番地を置く
     fn op(&mut self, width: Width, opcode: &[u8], field: Field, rm: Rm) {
         let ambiguous = |reg| (4..8).contains(&number(reg));
@@ -359,10 +498,12 @@ impl Assembler {
             Field::Reg(reg) => (number(reg), false),
             Field::Byte(reg) => (number(reg), ambiguous(reg)),
             Field::Digit(digit) => (digit, false),
+            Field::Xmm(reg) => (xmm(reg), false),
         };
         let (index, base, byte_rm) = match rm {
             Rm::Reg(reg) => (0, number(reg), false),
             Rm::Byte(reg) => (0, number(reg), ambiguous(reg)),
+            Rm::Xmm(reg) => (0, xmm(reg), false),
             Rm::Mem(mem) => {
                 let index = mem.index.map_or(0, |(index, _)| number(index));
                 (index, number(mem.base), false)
@@ -372,7 +513,7 @@ impl Assembler {
         self.code.extend(opcode);
         let reg = (reg & 7) << 3;
         match rm {
-            Rm::Reg(_) | Rm::Byte(_) => self.code.push(0b11 << 6 | reg | base & 7),
+            Rm::Reg(_) | Rm::Byte(_) | Rm::Xmm(_) => self.code.push(0b11 << 6 | reg | base & 7),
             Rm::Mem(mem) => self.address(reg, mem),
         }
     }

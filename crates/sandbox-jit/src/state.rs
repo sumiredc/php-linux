@@ -1,6 +1,6 @@
 //! 機械語が使うメモリの配置。
 //!
-//! go-linux の `internal/translate/state.go` を手本にした (`LICENSE-go-linux`)。ベクトルと浮動小数点の
+//! go-linux の `internal/translate/state.go` を手本にした (`LICENSE-go-linux`)。ベクトルの
 //! 演算に使う欄、aarch64 だけが使う欄はまだなく、[`State::reserved`] の場所に足す。ただし、手本の aarch64 用のページの
 //! キャッシュは基準の手前に並ぶため、使うなら [`State`] の先頭に足し、[`BASE`] もその分だけ変える。
 //!
@@ -10,7 +10,8 @@
 //! | 位置 | 中身 | 変換したブロックの権限 |
 //! | --- | --- | --- |
 //! | [`register`] | X0〜X30 と SP | 読み書き。ゲストの値だけを書く |
-//! | [`THREAD_POINTER`]、[`FLAGS`]、[`MONITOR_ADDRESS`]、[`MONITOR_SIZE`] | ゲストの状態 | 同上 |
+//! | [`THREAD_POINTER`]、[`FLAGS`]、[`MONITOR_ADDRESS`]、[`MONITOR_SIZE`]、[`FP_CONTROL`]、[`FP_STATUS`] | ゲストの状態 | 同上 |
+//! | [`MXCSR`] | 入るときに読み込む値と、出たときの値 | 読むのと、今の値を STMXCSR で書くだけ |
 //! | [`INTERRUPT_WORD`]、[`COUNTER`]、[`VECTOR_REGISTERS`] | 実行ループが入る前に置く値 | 読むだけ |
 //! | [`EXIT_REASON`]、[`EXIT_PC`]、[`LINK_SLOT`]、[`LINKED_COUNT`] | 共通コードと実行ループの受け渡し | 触らない |
 //! | [`TLB`] | 番地の変換 | 読むだけ |
@@ -80,7 +81,13 @@ pub struct State {
     /// `kw_cpu` の `icount` と、入るときに渡した命令数の残りの和。CNTVCT_EL0 は、ここから今の残りと、
     /// ブロックの先頭でまとめて課金したがまだ終えていない命令の数を引いた値になる
     pub counter: u64,
-    pub reserved: [u64; 21],
+    /// ゲストの FPCR
+    pub fp_control: u64,
+    /// ゲストの FPSR。機械語で起きた分は MXCSR にあり、出た後に実行ループが足す
+    pub fp_status: u64,
+    /// 機械語が動く間の MXCSR ([`crate::x86::stubs::enter`])。下位 4 バイトだけを使う
+    pub mxcsr: u64,
+    pub reserved: [u64; 18],
 
     /// [`tlb_set`] で引く
     pub tlb: [[TlbEntry; TLB_WAYS]; TLB_SETS],
@@ -163,6 +170,9 @@ pub const LINKED_COUNT: i32 = at(offset_of!(State, linked_count));
 pub const MONITOR_ADDRESS: i32 = at(offset_of!(State, monitor_address));
 pub const MONITOR_SIZE: i32 = at(offset_of!(State, monitor_size));
 pub const COUNTER: i32 = at(offset_of!(State, counter));
+pub const FP_CONTROL: i32 = at(offset_of!(State, fp_control));
+pub const FP_STATUS: i32 = at(offset_of!(State, fp_status));
+pub const MXCSR: i32 = at(offset_of!(State, mxcsr));
 pub const TLB: i32 = at(offset_of!(State, tlb));
 pub const JUMP_CACHE: i32 = at(offset_of!(State, jump_cache));
 pub const LINKED: i32 = at(offset_of!(State, linked));
@@ -171,6 +181,9 @@ pub const EPOCHS: i32 = at(offset_of!(State, epochs));
 pub const LINKS: i32 = at(size_of::<State>());
 
 const _: () = assert!(EPOCHS % (1 << 15) == 0);
+
+/// 全ての例外を止め、一番近い値に丸め、フラグは空。Rust と C が前提にする値でもある
+pub const MXCSR_DEFAULT: u32 = 0x1f80;
 
 /// ゲストのレジスタの位置。XZR にはない
 pub const fn register(reg: Reg) -> Option<i32> {
@@ -242,6 +255,8 @@ impl State {
         state.clear_tlb();
         state.clear_jump_cache();
         state.close_monitor();
+        // 0 のままでは、浮動小数点の例外が止まらない
+        state.mxcsr = MXCSR_DEFAULT.into();
         state
     }
 
@@ -307,6 +322,9 @@ mod tests {
             MONITOR_ADDRESS,
             MONITOR_SIZE,
             COUNTER,
+            FP_CONTROL,
+            FP_STATUS,
+            MXCSR,
         ];
         for (index, offset) in fields.into_iter().enumerate() {
             assert_eq!(offset, 8 * index as i32);
@@ -401,6 +419,7 @@ mod tests {
         assert_eq!(state.monitor_address, CLOSED_MONITOR);
         assert!(state.epochs.iter().all(|epoch| *epoch == 0));
         assert_eq!(state.linked_count, 0);
+        assert_eq!(state.mxcsr, 0x1f80);
         assert_eq!(region.links, [LinkSlot { code: 0, pc: 0 }; 2]);
     }
 

@@ -1,9 +1,11 @@
 //! 共通コードと出入口を、手書きの短いブロックで動かす。
 
+use std::mem::offset_of;
 use std::ptr;
 
 use super::*;
 use crate::code::CodeArea;
+use crate::state::State;
 
 const BUDGET_GIVEN: i64 = 1000;
 
@@ -241,7 +243,7 @@ fn the_callers_values_do_not_reach_a_block() {
         BUDGET_GIVEN
     );
     // 欄は reserved の中
-    let start = (128 - state::COUNTER as usize) / 8 - 1;
+    let start = (state::BASE + 128 - offset_of!(State, reserved)) / 8;
     let state = machine.area.state();
     let expected = [code, 0, 0, base, BUDGET_GIVEN as u64, 0, 0];
     assert_eq!(state.reserved[start..start + seen.len()], expected);

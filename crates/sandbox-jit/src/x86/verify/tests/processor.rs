@@ -3,9 +3,10 @@
 use std::arch::asm;
 use std::ffi::{c_int, c_void};
 
-use super::machine::{Cpu, Flags, Rng};
+use super::machine::{Cpu, Flags, Rng, float_value};
 use super::program::*;
 use crate::x86::asm::Assembler;
+use crate::x86::processor::Processor;
 use crate::x86::*;
 
 unsafe extern "C" {
@@ -22,6 +23,13 @@ unsafe extern "C" {
 
 const LEN: usize = 4096;
 
+/// 汎用レジスタ、XMM0〜XMM2
+#[repr(C)]
+struct Registers {
+    general: [u64; 16],
+    xmm: [u128; 3],
+}
+
 /// RSP と RBP の他のレジスタとフラグを置いてから 1 命令を動かし、結果を同じ場所に書く
 struct Native(*mut u8);
 
@@ -33,13 +41,22 @@ impl Native {
         Self(at.cast())
     }
 
-    fn run(&self, inst: Inst, registers: &mut [u64; 16], flags: u64) -> u64 {
+    fn run(&self, inst: Inst, registers: &mut Registers, flags: u64) -> u64 {
         let others = || {
             REGISTERS
                 .into_iter()
                 .filter(|reg| ![Rsp, Rbp].contains(reg))
         };
         let field = |reg: Gpr| at(Rbp, 8 * reg as i32);
+        // MOVUPS XMMn, [RBP + ...] と、その逆。変換器は使わないため、ここで直接書く
+        let xmm = |opcode: u8| {
+            (0..3).flat_map(move |number: u8| {
+                let displacement = 128 + 16 * u32::from(number);
+                let [a, b, c, d] = displacement.to_le_bytes();
+                [0x0f, opcode, 0b10 << 6 | number << 3 | 5, a, b, c, d]
+            })
+        };
+        let mut bytes: Vec<u8> = xmm(0x10).collect();
         let mut code = Assembler::default();
         for reg in others() {
             code.emit(Inst::Load {
@@ -57,8 +74,10 @@ impl Native {
                 src: reg,
             });
         }
-        code.emit(Inst::Return);
-        let code = code.finish();
+        bytes.extend(code.finish());
+        bytes.extend(xmm(0x11));
+        bytes.push(0xc3);
+        let code = bytes;
         assert!(code.len() <= LEN);
         let result: u64;
         // SAFETY: コードは領域に収まり、RBP の指す配列だけを読み書きする。壊すレジスタは全て戻すか、宣言する
@@ -75,10 +94,11 @@ impl Native {
                 "pop rax",
                 "pop rbp",
                 "pop rbx",
-                inout("rax") registers.as_mut_ptr() => result,
+                inout("rax") std::ptr::from_mut(registers) => result,
                 inout("rcx") self.0 => _,
                 inout("rdx") flags => _,
                 out("rsi") _, out("rdi") _, out("r8") _, out("r9") _, out("r10") _,
+                out("xmm0") _, out("xmm1") _, out("xmm2") _,
                 out("r11") _, out("r12") _, out("r13") _, out("r14") _, out("r15") _,
             );
         }
@@ -146,6 +166,8 @@ fn random_inst(rng: &mut Rng) -> Inst {
         Cond::Above,
         Cond::Sign,
         Cond::NotSign,
+        Cond::Parity,
+        Cond::NotParity,
         Cond::Less,
         Cond::GreaterOrEqual,
         Cond::LessOrEqual,
@@ -154,7 +176,7 @@ fn random_inst(rng: &mut Rng) -> Inst {
     let imm = rng.pick(&[0, 1, -1, 127, -128, 0xfff, i32::MAX, i32::MIN]);
     let few = rng.below(2) == 0; // OF は 1 のときだけ決まる
     let count = 1 + rng.below(if few { 2 } else { bits - 1 }) as u8;
-    match rng.below(24) {
+    match rng.below(33) {
         0 => Inst::Move { width, dst, src },
         1 => Inst::MoveImmediate {
             dst,
@@ -252,6 +274,7 @@ fn random_inst(rng: &mut Rng) -> Inst {
             reg: dst,
             bit: rng.below(64) as u8,
         },
+        23..32 => random_float(rng, width, dst),
         _ => rng.pick(&[
             Inst::ComplementCarry,
             Inst::FlagsToAh,
@@ -260,6 +283,114 @@ fn random_inst(rng: &mut Rng) -> Inst {
             Inst::AddAl { imm: -3 },
         ]),
     }
+}
+
+fn random_float(rng: &mut Rng, width: Width, general: Gpr) -> Inst {
+    let xmm = |rng: &mut Rng| rng.pick(&[Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2]);
+    let (dst, src, other) = (xmm(rng), xmm(rng), xmm(rng));
+    let precision = rng.pick(&[Precision::Single, Precision::Double]);
+    let flags = [rng.below(2) == 0, rng.below(2) == 0];
+    match rng.below(15) {
+        0 => Inst::GprToXmm {
+            width,
+            dst,
+            src: general,
+        },
+        1 => Inst::XmmToGpr {
+            width,
+            dst: general,
+            src,
+        },
+        2 => Inst::ClearXmm { reg: dst },
+        3..7 => Inst::Float {
+            precision,
+            op: rng.pick(&[
+                FloatOp::Add,
+                FloatOp::Mul,
+                FloatOp::Sub,
+                FloatOp::Div,
+                FloatOp::Sqrt,
+            ]),
+            dst,
+            src,
+        },
+        7 if Processor::current().fma => Inst::MultiplyAdd {
+            precision,
+            negate_product: flags[0],
+            negate_addend: flags[1],
+            dst,
+            a: src,
+            b: other,
+        },
+        8 | 9 => Inst::CompareFloat {
+            precision,
+            signal: flags[0],
+            a: dst,
+            b: src,
+        },
+        10 if Processor::current().sse4_1 => Inst::RoundFloat {
+            precision,
+            to: rng.pick(&[
+                RoundTo::Nearest,
+                RoundTo::Down,
+                RoundTo::Up,
+                RoundTo::Zero,
+                RoundTo::Current,
+            ]),
+            inexact: flags[0],
+            dst,
+            src,
+        },
+        11 => Inst::DoubleToInteger {
+            width,
+            dst: general,
+            src,
+        },
+        12 => Inst::IntegerToFloat {
+            precision,
+            dst,
+            src: general,
+        },
+        13 if Processor::current().f16c => Inst::HalfToSingle { dst, src },
+        14 if Processor::current().f16c => Inst::SingleToHalf { dst, src },
+        _ => Inst::ConvertFloat {
+            from: precision,
+            dst,
+            src,
+        },
+    }
+}
+
+/// NaN の中身と符号は、Rust の計算では決まらないため、同じ幅の NaN どうしなら同じと見なす
+fn same_floats(a: u128, b: u128, inst: Inst) -> bool {
+    let lanes = |bits: u32| (0..128 / bits).map(move |lane| lane * bits);
+    let nan = |value: u128, at: u32, bits: u32| {
+        let value = value >> at;
+        match bits {
+            16 => value as u16 & 0x7fff > 0x7c00,
+            32 => f32::from_bits(value as u32).is_nan(),
+            _ => f64::from_bits(value as u64).is_nan(),
+        }
+    };
+    let bits = match inst {
+        Inst::Float { precision, .. }
+        | Inst::MultiplyAdd { precision, .. }
+        | Inst::RoundFloat { precision, .. } => match precision {
+            Precision::Single => 32,
+            Precision::Double => 64,
+        },
+        Inst::ConvertFloat { from, .. } => match from {
+            Precision::Single => 64,
+            Precision::Double => 32,
+        },
+        Inst::HalfToSingle { .. } => 32,
+        Inst::SingleToHalf { .. } => 16,
+        _ => return a == b,
+    };
+    lanes(bits).all(|at| {
+        let part = |value: u128| value >> at & (u128::MAX >> (128 - bits));
+        part(a) == part(b) || nan(a, at, bits) && nan(b, at, bits)
+    })
 }
 
 #[test]
@@ -281,8 +412,17 @@ fn the_machine_matches_the_processor() {
         }
         let bits = rng.next();
         let flag = |at: u32| bits >> at & 1 != 0;
+        let xmm = std::array::from_fn(|_| {
+            u128::from(float_value(&mut rng)) << 64 | u128::from(float_value(&mut rng))
+        });
+        let mut native_registers = Registers {
+            general: registers,
+            xmm,
+        };
         let mut cpu = Cpu {
             registers,
+            xmm,
+            mxcsr: 0x1f80,
             flags: Flags {
                 cf: flag(0),
                 pf: flag(1),
@@ -297,12 +437,22 @@ fn the_machine_matches_the_processor() {
         if cpu.compute(inst).is_none() {
             continue;
         }
-        let after = native.run(inst, &mut registers, before | 0x200);
+        let after = native.run(inst, &mut native_registers, before | 0x200);
         for reg in REGISTERS {
             if ![Rsp, Rbp].contains(&reg) {
-                let (got, want) = (cpu.registers[reg as usize], registers[reg as usize]);
+                let (got, want) = (
+                    cpu.registers[reg as usize],
+                    native_registers.general[reg as usize],
+                );
                 assert_eq!(got, want, "{inst:?} の {reg:?}");
             }
+        }
+        // 読まずに書く物は、前の値が残らない
+        for (number, (got, want)) in cpu.xmm.iter().zip(native_registers.xmm).enumerate() {
+            assert!(
+                same_floats(*got, want, inst),
+                "{inst:?} の XMM{number}: {xmm:x?} {got:x} {want:x}"
+            );
         }
         // 不定の物は比べない。AF だけは、論理演算で 0 になることを確かめる
         let effect = inst.flags();

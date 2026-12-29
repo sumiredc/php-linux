@@ -1,4 +1,4 @@
-//! A64 の命令の解読。整数、分岐、メモリの命令だけを扱う。
+//! A64 の命令の解読。整数、分岐、メモリ、スカラーの浮動小数点の命令だけを扱う。
 //!
 //! go-linux の `internal/translate` の `decode.go` と `a64sem.go` を手本にした (`LICENSE-go-linux`)。
 //!
@@ -17,7 +17,8 @@ pub fn decode(word: u32, enabled: Features) -> Option<Insn> {
         0b1010 | 0b1011 => branch_or_system(word),
         0b0100 | 0b0110 | 0b1100 | 0b1110 => load_store(word),
         0b0101 | 0b1101 => data_register(word).map(Insn::Data),
-        _ => None, // 未割り当て、SVE、浮動小数点とベクトルの演算
+        0b0111 | 0b1111 => float(word).map(Insn::Float),
+        _ => None, // 未割り当て、SVE
     }?;
     enabled.contains(insn.features()).then_some(insn)
 }
@@ -705,6 +706,289 @@ fn single(word: u32) -> Option<Insn> {
         address,
         aligned: false,
     }))
+}
+
+/// スカラーの浮動小数点。FEAT_FP16 などの後の版で足された符号と、ベクトルの演算は None にする
+fn float(word: u32) -> Option<Float> {
+    let register = |low| bits(word, low + 4, low) as u8;
+    let (rd, rn, rm, ra) = (register(RD), register(RN), register(RM), register(RA));
+    if bits(word, 31, 30) == 1 && bits(word, 28, 24) == 0b11110 {
+        return scalar_conversion(word, rd, rn);
+    }
+    if bits(word, 30, 28) != 1 {
+        return None; // ベクトルの演算
+    }
+    let sf = bit(word, 31);
+    let kind = bits(word, 23, 22);
+    let double = kind == 1;
+    let known = kind <= 1; // 単精度か倍精度
+    if bits(word, 28, 24) == 0b11111 {
+        let (o1, o0) = (bit(word, 21), bit(word, 15));
+        return (known && !sf).then_some(Float::MultiplyAdd {
+            double,
+            negate_product: o0 != o1,
+            negate_addend: o1,
+            rd,
+            rn,
+            rm,
+            ra,
+        });
+    }
+    if !bit(word, 21) {
+        return fixed_point(word, known.then_some(double)?);
+    }
+    if bits(word, 15, 10) == 0 {
+        return float_and_general(word);
+    }
+    if sf {
+        return None;
+    }
+    if bits(word, 14, 10) == 0b10000 {
+        return float_one_source(word, rd, rn);
+    }
+    if !known {
+        return None;
+    }
+    let condition = bits(word, 15, 12) as u8;
+    let signal = bit(word, 4);
+    Some(match bits(word, 11, 10) {
+        1 => Float::CompareIf {
+            double,
+            signal,
+            condition,
+            otherwise: bits(word, 3, 0) as u8,
+            rn,
+            rm,
+        },
+        2 => Float::Binary {
+            double,
+            op: match bits(word, 15, 12) {
+                0 => BinaryOp::Multiply,
+                1 => BinaryOp::Divide,
+                2 => BinaryOp::Add,
+                3 => BinaryOp::Subtract,
+                4 => BinaryOp::Maximum,
+                5 => BinaryOp::Minimum,
+                6 => BinaryOp::MaximumNumber,
+                7 => BinaryOp::MinimumNumber,
+                8 => BinaryOp::MultiplyNegate,
+                _ => return None,
+            },
+            rd,
+            rn,
+            rm,
+        },
+        3 => Float::Select {
+            double,
+            condition,
+            rd,
+            rn,
+            rm,
+        },
+        _ if bits(word, 15, 10) == 0b001000 && bits(word, 2, 0) == 0 => {
+            let zero = bit(word, 3);
+            // 0.0 と比べる形の Rm は使われない。0 でない符号は任せる
+            if zero && rm != 0 {
+                return None;
+            }
+            Float::Compare {
+                double,
+                signal,
+                rn,
+                rm: (!zero).then_some(rm),
+            }
+        }
+        _ if bits(word, 12, 10) == 0b100 && rn == 0 => Float::Constant {
+            rd,
+            value: float_constant(double, bits(word, 20, 13)),
+        },
+        _ => return None,
+    })
+}
+
+/// FMOV の即値。符号、指数の 3 ビット、仮数の 4 ビット
+fn float_constant(double: bool, imm: u32) -> u64 {
+    let sign = u64::from(imm >> 7);
+    let positive = imm >> 6 & 1 == 0;
+    let low = u64::from(imm & 0x3f);
+    if double {
+        let exponent = if positive { 0x100 } else { 0xff };
+        sign << 63 | exponent << 54 | low << 48
+    } else {
+        let exponent = if positive { 0x20 } else { 0x1f };
+        sign << 31 | exponent << 25 | low << 19
+    }
+}
+
+fn float_one_source(word: u32, rd: u8, rn: u8) -> Option<Float> {
+    let format = |code| match code {
+        0 => Some(Format::Single),
+        1 => Some(Format::Double),
+        3 => Some(Format::Half),
+        _ => None,
+    };
+    let kind = bits(word, 23, 22);
+    let opcode = bits(word, 20, 15);
+    if let 4..=7 = opcode {
+        let (from, to) = (format(kind)?, format(opcode & 3)?);
+        return (from != to).then_some(Float::Convert { from, to, rd, rn });
+    }
+    if kind > 1 {
+        return None;
+    }
+    let double = kind == 1;
+    let sign = |op| Float::Sign { double, op, rd, rn };
+    let round = |rounding, exact| Float::Round {
+        double,
+        rounding,
+        exact,
+        rd,
+        rn,
+    };
+    Some(match opcode {
+        0 => sign(SignOp::Copy),
+        1 => sign(SignOp::Absolute),
+        2 => sign(SignOp::Negate),
+        3 => Float::SquareRoot { double, rd, rn },
+        8 => round(Rounding::Nearest, false),
+        9 => round(Rounding::Up, false),
+        10 => round(Rounding::Down, false),
+        11 => round(Rounding::Zero, false),
+        12 => round(Rounding::NearestAway, false),
+        14 => round(Rounding::Current, true),
+        15 => round(Rounding::Current, false),
+        _ => return None,
+    })
+}
+
+/// FCVTNS などの 2 ビットの欄
+fn rounding(code: u32) -> Rounding {
+    match code {
+        0 => Rounding::Nearest,
+        1 => Rounding::Up,
+        2 => Rounding::Down,
+        _ => Rounding::Zero,
+    }
+}
+
+/// 汎用レジスタとの変換と FMOV
+fn float_and_general(word: u32) -> Option<Float> {
+    let sf = bit(word, 31);
+    let kind = bits(word, 23, 22);
+    let mode = bits(word, 20, 19);
+    let opcode = bits(word, 18, 16);
+    let (vd, vn) = (bits(word, 4, 0) as u8, bits(word, 9, 5) as u8);
+    let (rd, rn) = (reg(word, RD), reg(word, RN));
+    if opcode >= 6 {
+        let place = match (sf, kind, mode) {
+            (false, 0, 0) => Place::Low32,
+            (true, 1, 0) => Place::Low64,
+            (true, 2, 1) => Place::High64,
+            (false, 1, 3) if opcode == 6 => return Some(Float::ToJavaScript { rd, rn: vn }),
+            _ => return None,
+        };
+        return Some(if opcode == 6 {
+            Float::ToGeneral { place, rd, rn: vn }
+        } else {
+            Float::FromGeneral { place, rd: vd, rn }
+        });
+    }
+    if kind > 1 || opcode >= 2 && mode != 0 {
+        return None;
+    }
+    let double = kind == 1;
+    let unsigned = opcode & 1 == 1;
+    Some(match opcode >> 1 {
+        1 => Float::FromInteger {
+            double,
+            unsigned,
+            sf,
+            fraction: 0,
+            rd: vd,
+            rn: IntegerRegister::General(rn),
+        },
+        way => Float::ToInteger {
+            double,
+            rounding: if way == 0 {
+                rounding(mode)
+            } else {
+                Rounding::NearestAway
+            },
+            unsigned,
+            sf,
+            fraction: 0,
+            rd: IntegerRegister::General(rd),
+            rn: vn,
+        },
+    })
+}
+
+/// SCVTF、UCVTF、FCVTZS、FCVTZU の、小数部のビット数がある形
+fn fixed_point(word: u32, double: bool) -> Option<Float> {
+    let sf = bit(word, 31);
+    let scale = bits(word, 15, 10);
+    if !sf && scale < 32 {
+        return None;
+    }
+    let fraction = 64 - scale as u8;
+    let unsigned = bit(word, 16);
+    match bits(word, 20, 17) {
+        0b0001 => Some(Float::FromInteger {
+            double,
+            unsigned,
+            sf,
+            fraction,
+            rd: bits(word, 4, 0) as u8,
+            rn: IntegerRegister::General(reg(word, RN)),
+        }),
+        0b1100 => Some(Float::ToInteger {
+            double,
+            rounding: Rounding::Zero,
+            unsigned,
+            sf,
+            fraction,
+            rd: IntegerRegister::General(reg(word, RD)),
+            rn: bits(word, 9, 5) as u8,
+        }),
+        _ => None,
+    }
+}
+
+/// 整数も V レジスタに置く、スカラーの変換 (SCVTF Dd, Dn など)
+fn scalar_conversion(word: u32, rd: u8, rn: u8) -> Option<Float> {
+    if bits(word, 21, 17) != 0b10000 || bits(word, 11, 10) != 2 {
+        return None;
+    }
+    let unsigned = bit(word, 29);
+    let double = bit(word, 22);
+    let high = bit(word, 23);
+    let mode = match (bits(word, 16, 12), high) {
+        (0b11101, false) => {
+            return Some(Float::FromInteger {
+                double,
+                unsigned,
+                sf: double,
+                fraction: 0,
+                rd,
+                rn: IntegerRegister::Vector(rn),
+            });
+        }
+        (0b11010, false) => Rounding::Nearest,
+        (0b11010, true) => Rounding::Up,
+        (0b11011, false) => Rounding::Down,
+        (0b11011, true) => Rounding::Zero,
+        (0b11100, false) => Rounding::NearestAway,
+        _ => return None,
+    };
+    Some(Float::ToInteger {
+        double,
+        rounding: mode,
+        unsigned,
+        sf: double,
+        fraction: 0,
+        rd: IntegerRegister::Vector(rd),
+        rn,
+    })
 }
 
 #[cfg(test)]

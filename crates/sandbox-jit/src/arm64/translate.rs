@@ -18,7 +18,7 @@ use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE, home};
 use super::*;
 use crate::block::{ExitReason, MAX_INSNS, Site, Stub, StubRef, Translation};
 use crate::insn::{BitfieldOp, Condition, Data, Operand, Shift, SystemRegister, SystemValue};
-use crate::state;
+use crate::state::{self, State};
 
 #[cfg(test)]
 pub mod tests;
@@ -34,6 +34,15 @@ pub fn pack_flags(nzcv: u32) -> u64 {
 pub fn unpack_flags(flags: u64) -> u32 {
     flags as u32 & NZCV
 }
+
+/// 浮動小数点を足すとき (#64) に、CPU の機能を調べる
+pub fn detect_processor() {}
+
+/// 浮動小数点は変換しないため、FPCR を使わない
+pub fn set_rounding(_: &mut State) {}
+
+/// 浮動小数点は変換しないため、例外は起きない
+pub fn collect_float_flags(_: &mut State) {}
 
 /// この命令を変換できるか。できなければ、kwemu に任せる
 pub fn supports(insn: &Insn) -> bool {
@@ -56,6 +65,8 @@ pub fn supports(insn: &Insn) -> bool {
         Insn::WriteSystem { register, .. } => {
             !matches!(register, SystemRegister::Fpcr | SystemRegister::Fpsr)
         }
+        // #64 で足す
+        Insn::Float(_) => false,
         // #63 で足す
         Insn::Access(_)
         | Insn::ZeroBlock { .. }

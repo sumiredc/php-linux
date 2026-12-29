@@ -12,6 +12,7 @@
 
 pub mod asm;
 mod decode;
+pub mod processor;
 pub mod registers;
 pub mod stubs;
 #[cfg(test)]
@@ -38,6 +39,43 @@ pub enum Gpr {
     R13,
     R14,
     R15,
+}
+
+/// XMM レジスタ。1 命令の中の計算だけに使う。変換器が使う 3 つだけで、他は復号しない
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Xmm {
+    Xmm0,
+    Xmm1,
+    Xmm2,
+}
+
+/// 浮動小数点の幅。値は XMM の下位にある
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Precision {
+    Single,
+    Double,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatOp {
+    Add,
+    Mul,
+    Sub,
+    Div,
+    /// dst = √src
+    Sqrt,
+}
+
+/// 整数に丸める向き
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundTo {
+    /// 一番近い値。中間なら偶数
+    Nearest,
+    Down,
+    Up,
+    Zero,
+    /// MXCSR の丸め
+    Current,
 }
 
 /// 演算の幅。32 ビットの結果は、64 ビットにゼロ拡張して書かれる
@@ -138,7 +176,7 @@ pub enum WideOp {
     Idiv,
 }
 
-/// 条件。PF を使う物は浮動小数点の比較だけに要るため、まだない
+/// 条件
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cond {
     /// OF
@@ -156,6 +194,9 @@ pub enum Cond {
     /// SF
     Sign,
     NotSign,
+    /// PF。浮動小数点の比較では、どちらかが NaN
+    Parity,
+    NotParity,
     /// SF ≠ OF
     Less,
     GreaterOrEqual,
@@ -322,6 +363,88 @@ pub enum Inst {
         imm: i8,
     },
 
+    // 浮動小数点。XMM はメモリを読み書きせず、汎用レジスタとだけやり取りする。例外は全て MXCSR で止めてあり、
+    // 起きたことは MXCSR のフラグに残る。`dst` の、書かない部分は元のまま残る
+    /// MOVD、MOVQ。`dst` の残りは 0 になる
+    GprToXmm {
+        width: Width,
+        dst: Xmm,
+        src: Gpr,
+    },
+    /// MOVD、MOVQ
+    XmmToGpr {
+        width: Width,
+        dst: Gpr,
+        src: Xmm,
+    },
+    /// XORPS。128 ビットを 0 にする
+    ClearXmm {
+        reg: Xmm,
+    },
+    /// ADDSD など。dst = dst op src
+    Float {
+        precision: Precision,
+        op: FloatOp,
+        dst: Xmm,
+        src: Xmm,
+    },
+    /// VFMADD231SD など (FMA)。dst = ±(a × b) ± dst を 1 回だけ丸める
+    MultiplyAdd {
+        precision: Precision,
+        negate_product: bool,
+        negate_addend: bool,
+        dst: Xmm,
+        a: Xmm,
+        b: Xmm,
+    },
+    /// UCOMISD、`signal` なら COMISD。どちらかが NaN なら ZF、PF、CF が全て立つ。違いは MXCSR のフラグだけ
+    CompareFloat {
+        precision: Precision,
+        signal: bool,
+        a: Xmm,
+        b: Xmm,
+    },
+    /// CVTSD2SS、CVTSS2SD。`from` からもう一方へ
+    ConvertFloat {
+        from: Precision,
+        dst: Xmm,
+        src: Xmm,
+    },
+    /// ROUNDSD、ROUNDSS (SSE4.1)。`inexact` なら、値が変わったことを MXCSR に残す
+    RoundFloat {
+        precision: Precision,
+        to: RoundTo,
+        inexact: bool,
+        dst: Xmm,
+        src: Xmm,
+    },
+    /// CVTTSD2SI。0 の向きに丸める。収まらないか NaN なら、最小値になる
+    DoubleToInteger {
+        width: Width,
+        dst: Gpr,
+        src: Xmm,
+    },
+    /// CVTSI2SD、CVTSI2SS。64 ビットの符号付きの整数から
+    IntegerToFloat {
+        precision: Precision,
+        dst: Xmm,
+        src: Gpr,
+    },
+    /// VCVTPH2PS (F16C)。下位の 4 つを変換する
+    HalfToSingle {
+        dst: Xmm,
+        src: Xmm,
+    },
+    /// VCVTPS2PH (F16C)。4 つを MXCSR の丸めで変換する。上位の 64 ビットは 0 になる
+    SingleToHalf {
+        dst: Xmm,
+        src: Xmm,
+    },
+    /// STMXCSR
+    StoreControl {
+        mem: Mem,
+    },
+
     Jump {
         relative: i32,
     },
@@ -442,6 +565,7 @@ impl Cond {
             Self::Equal | Self::NotEqual => Flags::ZF,
             Self::BelowOrEqual | Self::Above => Flags::CF.with(Flags::ZF),
             Self::Sign | Self::NotSign => Flags::SF,
+            Self::Parity | Self::NotParity => Flags::PF,
             Self::Less | Self::GreaterOrEqual => Flags::SF.with(Flags::OF),
             Self::LessOrEqual | Self::Greater => Flags::ZF.with(Flags::SF).with(Flags::OF),
         }
@@ -525,12 +649,25 @@ impl Inst {
             Self::AddAl { .. } => [part(Rax, Part::Low8), None, None],
             Self::JumpRegister { reg } => [part(reg, Part::Full), None, None],
             Self::Return => [part(Rsp, Part::Full), None, None],
+            Self::GprToXmm { width, src, .. } => [part(src, width.into()), None, None],
+            Self::IntegerToFloat { src, .. } => [part(src, Part::Full), None, None],
             Self::MoveImmediate { .. }
             | Self::Load { .. }
             | Self::CodeAddress { .. }
             | Self::SetIf { .. }
             | Self::ComplementCarry
             | Self::FlagsToAh
+            | Self::ClearXmm { .. }
+            | Self::Float { .. }
+            | Self::MultiplyAdd { .. }
+            | Self::CompareFloat { .. }
+            | Self::ConvertFloat { .. }
+            | Self::RoundFloat { .. }
+            | Self::HalfToSingle { .. }
+            | Self::SingleToHalf { .. }
+            | Self::XmmToGpr { .. }
+            | Self::DoubleToInteger { .. }
+            | Self::StoreControl { .. }
             | Self::Jump { .. }
             | Self::JumpIf { .. }
             | Self::JumpMemory { .. }
@@ -557,6 +694,8 @@ impl Inst {
             }
             | Self::Multiply { width, dst, .. }
             | Self::ReverseBytes { width, reg: dst }
+            | Self::XmmToGpr { width, dst, .. }
+            | Self::DoubleToInteger { width, dst, .. }
             | Self::MoveIf { width, dst, .. } => [part(dst, width.into()), None],
             Self::MoveImmediate { dst, .. }
             | Self::Address { dst, .. }
@@ -588,6 +727,17 @@ impl Inst {
             | Self::BitTest { .. }
             | Self::ComplementCarry
             | Self::AhToFlags
+            | Self::ClearXmm { .. }
+            | Self::Float { .. }
+            | Self::MultiplyAdd { .. }
+            | Self::CompareFloat { .. }
+            | Self::ConvertFloat { .. }
+            | Self::RoundFloat { .. }
+            | Self::HalfToSingle { .. }
+            | Self::SingleToHalf { .. }
+            | Self::GprToXmm { .. }
+            | Self::IntegerToFloat { .. }
+            | Self::StoreControl { .. }
             | Self::Jump { .. }
             | Self::JumpIf { .. }
             | Self::JumpRegister { .. }
@@ -602,6 +752,7 @@ impl Inst {
         let (mem, size, kind) = match *self {
             Self::Load { size, mem, .. } => (mem, size, AccessKind::Read),
             Self::Store { size, mem, .. } => (mem, size, AccessKind::Write),
+            Self::StoreControl { mem } => (mem, Size::B4, AccessKind::Write),
             Self::CompareMemory { mem, .. } | Self::JumpMemory { mem } => {
                 (mem, Size::B8, AccessKind::Read)
             }
@@ -638,12 +789,58 @@ impl Inst {
             | Self::FlagsToAh
             | Self::AhToFlags
             | Self::AddAl { .. }
+            | Self::GprToXmm { .. }
+            | Self::XmmToGpr { .. }
+            | Self::ClearXmm { .. }
+            | Self::Float { .. }
+            | Self::MultiplyAdd { .. }
+            | Self::CompareFloat { .. }
+            | Self::ConvertFloat { .. }
+            | Self::RoundFloat { .. }
+            | Self::HalfToSingle { .. }
+            | Self::SingleToHalf { .. }
+            | Self::DoubleToInteger { .. }
+            | Self::IntegerToFloat { .. }
             | Self::Jump { .. }
             | Self::JumpIf { .. }
             | Self::JumpRegister { .. }
             | Self::Breakpoint => return None,
         };
         Some(Access { mem, size, kind })
+    }
+
+    /// 読む XMM。下位だけを書く命令は、残りの部分が元のまま残るため、`dst` も含む
+    pub fn xmm_reads(&self) -> impl Iterator<Item = Xmm> + use<> {
+        let read = match *self {
+            Self::XmmToGpr { src, .. }
+            | Self::DoubleToInteger { src, .. }
+            | Self::HalfToSingle { src, .. }
+            | Self::SingleToHalf { src, .. } => [Some(src), None, None],
+            Self::Float { dst, src, .. }
+            | Self::ConvertFloat { dst, src, .. }
+            | Self::RoundFloat { dst, src, .. } => [Some(dst), Some(src), None],
+            Self::CompareFloat { a, b, .. } => [Some(a), Some(b), None],
+            Self::MultiplyAdd { dst, a, b, .. } => [Some(dst), Some(a), Some(b)],
+            Self::IntegerToFloat { dst, .. } => [Some(dst), None, None],
+            _ => [None; 3],
+        };
+        read.into_iter().flatten()
+    }
+
+    /// 書く XMM。前の値が残る部分は [`Inst::xmm_reads`] にある
+    pub fn xmm_writes(&self) -> Option<Xmm> {
+        match *self {
+            Self::GprToXmm { dst, .. }
+            | Self::ClearXmm { reg: dst }
+            | Self::Float { dst, .. }
+            | Self::MultiplyAdd { dst, .. }
+            | Self::ConvertFloat { dst, .. }
+            | Self::RoundFloat { dst, .. }
+            | Self::IntegerToFloat { dst, .. }
+            | Self::HalfToSingle { dst, .. }
+            | Self::SingleToHalf { dst, .. } => Some(dst),
+            _ => None,
+        }
     }
 
     /// 値によっては、除算の例外 (#DE) を起こす。メモリのフォールトは含まない
@@ -680,6 +877,19 @@ impl Inst {
             | Self::FlagsToAh
             | Self::AhToFlags
             | Self::AddAl { .. }
+            | Self::GprToXmm { .. }
+            | Self::XmmToGpr { .. }
+            | Self::ClearXmm { .. }
+            | Self::Float { .. }
+            | Self::MultiplyAdd { .. }
+            | Self::CompareFloat { .. }
+            | Self::ConvertFloat { .. }
+            | Self::RoundFloat { .. }
+            | Self::HalfToSingle { .. }
+            | Self::SingleToHalf { .. }
+            | Self::DoubleToInteger { .. }
+            | Self::IntegerToFloat { .. }
+            | Self::StoreControl { .. }
             | Self::Jump { .. }
             | Self::JumpIf { .. }
             | Self::JumpRegister { .. }
@@ -721,6 +931,8 @@ impl Inst {
             Self::Test { .. } | Self::TestImmediate { .. } => rest_unknown(ALL.without(AF)),
             Self::CompareMemory { .. }
             | Self::AddAl { .. }
+            // OF、SF、AF は 0 になる
+            | Self::CompareFloat { .. }
             | Self::Unary {
                 op: UnaryOp::Neg, ..
             } => keeps(ALL),
@@ -786,6 +998,18 @@ impl Inst {
             }
             | Self::SignOfRax { .. }
             | Self::ReverseBytes { .. }
+            | Self::GprToXmm { .. }
+            | Self::XmmToGpr { .. }
+            | Self::ClearXmm { .. }
+            | Self::Float { .. }
+            | Self::MultiplyAdd { .. }
+            | Self::ConvertFloat { .. }
+            | Self::RoundFloat { .. }
+            | Self::HalfToSingle { .. }
+            | Self::SingleToHalf { .. }
+            | Self::DoubleToInteger { .. }
+            | Self::IntegerToFloat { .. }
+            | Self::StoreControl { .. }
             | Self::Jump { .. }
             | Self::JumpRegister { .. }
             | Self::JumpMemory { .. }

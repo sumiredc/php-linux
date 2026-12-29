@@ -1,10 +1,12 @@
 use super::super::registers::PINS;
 use super::super::verify::verify;
 use super::flags::test_of;
+use super::float::{fp_flags, mxcsr};
 use super::*;
 use crate::insn::{
-    Access, AccessOp, AddressMode, AtomicOp, BitfieldOp, Data, DataRegisters, ExclusiveOp,
-    Extend as GuestExtend, LogicOp, Operand, Shift, UnaryOp as Bits,
+    Access, AccessOp, AddressMode, AtomicOp, BinaryOp, BitfieldOp, Data, DataRegisters,
+    ExclusiveOp, Extend as GuestExtend, Float, Format, IntegerRegister, LogicOp, Operand, Place,
+    Rounding, Shift, SignOp, UnaryOp as Bits,
 };
 use crate::x86::decode::decode;
 
@@ -89,7 +91,7 @@ pub fn with_side_exit(
 }
 
 /// 変換できる命令の形の数。[`any`] の番号
-const FORMS: usize = 43;
+const FORMS: usize = 58;
 
 const ATOMICS: [AtomicOp; 9] = [
     AtomicOp::Add,
@@ -373,11 +375,18 @@ fn any(form: usize, below: &mut dyn FnMut(usize) -> usize) -> Insn {
                 SystemValue::Constant(1_000_000_000),
                 register(SystemRegister::Flags),
                 register(SystemRegister::ThreadPointer),
-            ][below(4)];
+                register(SystemRegister::Fpcr),
+                register(SystemRegister::Fpsr),
+            ][below(6)];
             return Insn::ReadSystem { rt: rd, value };
         }
         32 => {
             let register = [SystemRegister::Flags, SystemRegister::ThreadPointer][below(2)];
+            return Insn::WriteSystem { rt: rn, register };
+        }
+        42..56 => return Insn::Float(any_float(form - 42, sf, sub, (rd, rn), below)),
+        56 => {
+            let register = [SystemRegister::Fpcr, SystemRegister::Fpsr][below(2)];
             return Insn::WriteSystem { rt: rn, register };
         }
         38 => Data::Crc32 {
@@ -446,6 +455,143 @@ fn any(form: usize, below: &mut dyn FnMut(usize) -> usize) -> Insn {
     })
 }
 
+fn any_float(
+    form: usize,
+    double: bool,
+    flag: bool,
+    (gd, gn): (Reg, Reg),
+    below: &mut dyn FnMut(usize) -> usize,
+) -> Float {
+    let [rd, rn, rm, ra] = [(); 4].map(|()| below(32) as u8);
+    let (sf, unsigned) = (below(2) == 0, below(2) == 0);
+    let condition = below(16) as u8;
+    let place = [Place::Low32, Place::Low64, Place::High64][below(3)];
+    let rounding = [
+        Rounding::Nearest,
+        Rounding::Up,
+        Rounding::Down,
+        Rounding::Zero,
+        Rounding::NearestAway,
+        Rounding::Current,
+    ][below(6)];
+    let vector = below(3) == 0;
+    let fraction = if vector || flag {
+        0
+    } else {
+        1 + below(if sf { 64 } else { 32 }) as u8
+    };
+    match form {
+        0 => Float::Constant {
+            rd,
+            value: 0x3ff0_0000_0000_0000,
+        },
+        1 => Float::Sign {
+            double,
+            op: [SignOp::Copy, SignOp::Absolute, SignOp::Negate][below(3)],
+            rd,
+            rn,
+        },
+        2 => Float::FromGeneral { place, rd, rn: gn },
+        3 => Float::ToGeneral { place, rd: gd, rn },
+        4 => Float::Select {
+            double,
+            condition,
+            rd,
+            rn,
+            rm,
+        },
+        5 => Float::Binary {
+            double,
+            op: [
+                BinaryOp::Multiply,
+                BinaryOp::Divide,
+                BinaryOp::Add,
+                BinaryOp::Subtract,
+                BinaryOp::Maximum,
+                BinaryOp::Minimum,
+                BinaryOp::MaximumNumber,
+                BinaryOp::MinimumNumber,
+                BinaryOp::MultiplyNegate,
+            ][below(9)],
+            rd,
+            rn,
+            rm,
+        },
+        6 => Float::SquareRoot { double, rd, rn },
+        7 => Float::MultiplyAdd {
+            double,
+            negate_product: flag,
+            negate_addend: sf,
+            rd,
+            rn,
+            rm,
+            ra,
+        },
+        8 => Float::Compare {
+            double,
+            signal: flag,
+            rn,
+            rm: sf.then_some(rm),
+        },
+        9 => Float::CompareIf {
+            double,
+            signal: flag,
+            condition,
+            otherwise: below(16) as u8,
+            rn,
+            rm,
+        },
+        10 => {
+            let (from, to) = [
+                (Format::Half, Format::Single),
+                (Format::Half, Format::Double),
+                (Format::Single, Format::Half),
+                (Format::Single, Format::Double),
+                (Format::Double, Format::Half),
+                (Format::Double, Format::Single),
+            ][below(6)];
+            Float::Convert { from, to, rd, rn }
+        }
+        11 => Float::Round {
+            double,
+            rounding,
+            exact: rounding == Rounding::Current && flag,
+            rd,
+            rn,
+        },
+        12 if below(6) == 0 => Float::ToJavaScript { rd: gd, rn },
+        12 => Float::ToInteger {
+            double,
+            rounding: if fraction > 0 || rounding == Rounding::Current {
+                Rounding::Zero
+            } else {
+                rounding
+            },
+            unsigned,
+            sf: if vector { double } else { sf },
+            fraction,
+            rd: if vector {
+                IntegerRegister::Vector(rd)
+            } else {
+                IntegerRegister::General(gd)
+            },
+            rn,
+        },
+        _ => Float::FromInteger {
+            double,
+            unsigned,
+            sf: if vector { double } else { sf },
+            fraction,
+            rd,
+            rn: if vector {
+                IntegerRegister::Vector(rn)
+            } else {
+                IntegerRegister::General(gn)
+            },
+        },
+    }
+}
+
 /// ブロックを終える物は少なくする
 pub fn random_insn(below: &mut dyn FnMut(usize) -> usize) -> Insn {
     let form = match below(4 * FORMS) {
@@ -463,7 +609,8 @@ pub fn one_of_each() -> Vec<Insn> {
         (state >> 33) as usize % limit
     };
     (0..FORMS)
-        .flat_map(|form| [form; 6])
+        // 浮動小数点は、1 つの形に多くの演算がある
+        .flat_map(|form| vec![form; if (42..56).contains(&form) { 12 } else { 6 }])
         .map(|form| any(form, &mut below))
         .collect()
 }
@@ -499,22 +646,55 @@ fn every_instruction_passes_the_verifier() {
     }
 }
 
-/// kwemu に任せる物は、理由と一緒に [`supports`] にある。
+/// 命令セットの拡張がないホストでは、それが要る命令だけを kwemu に任せる。
 #[test]
-fn other_instructions_are_left_to_kwemu() {
-    let x0 = Reg::X(0);
-    let system = |register| {
-        [
-            Insn::ReadSystem {
-                rt: x0,
-                value: SystemValue::Register(register),
-            },
-            Insn::WriteSystem { rt: x0, register },
-        ]
-    };
-    let others = [SystemRegister::Fpcr, SystemRegister::Fpsr].map(system);
-    for insn in others.into_iter().flatten() {
-        assert!(!supports(&insn), "{insn:?}");
+fn missing_host_features_leave_instructions_to_kwemu() {
+    let all = Processor::ALL;
+    let floats: Vec<Float> = one_of_each()
+        .into_iter()
+        .filter_map(|insn| match insn {
+            Insn::Float(float) => Some(float),
+            _ => None,
+        })
+        .collect();
+    assert!(floats.iter().all(|float| all.supports(float)));
+    // 残した拡張だけで動くことを、作った機械語で確かめる
+    for processor in [
+        Processor {
+            sse4_1: false,
+            ..all
+        },
+        Processor { fma: false, ..all },
+        Processor { f16c: false, ..all },
+    ] {
+        let mut left = 0;
+        for float in &floats {
+            let code = translate(PC, &[Insn::Float(*float)], false).code;
+            let mut runs = true;
+            let mut at = 0;
+            while at < code.len() {
+                let decoded = decode(&code, at).unwrap();
+                runs &= processor.runs(&decoded.inst);
+                at = decoded.end;
+            }
+            assert_eq!(processor.supports(float), runs, "{processor:?} {float:?}");
+            left += usize::from(!runs);
+        }
+        assert!(left > 0, "{processor:?}");
+    }
+}
+
+/// FPCR の丸めの 4 つと、MXCSR のフラグ。
+#[test]
+fn rounding_and_flags_are_converted() {
+    for (rounding, expected) in [(0, 0x1f80), (1, 0x5f80), (2, 0x3f80), (3, 0x7f80)] {
+        // 他のビットは関係ない
+        assert_eq!(mxcsr(rounding << 22), expected);
+        assert_eq!(mxcsr(rounding << 22 | 0x0700_0000), expected);
+    }
+    // IE、DE、ZE、OE、UE、PE
+    for (bit, flag) in [(0, 1), (1, 0), (2, 2), (3, 4), (4, 8), (5, 16)] {
+        assert_eq!(fp_flags(0x7f80 | 1 << bit), flag);
     }
 }
 
@@ -623,6 +803,7 @@ fn conditions_of_live_flags_match_the_guest() {
                         Cond::Above => !cf && !zf,
                         Cond::Sign => sf,
                         Cond::NotSign => !sf,
+                        Cond::Parity | Cond::NotParity => panic!("ゲストの条件にはない"),
                         Cond::Less => sf != of,
                         Cond::GreaterOrEqual => sf == of,
                         Cond::LessOrEqual => zf || sf != of,

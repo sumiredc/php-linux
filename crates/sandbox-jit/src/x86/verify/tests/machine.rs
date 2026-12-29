@@ -5,6 +5,7 @@
 //!
 //! 番地の漏れは、ゲストの状態を同じにして、ホストの値だけを変えた 2 台を動かし、結果の違いで見つける。
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use super::program::{FIRST_SLOT, PC};
@@ -49,6 +50,9 @@ pub struct Flags {
 #[derive(Clone)]
 pub struct Cpu {
     pub registers: [u64; 16],
+    pub xmm: [u128; 3],
+    /// フラグは、計算した値だけで決まる別の値で代わりにする
+    pub mxcsr: u32,
     pub flags: Flags,
     /// 不定のフラグに使う。実際の値は CPU ごとに違うが、オペランドか、前のフラグだけで決まると見なす
     pub noise: Rng,
@@ -72,8 +76,8 @@ struct Entry {
 #[derive(Clone)]
 pub struct Input {
     registers: [u64; 32],
-    /// THREAD_POINTER、FLAGS、MONITOR_ADDRESS、MONITOR_SIZE
-    fields: [u64; 4],
+    /// [`FIELDS`] の順
+    fields: [u64; FIELDS.len()],
     entries: Vec<Entry>,
     pages: Vec<Vec<u8>>,
     /// V0〜V31
@@ -83,12 +87,16 @@ pub struct Input {
     retired: u64,
 }
 
-const FIELDS: [i32; 4] = [
+const FIELDS: [i32; 7] = [
     state::THREAD_POINTER,
     state::FLAGS,
     state::MONITOR_ADDRESS,
     state::MONITOR_SIZE,
+    state::FP_CONTROL,
+    state::FP_STATUS,
+    state::MXCSR,
 ];
+const MXCSR: usize = FIELDS.len() - 1;
 
 impl Input {
     pub fn random(rng: &mut Rng) -> Self {
@@ -124,7 +132,13 @@ impl Input {
         };
         Self {
             registers: std::array::from_fn(|_| value(rng)),
-            fields: std::array::from_fn(|_| value(rng)),
+            fields: {
+                let mut fields = std::array::from_fn(|_| value(rng));
+                // 多くは、浮動小数点を機械語で計算する設定にする
+                fields[MXCSR - 2] = if rng.below(4) == 0 { rng.next() } else { 0 };
+                fields[MXCSR] = 0x1f80;
+                fields
+            },
             pages: entries
                 .iter()
                 .map(|_| {
@@ -135,11 +149,36 @@ impl Input {
                     page
                 })
                 .collect(),
-            vectors: (0..512).map(|_| rng.next() as u8).collect(),
+            vectors: (0..64)
+                .flat_map(|_| float_value(rng).to_le_bytes())
+                .collect(),
             interrupt: u32::from(rng.below(4) == 0),
             retired: rng.next() >> 20,
             entries,
         }
+    }
+}
+
+/// 整数や特別な値の多い、倍精度か、下位が単精度の値
+pub fn float_value(rng: &mut Rng) -> u64 {
+    let double = match rng.below(6) {
+        0 => rng.pick(&[
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NAN,
+            f64::MIN_POSITIVE,
+            5e-324,
+        ]),
+        1 => return rng.next(),
+        2 => (rng.next() as i64) as f64,
+        3 => f64::from(rng.next() as i32) / 8.0,
+        _ => rng.below(64) as f64 / 4.0 - 8.0,
+    };
+    if rng.below(2) == 0 {
+        double.to_bits()
+    } else {
+        rng.next() << 32 | u64::from((double as f32).to_bits())
     }
 }
 
@@ -185,6 +224,38 @@ pub struct Machine<'a> {
 }
 
 type Outcome<T> = Result<T, String>;
+
+enum Scalar {
+    Single(f32),
+    Double(f64),
+}
+
+fn half_to_single(half: u16) -> f32 {
+    let (exponent, fraction) = (half >> 10 & 0x1f, f32::from(half & 0x3ff));
+    let value = match exponent {
+        0 => fraction * 2_f32.powi(-24),
+        0x1f if fraction != 0.0 => f32::NAN,
+        0x1f => f32::INFINITY,
+        _ => (1024.0 + fraction) * 2_f32.powi(i32::from(exponent) - 25),
+    };
+    if half >> 15 == 0 { value } else { -value }
+}
+
+/// 一番近い値に丸める
+fn single_to_half(single: f32) -> u16 {
+    let sign = (single.to_bits() >> 16 & 0x8000) as u16;
+    let value = f64::from(single.abs());
+    if value.is_nan() {
+        return sign | 0x7e00;
+    }
+    // 非正規化数と一番小さい正規化数は、同じ間隔で並ぶ
+    let exponent = (value.to_bits() >> 52) as i32 - 1023;
+    let exponent = exponent.max(-14);
+    let steps = (value / 2_f64.powi(exponent - 10)).round_ties_even();
+    // 次の指数への桁上がりは、足すだけで合う
+    let bits = steps + f64::from(1024 * (exponent + 14));
+    sign | bits.min(f64::from(0x7c00)) as u16
+}
 
 fn mask(bytes: u8) -> u64 {
     u64::MAX >> (64 - 8 * u32::from(bytes))
@@ -247,6 +318,8 @@ impl Cpu {
             Cond::Above => !f.cf && !f.zf,
             Cond::Sign => f.sf,
             Cond::NotSign => !f.sf,
+            Cond::Parity => f.pf,
+            Cond::NotParity => !f.pf,
             Cond::Less => f.sf != f.of,
             Cond::GreaterOrEqual => f.sf == f.of,
             Cond::LessOrEqual => f.zf || f.sf != f.of,
@@ -562,7 +635,25 @@ impl Cpu {
                 let value = self.sum(self.get(Gpr::Rax), imm as u64, false, false, 1);
                 self.write(Gpr::Rax, Part::Low8, value);
             }
-            Inst::Load { .. }
+            Inst::GprToXmm { width, dst, src } => {
+                let value = self.get(src) & mask(width_bytes(width));
+                self.xmm[dst as usize] = value.into();
+            }
+            Inst::XmmToGpr { width, dst, src } => {
+                self.write(dst, width.into(), self.xmm[src as usize] as u64);
+            }
+            Inst::ClearXmm { reg } => self.xmm[reg as usize] = 0,
+            Inst::Float { .. }
+            | Inst::MultiplyAdd { .. }
+            | Inst::CompareFloat { .. }
+            | Inst::ConvertFloat { .. }
+            | Inst::RoundFloat { .. }
+            | Inst::DoubleToInteger { .. }
+            | Inst::IntegerToFloat { .. }
+            | Inst::HalfToSingle { .. }
+            | Inst::SingleToHalf { .. } => self.float(inst),
+            Inst::StoreControl { .. }
+            | Inst::Load { .. }
             | Inst::Store { .. }
             | Inst::CompareMemory { .. }
             | Inst::CodeAddress { .. }
@@ -574,6 +665,174 @@ impl Cpu {
             | Inst::Breakpoint => panic!("{inst:?}"),
         }
         Some(())
+    }
+
+    /// スカラーの値。単精度は、倍精度で正確に表せる
+    fn scalar(&self, precision: Precision, reg: Xmm) -> f64 {
+        let bits = self.xmm[reg as usize];
+        match precision {
+            Precision::Single => f32::from_bits(bits as u32).into(),
+            Precision::Double => f64::from_bits(bits as u64),
+        }
+    }
+
+    /// 書かない部分は、元のまま残る
+    fn set_scalar(&mut self, reg: Xmm, value: Scalar) {
+        let register = &mut self.xmm[reg as usize];
+        *register = match value {
+            Scalar::Single(value) => *register & !0xffff_ffff | u128::from(value.to_bits()),
+            Scalar::Double(value) => {
+                *register & !u128::from(u64::MAX) | u128::from(value.to_bits())
+            }
+        };
+    }
+
+    /// 計算。丸めは、一番近い値だけ
+    fn float(&mut self, inst: Inst) {
+        // 起きた例外の代わり。読んだ値の全てで変わるため、混ざったホストの値は、ここにも現れる
+        for reg in inst.xmm_reads() {
+            let value = self.xmm[reg as usize];
+            let mixed = (value as u64 ^ (value >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.mxcsr |= 1 << (mixed >> 61).min(5);
+        }
+        let single = |reg: Xmm, cpu: &Self| f32::from_bits(cpu.xmm[reg as usize] as u32);
+        match inst {
+            Inst::Float {
+                precision: Precision::Double,
+                op,
+                dst,
+                src,
+            } => {
+                let [a, b] = [dst, src].map(|reg| self.scalar(Precision::Double, reg));
+                let value = match op {
+                    FloatOp::Add => a + b,
+                    FloatOp::Sub => a - b,
+                    FloatOp::Mul => a * b,
+                    FloatOp::Div => a / b,
+                    FloatOp::Sqrt => b.sqrt(),
+                };
+                self.set_scalar(dst, Scalar::Double(value));
+            }
+            Inst::Float {
+                precision: Precision::Single,
+                op,
+                dst,
+                src,
+            } => {
+                let [a, b] = [dst, src].map(|reg| single(reg, self));
+                let value = match op {
+                    FloatOp::Add => a + b,
+                    FloatOp::Sub => a - b,
+                    FloatOp::Mul => a * b,
+                    FloatOp::Div => a / b,
+                    FloatOp::Sqrt => b.sqrt(),
+                };
+                self.set_scalar(dst, Scalar::Single(value));
+            }
+            Inst::MultiplyAdd {
+                precision,
+                negate_product,
+                negate_addend,
+                dst,
+                a,
+                b,
+            } => {
+                let value = if precision == Precision::Double {
+                    let [c, a, b] = [dst, a, b].map(|reg| self.scalar(precision, reg));
+                    let a = if negate_product { -a } else { a };
+                    Scalar::Double(a.mul_add(b, if negate_addend { -c } else { c }))
+                } else {
+                    let [c, a, b] = [dst, a, b].map(|reg| single(reg, self));
+                    let a = if negate_product { -a } else { a };
+                    Scalar::Single(a.mul_add(b, if negate_addend { -c } else { c }))
+                };
+                self.set_scalar(dst, value);
+            }
+            Inst::CompareFloat {
+                precision, a, b, ..
+            } => {
+                let order = self
+                    .scalar(precision, a)
+                    .partial_cmp(&self.scalar(precision, b));
+                self.flags = Flags {
+                    cf: matches!(order, None | Some(Ordering::Less)),
+                    zf: matches!(order, None | Some(Ordering::Equal)),
+                    pf: order.is_none(),
+                    ..Flags::default()
+                };
+            }
+            Inst::ConvertFloat { from, dst, src } => {
+                let value = self.scalar(from, src);
+                self.set_scalar(
+                    dst,
+                    match from {
+                        Precision::Single => Scalar::Double(value),
+                        Precision::Double => Scalar::Single(value as f32),
+                    },
+                );
+            }
+            Inst::RoundFloat {
+                precision,
+                to,
+                dst,
+                src,
+                ..
+            } => {
+                let value = self.scalar(precision, src);
+                let value = match to {
+                    RoundTo::Nearest | RoundTo::Current => value.round_ties_even(),
+                    RoundTo::Down => value.floor(),
+                    RoundTo::Up => value.ceil(),
+                    RoundTo::Zero => value.trunc(),
+                };
+                self.set_scalar(
+                    dst,
+                    match precision {
+                        Precision::Single => Scalar::Single(value as f32),
+                        Precision::Double => Scalar::Double(value),
+                    },
+                );
+            }
+            Inst::DoubleToInteger { width, dst, src } => {
+                let value = self.scalar(Precision::Double, src).trunc();
+                let limit = 2_f64.powi(8 * i32::from(width_bytes(width)) - 1);
+                let value = if (-limit..limit).contains(&value) {
+                    value as i64
+                } else {
+                    -limit as i64
+                };
+                self.write(dst, width.into(), value as u64);
+            }
+            Inst::IntegerToFloat {
+                precision,
+                dst,
+                src,
+            } => {
+                let value = self.get(src) as i64;
+                self.set_scalar(
+                    dst,
+                    match precision {
+                        Precision::Single => Scalar::Single(value as f32),
+                        Precision::Double => Scalar::Double(value as f64),
+                    },
+                );
+            }
+            Inst::HalfToSingle { dst, src } => {
+                let halves = self.xmm[src as usize];
+                self.xmm[dst as usize] = (0..4).fold(0, |all, lane| {
+                    let half = (halves >> (16 * lane)) as u16;
+                    all | u128::from(half_to_single(half).to_bits()) << (32 * lane)
+                });
+            }
+            Inst::SingleToHalf { dst, src } => {
+                let singles = self.xmm[src as usize];
+                self.xmm[dst as usize] = (0..4).fold(0, |all, lane| {
+                    let single = f32::from_bits((singles >> (32 * lane)) as u32);
+                    all | u128::from(single_to_half(single)) << (16 * lane)
+                });
+            }
+            _ => panic!("{inst:?}"),
+        }
     }
 
     fn alu_to(&mut self, width: Width, op: AluOp, dst: Gpr, b: u64) {
@@ -661,6 +920,8 @@ impl<'a> Machine<'a> {
             speculative: false,
             cpu: Cpu {
                 registers,
+                xmm: std::array::from_fn(|_| u128::from(rng.next()) << 64 | u128::from(rng.next())),
+                mxcsr: input.fields[MXCSR] as u32,
                 flags,
                 noise: Rng(noise),
             },
@@ -753,6 +1014,10 @@ impl<'a> Machine<'a> {
                 Inst::Store { size, mem, src } => {
                     let value = self.cpu.get(src) & mask(size.bytes());
                     self.write(at, self.cpu.address(mem), size, value)?;
+                }
+                Inst::StoreControl { mem } => {
+                    let address = self.cpu.address(mem);
+                    self.write(at, address, Size::B4, self.cpu.mxcsr.into())?;
                 }
                 Inst::CompareMemory { reg, mem } => {
                     let address = self.cpu.address(mem);
@@ -1010,7 +1275,14 @@ impl<'a> Machine<'a> {
 }
 
 /// 終わり、進んだ数、ゲストの状態。FLAGS は、意味のあるビットだけ
-type Visible = (End, i64, [u64; 32], [u64; 4], Vec<Vec<u8>>, Vec<u8>);
+type Visible = (
+    End,
+    i64,
+    [u64; 32],
+    [u64; FIELDS.len()],
+    Vec<Vec<u8>>,
+    Vec<u8>,
+);
 
 fn visible(machine: Machine, end: End) -> Visible {
     let used = machine.budget - machine.cpu.get(Gpr::R14) as i64;
@@ -1021,6 +1293,8 @@ fn visible(machine: Machine, end: End) -> Visible {
         vectors,
         ..
     } = machine.input;
+    // 戻るときに、共通コードが書く
+    fields[MXCSR] = machine.cpu.mxcsr.into();
     fields[1] &= !0xffff | 0xc101;
     (end, used, registers, fields, pages, vectors)
 }

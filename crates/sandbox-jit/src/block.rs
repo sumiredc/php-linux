@@ -4,7 +4,7 @@
 //!
 //! ブロックは、1 つのページの中の続いた命令で、長くても [`MAX_INSNS`] 個。次のどれかで終わる。
 //!
-//! - 必ず分岐する命令か SVC の後 ([`crate::insn::Insn::ends_block`])
+//! - 必ず分岐する命令か SVC、FPCR か FPSR に書く命令の後 ([`crate::insn::Insn::ends_block`])
 //! - kwemu に任せる命令の前
 //!
 //! 条件分岐では終わらず、分岐しない側を続ける。機械語は次の順になる。
@@ -72,7 +72,8 @@ pub struct LinkRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Stub {
-    /// 理由と pc を受け取り、実行ループに戻る
+    /// 理由と pc を受け取り、実行ループに戻る。理由は [`ExitReason::Syscall`]、[`ExitReason::Control`]、
+    /// [`ExitReason::Status`] のどれか
     Exit,
     /// ゲストの pc を受け取り、その機械語へ飛ぶ。
     ///
@@ -114,8 +115,12 @@ pub enum ExitReason {
     Miss = 5,
     /// 自分の先頭へ戻る所で、割り込みのワードが 0 でない。ブロックの、ホストの番地
     LoopInterrupt = 6,
-    /// 実行ループが 1 命令を実行する (揃っていない排他アクセスなど)。[`Site`] の、ホストの番地
+    /// 実行ループが 1 命令を実行する (揃っていない排他アクセス、浮動小数点の NaN など)。[`Site`] の、ホストの番地
     Step = 7,
+    /// FPCR に書いた。次に入るときに、新しい丸めが MXCSR に入る。その次のゲストの pc
+    Control = 8,
+    /// FPSR に書いた。それまでに MXCSR に残ったフラグは捨てる。その次のゲストの pc
+    Status = 9,
 }
 
 impl ExitReason {
@@ -128,6 +133,8 @@ impl ExitReason {
             Self::Miss,
             Self::LoopInterrupt,
             Self::Step,
+            Self::Control,
+            Self::Status,
         ]
         .into_iter()
         .find(|reason| *reason as u64 == value)

@@ -9,7 +9,9 @@
 //! フラグを変える物の前か、ブロックを出る前に、まだ読まれうるなら状態に書く ([`Builder::flush`])。
 
 use super::*;
-use crate::insn::{Condition, Data, LogicOp, Operand, Reg, Shift, SystemRegister, SystemValue};
+use crate::insn::{
+    Condition, Data, Float, LogicOp, Operand, Reg, Shift, SignOp, SystemRegister, SystemValue,
+};
 
 // C は x86 の引き算の CF (ARM の逆) で持つ
 const HOST_N: u32 = 15;
@@ -110,6 +112,18 @@ fn flags_use(insn: &Insn) -> Use {
             data if is_copy(data) => Use::Kept,
             _ => Use::Lost,
         },
+        Insn::Float(float) => match float {
+            Float::Select { .. } => Use::Read,
+            Float::Constant { .. }
+            | Float::FromGeneral { .. }
+            | Float::ToGeneral { .. }
+            | Float::Sign {
+                op: SignOp::Copy, ..
+            } => Use::Kept,
+            Float::Sign { .. } => Use::Lost,
+            // 途中で kwemu に任せるときに、前のフラグが状態にあるようにする。比較も同じ
+            _ => Use::Stored,
+        },
         _ => Use::Stored,
     }
 }
@@ -182,6 +196,8 @@ fn inverse(cond: Cond) -> Cond {
         Cond::Above => Cond::BelowOrEqual,
         Cond::Sign => Cond::NotSign,
         Cond::NotSign => Cond::Sign,
+        Cond::Parity => Cond::NotParity,
+        Cond::NotParity => Cond::Parity,
         Cond::Less => Cond::GreaterOrEqual,
         Cond::GreaterOrEqual => Cond::Less,
         Cond::LessOrEqual => Cond::Greater,
@@ -273,11 +289,7 @@ impl Builder {
         otherwise: u8,
         compare: impl FnOnce(&mut Self),
     ) {
-        let constant = |builder: &mut Self| {
-            let flags = pack_flags(u32::from(otherwise) << 28);
-            builder.asm.set(Gpr::Rax, flags);
-            builder.restore_flags();
-        };
+        let constant = |builder: &mut Self| builder.set_constant_flags(otherwise);
         match self.test(condition) {
             Test::Always => compare(self),
             Test::Never => constant(self),
@@ -291,6 +303,12 @@ impl Builder {
             }
         }
         self.set_flags(Kind::Sub);
+    }
+
+    /// ホストのフラグを、[`Kind::Sub`] の `nzcv` にする。RAX を使う。
+    pub(super) fn set_constant_flags(&mut self, nzcv: u8) {
+        self.asm.set(Gpr::Rax, pack_flags(u32::from(nzcv) << 28));
+        self.restore_flags();
     }
 
     /// CF を、ADC と SBB (`sub`) に渡す値にする。ゲストの C か、その逆。RDX を使う。

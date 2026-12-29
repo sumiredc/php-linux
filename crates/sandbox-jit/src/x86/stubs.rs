@@ -1,7 +1,6 @@
 //! 全てのブロックで使う共通コード ([`Stub`]) と、Rust からの出入口。
 //!
 //! go-linux の `internal/translate` の `x86stubs.go` と `enter_amd64.s` を手本にした (`LICENSE-go-linux`)。
-//! 浮動小数点と CASP に使う物はまだない。
 //!
 //! # 機械語の決まり
 //!
@@ -26,9 +25,10 @@
 //! [`enter`] で入り、[`Stub::Exit`] の RET だけで戻る。
 //!
 //! - 呼び出し規約が保存を求めるレジスタは、[`enter`] が全て守る。
-//! - スタックは [`enter`] の 56 バイトだけを使う。機械語は、入口の戻り番地を RET で読む他は、スタックに触らない。
-//! - MXCSR と x87 の設定、DF は変えない。ゲストの浮動小数点を足すときは、[`Stub::Exit`] で元に戻す。
-//!   算術のフラグは、戻った後は不定になる (呼び出し規約どおり)。
+//! - スタックは [`enter`] の 64 バイトだけを使う。機械語は、入口の戻り番地を RET で読む他は、スタックに触らない。
+//! - MXCSR は、[`enter`] が [`state::MXCSR`] の値に替え、戻る前に、その時の値を同じ欄に書いて、元に戻す。機械語は
+//!   書き換えない。どの理由で戻るときも [`enter`] を通るので、Rust と C のコードには、ゲストの丸めもフラグも見えない。
+//!   x87 の設定と DF は変えない。算術のフラグと XMM は、戻った後は不定になる (呼び出し規約どおり)。
 //! - 機械語から関数は呼ばない。kwemu もタスクの切り替えも、戻った後に Rust から行う。そのため、タスクが中断や
 //!   trap で捨てられるときに、スタックに機械語のフレームが残っていることはない。
 //! - 機械語の中のアクセス違反と例外は、変換器か検証器の不具合で、ゲストの正しい動作では起きない。ワーカーは
@@ -341,8 +341,7 @@ pub fn aim_stub(code: &mut [u8], at: usize, offset: i64) -> bool {
 /// 機械語に入り、[`Stub::Exit`] で戻るまで動かす。命令数の残りを返す。
 ///
 /// 汎用レジスタを消すのは、Rust が残した値 (書き込み用の写しの番地など) を機械語に渡さないため。XMM は消さず、同じ値が
-/// 残っていることがある。今の機械語は XMM を使わない。ベクトルを足すとき (#57) に、ここで消すか、検証器で
-/// 読む前に書くことを確かめる。
+/// 残っていることがある。読む前に書くことを、検証器が確かめる。
 ///
 /// [`PINS`] は入口で読み込むが、その前にも消す。CPU が分岐を予測して先にブロックを動かしたときに、Rust の値を
 /// ゲストの値として使わせない。
@@ -351,6 +350,8 @@ pub fn aim_stub(code: &mut [u8], at: usize, offset: i64) -> bool {
 ///
 /// - `entry` は、実行できる所に置いた [`Common::entry`]、`block` は、同じ領域に置いた正しいブロックであること。
 /// - `base` は、[`crate::state::State`] の基準の番地で、機械語が触る欄と表が全て正しいこと。
+/// - [`state::MXCSR`] は、[`state::MXCSR_DEFAULT`] の丸めだけを変えた値であること。予約されたビットがあると、
+///   例外になる。
 /// - 書いた後の [`synchronize`] が済んでいること。
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
@@ -361,6 +362,9 @@ pub unsafe extern "sysv64" fn enter(entry: u64, block: u64, base: u64, budget: i
         "push r13",
         "push r14",
         "push r15",
+        "push rax",
+        "stmxcsr [rsp]",
+        "ldmxcsr [rdx + {mxcsr}]",
         "mov rax, rsi",
         "mov r15, rdx",
         "mov r14, rcx",
@@ -376,6 +380,9 @@ pub unsafe extern "sysv64" fn enter(entry: u64, block: u64, base: u64, budget: i
         "xor r12d, r12d",
         "xor r13d, r13d",
         "call rdx",
+        "stmxcsr [r15 + {mxcsr}]",
+        "ldmxcsr [rsp]",
+        "pop rax",
         "mov rax, r14",
         "pop r15",
         "pop r14",
@@ -383,6 +390,7 @@ pub unsafe extern "sysv64" fn enter(entry: u64, block: u64, base: u64, budget: i
         "pop r12",
         "pop rbx",
         "ret",
+        mxcsr = const state::MXCSR,
     )
 }
 

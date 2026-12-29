@@ -168,6 +168,7 @@ fn effect(pc: u64, word: u32, insn: Option<&Insn>, registers: &[u64; 32]) -> Eff
         // 命令を足したときに見落とさないように、書かない物も並べる
         Some(
             Insn::Data(_)
+            | Insn::Float(_)
             | Insn::Address { .. }
             | Insn::Branch { .. }
             | Insn::BranchIf { .. }

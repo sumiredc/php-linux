@@ -501,7 +501,7 @@ fn state_of_each_task_is_kept() {
                 (KIND_SYSCALL, 5, 0)
             );
             assert_eq!(guest.regs(THREAD_POINTER), tpidr);
-            assert_eq!(guest.nzcv(), nzcv as u32);
+            assert_eq!(guest.regs_half(NZCV), nzcv as u32);
             assert_eq!(
                 (guest.regs(8 * 6), guest.regs(8 * 31)),
                 (tpidr + 1, tpidr + 2)
