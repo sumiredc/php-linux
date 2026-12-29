@@ -302,7 +302,7 @@ fn events_match_kwemu() {
                 }
             }
         }
-        assert!(lab.stats().translated > 10_000);
+        assert!(!TRANSLATES || lab.stats().translated > 10_000);
         lab.finish();
     });
 }
@@ -334,12 +334,15 @@ fn an_interrupt_stops_an_endless_loop() {
             assert_eq!(seen.kind, INTERRUPTED, "{program:x?}");
             assert!(start.elapsed() < Duration::from_secs(10));
             assert_eq!(u64::MAX - seen.cpu[0], seen.cpu[1] - 1000);
-            assert_eq!(lab.stats().kwemu, before.kwemu);
+            assert!(!TRANSLATES || lab.stats().kwemu == before.kwemu);
         }
         lab.put(lab.irq, 0);
         lab.finish();
     });
 }
+
+/// 変換できるホストか。できなければ全て kwemu で動くため、機械語で動いたことは確かめない。結果は同じに比べる。
+const TRANSLATES: bool = cfg!(target_arch = "x86_64");
 
 const ROUNDS: u64 = if cfg!(debug_assertions) { 2000 } else { 20_000 };
 
@@ -359,7 +362,7 @@ fn random_kernels_and_guests_match_kwemu() {
             });
         }
         println!("機械語の命令 {translated}、出来事 {:?}", kinds.get());
-        assert!(translated > 20 * ROUNDS);
+        assert!(!TRANSLATES || translated > 20 * ROUNDS);
         assert!(kinds.get().iter().all(|count| *count > 100));
         lab.finish();
     });
