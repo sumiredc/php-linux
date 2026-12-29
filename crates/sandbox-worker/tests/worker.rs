@@ -938,6 +938,13 @@ mod linked {
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             for status in worker.threads("status") {
                 assert!(status.contains("\nNoNewPrivs:\t1\n"), "{status}");
+                // 普通のユーザーでは元から空なので、root で動かしたときに意味がある
+                for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+                    assert!(
+                        status.contains(&format!("\n{set}:\t0000000000000000\n")),
+                        "{status}"
+                    );
+                }
             }
             for (name, limit) in [
                 ("Max core file size", 0),
