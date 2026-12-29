@@ -359,6 +359,8 @@ pub(crate) mod tests {
                     let prepared = prepare();
                     let (on, off) = (1 as libc::c_ulong, 0 as libc::c_ulong);
                     assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, off, off, off), 0);
+                    // ワーカーと同じ。終わるたびにコアダンプの処理が動くと、CI では 1 回に 0.1 秒かかる
+                    assert_eq!(libc::prctl(libc::PR_SET_DUMPABLE, off, off, off, off), 0);
                     apply().unwrap();
                     body(prepared);
                 }));
