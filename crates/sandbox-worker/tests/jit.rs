@@ -53,7 +53,7 @@ mod linked {
 
     const INSTRUCTIONS: &[Case] = &[
         Case {
-            kwemu_per_round: || common_kwemu(12, 0),
+            kwemu_per_round: || common_kwemu(13, 0),
             ..Case::new("integer")
         },
         Case {
@@ -82,7 +82,10 @@ mod linked {
             kwemu_per_round: || common_kwemu(4, 3 + 14),
             ..Case::new("system")
         },
-        Case::new("atomic"),
+        Case {
+            kwemu_per_round: || common_kwemu(8, 0),
+            ..Case::new("atomic")
+        },
         Case::new("float"),
         Case {
             // 読み書きの他の、ベクトルの命令
@@ -407,6 +410,37 @@ mod linked {
         assert_ne!(sums.lines().next(), sums.lines().nth(1));
         assert_eq!(actual.text(), expected.text());
         assert_eq!(machines[1].handle.jit_stats().refused, 0);
+    }
+
+    /// 複数のスレッドが、排他アクセスと LSE で同じメモリを数える。切り替わる所によらず、合計は決まる。
+    #[test]
+    fn threads_share_atomic_counters() {
+        let program = build("threads", &source("threads.S"));
+        let expected = {
+            let machine = boot(None);
+            install(&machine, &program);
+            rounds(&machine, ROUNDS)
+        };
+        assert_eq!((&expected.end, &expected.stderr[..]), (&SUCCESS, &[][..]));
+        for settings in [JitSettings::FIRST_RUN, JitSettings::default()] {
+            let machine = boot(Some(settings));
+            install(&machine, &program);
+            let (actual, stats) = counted(&machine, || rounds(&machine, ROUNDS));
+            assert_eq!(actual.end, SUCCESS);
+            assert_eq!(compare(&expected.stdout, &actual.stdout), []);
+            assert_eq!(stats.refused, 0);
+            report(&format!("スレッド: {stats:?}"));
+            if cfg!(target_arch = "x86_64") {
+                check_percent(stats, 99).unwrap();
+            }
+        }
+        // 最後の周の終わりの、data の始め。3 スレッド × 1,000 回 × 周の数
+        let data = &expected.stdout[expected.stdout.len() - 8192..];
+        let total = 3000 * ROUNDS as u64;
+        let totals = [1, 0, 1, 2, 5, 3, 0, 7, 1, 9].map(|step| step * total);
+        for (index, (bytes, total)) in data.chunks(8).zip(totals).enumerate() {
+            assert_eq!(bytes, total.to_le_bytes(), "{index}");
+        }
     }
 
     /// 終わらないプログラムも、ゲストの時計で止まり、他のプロセスは動き続ける。

@@ -5,12 +5,14 @@ const NOP: u32 = 0xd503_201f;
 const UNTRANSLATED: u32 = 0xd538_0601;
 const PC: u64 = 0x40_0000;
 
+const ALL: Features = Features::from_bits(u64::MAX);
+
 fn registers() -> [u64; 32] {
     std::array::from_fn(|number| 0x1000 * number as u64)
 }
 
 fn count(words: &[u32], extent: Extent) -> u64 {
-    let stretch = stretch(PC, words, extent, &registers(), |_| false);
+    let stretch = stretch(PC, words, ALL, extent, &registers(), |_| false);
     assert!(!stretch.changes_code);
     stretch.count
 }
@@ -53,15 +55,21 @@ fn stores_are_located() {
         (0xad00_0440, at(0x2000, 32)),   // stp q0, q1, [x2]
         (0xd50b_7422, at(0x2000, 64)),   // dc zva, x2
         (0xc89f_fc41, at(0x2000, 8)),    // stlr x1, [x2]
-        (0x8805_7c41, at(0x2000, 64)),   // stxr w5, w1, [x2]
-        (0xc825_7c41, at(0x2000, 64)),   // stxp w5, x1, xzr, [x2]
+        (0x8805_7c41, at(0x2000, 4)),    // stxr w5, w1, [x2]
+        (0x0805_7c41, at(0x2000, 1)),    // stxrb w5, w1, [x2]
+        (0xc825_7c41, at(0x2000, 16)),   // stxp w5, x1, xzr, [x2]
+        (0x8825_fc41, at(0x2000, 8)),    // stlxp w5, w1, wzr, [x2]
+        (0xc805_7fe1, at(0x1_f000, 8)),  // stxr w5, x1, [sp]
         (0x4c00_2040, at(0x2000, 64)),   // st1 {v0.16b-v3.16b}, [x2]
         (0x4c9f_7040, at(0x2000, 64)),   // st1 {v0.16b}, [x2], #16
         (0x0d00_0040, at(0x2000, 64)),   // st1 {v0.b}[0], [x2]
-        (0xb823_0041, at(0x2000, 64)),   // ldadd w3, w1, [x2]
-        (0xf823_8041, at(0x2000, 64)),   // swp x3, x1, [x2]
-        (0xc8a3_7c41, at(0x2000, 64)),   // cas x3, x1, [x2]
-        (0x4824_7c40, at(0x2000, 64)),   // casp x4, x5, x0, x1, [x2]
+        (0xb823_0041, at(0x2000, 4)),    // ldadd w3, w1, [x2]
+        (0x7823_7041, at(0x2000, 2)),    // lduminh w3, w1, [x2]
+        (0xf823_8041, at(0x2000, 8)),    // swp x3, x1, [x2]
+        (0xc8a3_7c41, at(0x2000, 8)),    // cas x3, x1, [x2]
+        (0x08e3_fc41, at(0x2000, 1)),    // casalb w3, w1, [x2]
+        (0x4824_7c40, at(0x2000, 16)),   // casp x4, x5, x0, x1, [x2]
+        (0x0824_7c40, at(0x2000, 8)),    // casp w4, w5, w0, w1, [x2]
         (0xf940_0441, None),             // ldr x1, [x2, #8]
         (0x885f_7c41, None),             // ldxr w1, [x2]
         (0x4e08_1d60, None),             // mov v0.d[0], x11
@@ -70,7 +78,7 @@ fn stores_are_located() {
     ] {
         for reaches in [false, true] {
             let mut seen = None;
-            let stretch = stretch(PC, &[word], Extent::One, &registers(), |target| {
+            let stretch = stretch(PC, &[word], ALL, Extent::One, &registers(), |target| {
                 seen = Some(target);
                 reaches
             });
@@ -80,6 +88,39 @@ fn stores_are_located() {
             assert_eq!(stretch.changes_code, changes, "{word:#x}");
         }
     }
+}
+
+/// 有効でない拡張の命令は解読しない。kwemu が違法な命令にするが、書くとしても届く範囲を見ておく。
+#[test]
+fn disabled_atomics_are_still_located() {
+    // ldadd w3, w1, [x2]; swp x3, x1, [x2]; cas x3, x1, [x2]; casp x4, x5, x0, x1, [x2]
+    for word in [0xb823_0041, 0xf823_8041, 0xc8a3_7c41, 0x4824_7c40] {
+        assert_eq!(translatable(word, Features::NONE), None);
+        assert!(translatable(word, Features::LSE).is_some());
+        let mut seen = None;
+        let words = [word, NOP];
+        let stretch = stretch(
+            PC,
+            &words,
+            Features::NONE,
+            Extent::Untranslated,
+            &registers(),
+            |target| {
+                seen = Some(target);
+                false
+            },
+        );
+        assert_eq!(stretch.count, 1);
+        let expected = Target {
+            address: 0x2000,
+            bytes: 64,
+            write: true,
+        };
+        assert_eq!(seen, Some(expected), "{word:#x}");
+    }
+    const CRC32X: u32 = 0x9ac3_4c41; // crc32x w1, w2, x3
+    assert_eq!(translatable(CRC32X, Features::LSE), None);
+    assert!(translatable(CRC32X, Features::CRC32).is_some());
 }
 
 /// 番地の分からない書き込みと、カーネルの書いたコードを見せる命令は、コードを変えると見なす。
@@ -93,7 +134,9 @@ fn unknown_effects_change_code() {
         0xd920_0841, // stg x1, [x2]
     ] {
         let words = [UNTRANSLATED, word, UNTRANSLATED, UNTRANSLATED];
-        let stretch = stretch(PC, &words, Extent::Untranslated, &registers(), |_| false);
+        let stretch = stretch(PC, &words, ALL, Extent::Untranslated, &registers(), |_| {
+            false
+        });
         // 続きの命令は、もう違うかもしれない
         let expected = Stretch {
             count: 2,
@@ -133,7 +176,7 @@ fn stores_wait_for_their_addresses() {
         (0x9100_4042, 0x885f_7c41, 2),
     ] {
         let mut stores = 0;
-        let stretch = stretch(PC, &[first, store], Extent::Cold, &registers(), |_| {
+        let stretch = stretch(PC, &[first, store], ALL, Extent::Cold, &registers(), |_| {
             stores += 1;
             false
         });
@@ -144,6 +187,7 @@ fn stores_wait_for_their_addresses() {
     let stretch = stretch(
         PC,
         &[NOP, STORE, NOP, NOP],
+        ALL,
         Extent::Cold,
         &registers(),
         |_| true,

@@ -3,7 +3,7 @@ use super::super::verify::verify;
 use super::flags::test_of;
 use super::*;
 use crate::insn::{
-    Access, AccessOp, AddressMode, AtomicOp, BitfieldOp, DataRegisters, ExclusiveOp,
+    Access, AccessOp, AddressMode, AtomicOp, BitfieldOp, Data, DataRegisters, ExclusiveOp,
     Extend as GuestExtend, LogicOp, Operand, Shift, UnaryOp as Bits,
 };
 use crate::x86::decode::decode;
@@ -89,7 +89,19 @@ pub fn with_side_exit(
 }
 
 /// 変換できる命令の形の数。[`any`] の番号
-const FORMS: usize = 39;
+const FORMS: usize = 43;
+
+const ATOMICS: [AtomicOp; 9] = [
+    AtomicOp::Add,
+    AtomicOp::Clear,
+    AtomicOp::Xor,
+    AtomicOp::Or,
+    AtomicOp::SignedMax,
+    AtomicOp::SignedMin,
+    AtomicOp::UnsignedMax,
+    AtomicOp::UnsignedMin,
+    AtomicOp::Swap,
+];
 
 /// `form` 番の形の命令。他の欄は `below` (その数より小さい乱数) で決める
 fn any(form: usize, below: &mut dyn FnMut(usize) -> usize) -> Insn {
@@ -368,6 +380,61 @@ fn any(form: usize, below: &mut dyn FnMut(usize) -> usize) -> Insn {
             let register = [SystemRegister::Flags, SystemRegister::ThreadPointer][below(2)];
             return Insn::WriteSystem { rt: rn, register };
         }
+        38 => Data::Crc32 {
+            castagnoli: sub,
+            size: below(4) as u8,
+            rd,
+            rn,
+            rm,
+        },
+        39 if below(8) == 0 => return Insn::ClearExclusive,
+        39 => {
+            return Insn::Exclusive {
+                op: if sub {
+                    ExclusiveOp::Load
+                } else {
+                    ExclusiveOp::Store { status: ra }
+                },
+                size: if link { 2 + below(2) } else { below(4) } as u8,
+                data: if link {
+                    DataRegisters::GeneralPair(rd, rm)
+                } else {
+                    DataRegisters::General(rd)
+                },
+                base: from,
+            };
+        }
+        40 => {
+            return Insn::Atomic {
+                op: ATOMICS[below(ATOMICS.len())],
+                size: below(4) as u8,
+                rs: rm,
+                rt: rd,
+                base: from,
+            };
+        }
+        41 => {
+            let pair = |first| match first {
+                Reg::X(number @ 0..30) => {
+                    DataRegisters::GeneralPair(Reg::X(number & !1), Reg::X(number | 1))
+                }
+                _ => DataRegisters::GeneralPair(Reg::X(30), Reg::Zr),
+            };
+            return Insn::CompareSwap {
+                size: if link { 2 + below(2) } else { below(4) } as u8,
+                expected: if link {
+                    pair(rm)
+                } else {
+                    DataRegisters::General(rm)
+                },
+                new: if link {
+                    pair(rd)
+                } else {
+                    DataRegisters::General(rd)
+                },
+                base: from,
+            };
+        }
         _ => {
             return match below(4) {
                 0 => Insn::Branch { link, offset },
@@ -435,8 +502,7 @@ fn every_instruction_passes_the_verifier() {
 /// kwemu に任せる物は、理由と一緒に [`supports`] にある。
 #[test]
 fn other_instructions_are_left_to_kwemu() {
-    let (x0, base) = (Reg::X(0), Reg::X(1));
-    let data = DataRegisters::General(x0);
+    let x0 = Reg::X(0);
     let system = |register| {
         [
             Insn::ReadSystem {
@@ -446,40 +512,8 @@ fn other_instructions_are_left_to_kwemu() {
             Insn::WriteSystem { rt: x0, register },
         ]
     };
-    let others = [
-        Insn::Data(Data::Crc32 {
-            castagnoli: false,
-            size: 0,
-            rd: x0,
-            rn: x0,
-            rm: x0,
-        }),
-        Insn::ClearExclusive,
-        Insn::Exclusive {
-            op: ExclusiveOp::Load,
-            size: 3,
-            data,
-            base,
-        },
-        Insn::Atomic {
-            op: AtomicOp::Add,
-            size: 3,
-            rs: x0,
-            rt: x0,
-            base,
-        },
-        Insn::CompareSwap {
-            size: 3,
-            expected: data,
-            new: data,
-            base,
-        },
-    ];
-    for insn in others
-        .into_iter()
-        .chain(system(SystemRegister::Fpcr))
-        .chain(system(SystemRegister::Fpsr))
-    {
+    let others = [SystemRegister::Fpcr, SystemRegister::Fpsr].map(system);
+    for insn in others.into_iter().flatten() {
         assert!(!supports(&insn), "{insn:?}");
     }
 }
@@ -487,12 +521,19 @@ fn other_instructions_are_left_to_kwemu() {
 /// 1 つのブロックで一番長くなる物も、長さの上限に収まる。
 #[test]
 fn the_longest_blocks_fit() {
-    for insn in one_of_each() {
+    let longest = Insn::Data(Data::Crc32 {
+        castagnoli: false,
+        size: 3,
+        rd: Reg::X(4),
+        rn: Reg::X(5),
+        rm: Reg::X(6),
+    });
+    for insn in one_of_each().into_iter().chain([longest]) {
         let count = if insn.ends_block() { 1 } else { MAX_INSNS };
         for metered in [false, true] {
             let translation = translate(PC, &vec![insn; count], metered);
             check(PC, &translation);
-            assert!(translation.code.len() < crate::block::MAX_CODE / 4);
+            assert!(translation.code.len() < crate::block::MAX_CODE / 2);
         }
     }
 }

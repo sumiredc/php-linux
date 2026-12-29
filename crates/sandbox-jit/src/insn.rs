@@ -63,7 +63,7 @@ pub enum Insn {
     /// LDXR、STXR、その組と、LDAXR、STLXR など。組なら全体の大きさに揃っていない番地は、
     /// `KW_EV_MISALIGNED` になる。読んだ値は 64 ビットにゼロ拡張する
     ///
-    /// kwemu のモニタと状態が分かれるため、JIT が自分のモニタを持つなら、kwemu には実行させない
+    /// モニタは kwemu と同じ物を使う (`crate::engine`)
     Exclusive {
         op: ExclusiveOp,
         /// レジスタ 1 つ分のバイト数の log2

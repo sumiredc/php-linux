@@ -10,8 +10,8 @@ use std::{io, process, thread};
 
 use super::*;
 use crate::block::{Site, Stub, StubRef};
+use crate::decode::decode;
 use crate::guest::Permission;
-use crate::lend::decoded;
 use crate::state;
 use crate::x86::asm::Assembler;
 use crate::x86::registers::{ARGUMENT, BUDGET as BUDGET_REGISTER};
@@ -140,7 +140,7 @@ impl Machine {
                 // SAFETY: ページの全体が線形メモリに収まり、その中の 8 バイト
                 unsafe { target.write_unaligned(guest.regs(8 * 6)) };
             }
-            let offset = match decoded(word) {
+            let offset = match decode(word, Features::NONE) {
                 Some(Insn::Branch { offset, .. }) => offset,
                 _ => 4,
             };
