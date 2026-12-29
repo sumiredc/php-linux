@@ -8,6 +8,6 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# 機械語のメモリの確保に使う。aarch64 に対応するときは、条件を外す
-[target.'cfg(target_arch = "x86_64")'.dependencies]
+# 機械語のメモリの確保に使う
+[dependencies]
 libc = "0.2"

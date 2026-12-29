@@ -332,7 +332,7 @@ fn events_match_kwemu() {
                 }
             }
         }
-        assert!(!TRANSLATES || lab.stats().translated > 10_000);
+        assert!(lab.stats().translated > 10_000);
         lab.finish();
     });
 }
@@ -364,15 +364,16 @@ fn an_interrupt_stops_an_endless_loop() {
             assert_eq!(seen.kind, INTERRUPTED, "{program:x?}");
             assert!(start.elapsed() < Duration::from_secs(10));
             assert_eq!(u64::MAX - seen.cpu[0], seen.cpu[1] - 1000);
-            assert!(!TRANSLATES || lab.stats().kwemu == before.kwemu);
+            assert_eq!(lab.stats().kwemu, before.kwemu);
         }
         lab.put(lab.irq, 0);
         lab.finish();
     });
 }
 
-/// 変換できるホストか。できなければ全て kwemu で動くため、機械語で動いたことは確かめない。結果は同じに比べる。
-const TRANSLATES: bool = cfg!(target_arch = "x86_64");
+/// 読み書き、アトミック、CRC32 も変換し、ブロックをつなぐホストか。どれもしなければ、それらが機械語で動いたことは確かめない。
+/// 結果は同じに比べる。
+const MEMORY_AND_LINKS: bool = cfg!(target_arch = "x86_64");
 
 const ROUNDS: u64 = if cfg!(debug_assertions) { 2000 } else { 20_000 };
 
@@ -386,7 +387,7 @@ fn exclusive_sequences_match_kwemu() {
 /// 既定の設定では、始めの数回は kwemu が動かす。LDXR と STXR の片方だけが機械語になっても、結果は変わらない。
 #[test]
 fn exclusive_sequences_match_kwemu_by_default() {
-    let exit = boot(JitSettings::default(), exclusive_sequences);
+    let exit = boot(JitSettings::REPEATED, exclusive_sequences);
     assert_eq!(exit, Exit::Halt(Halt::Halt));
 }
 
@@ -488,7 +489,7 @@ fn exclusive_sequences(lab: &Lab) {
         });
     }
     println!("機械語の命令 {translated}");
-    assert!(!TRANSLATES || translated > 10_000);
+    assert!(!MEMORY_AND_LINKS || translated > 10_000);
     lab.finish();
 }
 
@@ -521,10 +522,10 @@ fn an_exclusive_loop_runs_only_in_machine_code() {
             let seen = lab.run(jit, 0, 100_000);
             assert_eq!(seen.kind, KIND_SYSCALL);
             assert_eq!(lab.word(lab.page(DATA)), 1000);
-            assert!(!TRANSLATES || lab.stats().kwemu == before.kwemu);
+            assert!(!MEMORY_AND_LINKS || lab.stats().kwemu == before.kwemu);
             vec![seen]
         });
-        assert!(!TRANSLATES || translated == 6001);
+        assert!(!MEMORY_AND_LINKS || translated == 6001);
         lab.finish();
     });
 }
@@ -560,11 +561,13 @@ fn disabled_extensions_are_illegal() {
                 let runs = ENABLED.get() || index == 6;
                 let kind = lab.word(lab.cpu + EVENT_KIND) as u32;
                 assert_eq!(kind, if runs { KIND_SYSCALL } else { ILLEGAL }, "{word:#x}");
-                let expected = if runs { 9 } else { 3 };
-                assert!(
-                    !TRANSLATES || translated == expected,
-                    "{word:#x} {translated}"
-                );
+                // 前の NOP と後の SVC は、どのホストでも変換する
+                let expected = match (runs, MEMORY_AND_LINKS) {
+                    (true, true) => 9,
+                    (true, false) => 6,
+                    (false, _) => 3,
+                };
+                assert_eq!(translated, expected, "{word:#x}");
             }
             lab.finish();
         });
@@ -578,7 +581,6 @@ thread_local! {
 }
 
 /// 有効な拡張を調べても、レジスタ、`kw_cpu`、モニタ、メモリは変わらず、kwemu は元のコードを動かす。
-#[cfg(target_arch = "x86_64")]
 #[test]
 fn reading_the_features_leaves_no_trace() {
     check(|lab| {
@@ -678,7 +680,7 @@ fn random_kernels_and_guests_match_kwemu() {
 /// 既定の設定では、変換できる命令も、始めの数回は kwemu がまとめて動かす。
 #[test]
 fn random_kernels_and_guests_match_kwemu_by_default() {
-    let exit = boot(JitSettings::default(), random_kernels_and_guests);
+    let exit = boot(JitSettings::REPEATED, random_kernels_and_guests);
     assert_eq!(exit, Exit::Halt(Halt::Halt));
 }
 
@@ -695,7 +697,7 @@ fn random_kernels_and_guests(lab: &Lab) {
         });
     }
     println!("機械語の命令 {translated}、出来事 {:?}", kinds.get());
-    assert!(!TRANSLATES || translated > 20 * ROUNDS);
+    assert!(translated > 20 * ROUNDS);
     assert!(kinds.get().iter().all(|count| *count > 100));
     lab.finish();
 }
@@ -874,7 +876,10 @@ fn every_translated_form_matches_kwemu() {
                 let words: Vec<_> = (0..1024)
                     .map(|index| {
                         if index % slot < count {
-                            any_word(random)
+                            let word = any_word(random);
+                            let crc = word & 0x7fe0_e000 == 0x1ac0_4000;
+                            // CRC32 は、まだ変換しないホストがある
+                            if crc && !MEMORY_AND_LINKS { NOP } else { word }
                         } else {
                             SVC
                         }
@@ -909,11 +914,9 @@ fn every_translated_form_matches_kwemu() {
         let stats = lab.stats();
         println!("{runs} 回、{stats:?}、出来事 {kinds:?}");
         assert_eq!(stats.refused, 0);
-        if TRANSLATES {
-            assert!(stats.translated - before.translated > runs);
-            // フォールトなどを作るだけで、kwemu は 1 命令も進めない
-            assert_eq!(stats.kwemu, before.kwemu);
-        }
+        assert!(stats.translated - before.translated > runs);
+        // フォールトなどを作るだけで、kwemu は 1 命令も進めない
+        assert_eq!(stats.kwemu, before.kwemu);
         lab.finish();
     });
 }
@@ -1136,7 +1139,11 @@ fn every_memory_form_matches_kwemu() {
                 let crosses = first % 4096 + word.bytes > 4096;
                 let code = word.store && target < LOW + 8 * 4096;
                 let kwemu = after.kwemu - stats.kwemu;
-                assert!(!TRANSLATES || kwemu == 0 || crosses || code, "{}", name());
+                assert!(
+                    !MEMORY_AND_LINKS || kwemu == 0 || crosses || code,
+                    "{}",
+                    name()
+                );
                 native += u64::from(kwemu == 0 && seen.kind == KIND_SYSCALL);
                 if word.conditional && seen.kind == KIND_SYSCALL {
                     exclusives[usize::from(monitor == (target, size))] += 1;
@@ -1152,7 +1159,7 @@ fn every_memory_form_matches_kwemu() {
         assert_eq!(lab.stats().refused, 0);
         assert!(faults > runs / 10);
         assert!(exclusives.iter().all(|count| *count > runs / 200));
-        assert!(!TRANSLATES || native > runs / 3);
+        assert!(!MEMORY_AND_LINKS || native > runs / 3);
         lab.finish();
     });
 }
@@ -1261,7 +1268,7 @@ fn rewritten_code_matches_kwemu() {
                 all
             });
         }
-        assert!(!TRANSLATES || lab.stats().translated > 10_000);
+        assert!(lab.stats().translated > 10_000);
         lab.finish();
     });
 }
@@ -1411,7 +1418,7 @@ fn links_follow_every_change() {
                                 let ran = seen.kind == KIND_SYSCALL && seen.regs[0] == value;
                                 assert!(ran || seen.kind == KIND_FAULT, "{names:?}: {seen:x?}");
                             }
-                            if jit && TRANSLATES && seen.kind == KIND_SYSCALL && round == 2 {
+                            if jit && MEMORY_AND_LINKS && seen.kind == KIND_SYSCALL && round == 2 {
                                 // 別のページまで、1 度入るだけで進む
                                 assert_eq!(after.entered - before.entered, 1, "{names:?}");
                                 assert_eq!(after.kwemu, before.kwemu);
@@ -1434,9 +1441,9 @@ fn links_follow_every_change() {
                 }
                 all
             });
-            assert!(!TRANSLATES || entered.get() >= 2, "{names:?}");
+            assert!(!MEMORY_AND_LINKS || entered.get() >= 2, "{names:?}");
         }
-        assert!(!TRANSLATES || lab.stats().linked > 500);
+        assert!(!MEMORY_AND_LINKS || lab.stats().linked > 500);
         lab.finish();
     });
 }
@@ -1609,7 +1616,7 @@ fn single_steps_follow_the_current_code() {
         lab.put(lab.regs(0) + 8 * 4, LOW + 8 * 4096 + 1);
         run(LOW);
         let written = lab.word(lab.page(CODE + 2)) as u32 >> 5 & 0xffff;
-        assert!(!TRANSLATES || written == 5);
+        assert!(!MEMORY_AND_LINKS || written == 5);
         assert_eq!(run(TARGET).regs[0], u64::from(written));
         lab.finish();
     });
@@ -1654,7 +1661,7 @@ fn every_store_replaces_translated_code() {
             &[UNTRANSLATED, 0x9100_4084, 0x4c00_7080],
         ),
     ];
-    for settings in [JitSettings::FIRST_RUN, JitSettings::default()] {
+    for settings in [JitSettings::FIRST_RUN, JitSettings::REPEATED] {
         STORES.set(stores.to_vec());
         let exit = boot(settings, |lab| {
             for (name, offset, words) in STORES.take() {
@@ -1692,7 +1699,7 @@ fn every_store_replaces_translated_code() {
                     });
                 }
             }
-            assert!(!TRANSLATES || lab.stats().linked > 40);
+            assert!(!MEMORY_AND_LINKS || lab.stats().linked > 40);
             lab.finish();
         });
         assert_eq!(exit, Exit::Halt(Halt::Halt));
@@ -1773,7 +1780,7 @@ fn stores_from_unreadable_pages_replace_translated_code() {
                 all
             });
         }
-        assert!(!TRANSLATES || lab.stats().linked > 0);
+        assert!(!MEMORY_AND_LINKS || lab.stats().linked > 0);
         lab.finish();
     });
 }
@@ -1952,7 +1959,7 @@ fn sequences_of_accesses_match_kwemu() {
         }
         println!("機械語の命令 {native}、{:?}", lab.stats());
         assert_eq!(lab.stats().refused, 0);
-        assert!(!TRANSLATES || native > MEMORY_ROUNDS * 256 * 8);
+        assert!(!MEMORY_AND_LINKS || native > MEMORY_ROUNDS * 256 * 8);
         lab.finish();
     });
 }

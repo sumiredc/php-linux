@@ -1126,14 +1126,12 @@ mod linked {
             let (soft, hard) = worker.limits("Max address space");
             assert_eq!(soft, hard);
             assert_eq!((soft - 65536) >> 20, 8192 + stacks + 256);
-            if cfg!(target_arch = "x86_64") {
-                let with_jit = Worker::silent().open(&open_with_jit(memory_mb));
-                let data = guest + stacks + 256 + 32;
-                assert_eq!(with_jit.limits("Max data size"), mib(data));
-                let (jit, _) = with_jit.limits("Max address space");
-                assert_eq!(jit - soft, 96 << 20);
-                with_jit.close();
-            }
+            let with_jit = Worker::silent().open(&open_with_jit(memory_mb));
+            let data = guest + stacks + 256 + 32;
+            assert_eq!(with_jit.limits("Max data size"), mib(data));
+            let (jit, _) = with_jit.limits("Max address space");
+            assert_eq!(jit - soft, 96 << 20);
+            with_jit.close();
             let output = worker.run("awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo");
             let total: u32 = output.text().0.trim().parse().unwrap();
             assert!(total <= memory_mb && total > memory_mb / 2, "{total}");
@@ -1279,8 +1277,7 @@ mod linked {
                 }
             }
             code.sort_unstable();
-            let with_code =
-                matches!(&request, Request::Open(open) if open.jit) && cfg!(target_arch = "x86_64");
+            let with_code = matches!(&request, Request::Open(open) if open.jit);
             let expected: &[&str] = if with_code { &["r-xs", "rw-s"] } else { &[] };
             assert_eq!(code, expected);
             // fd は残らない
@@ -1290,7 +1287,6 @@ mod linked {
     }
 
     /// 黙って JIT なしにはしない。
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_jit_without_executable_memory_is_an_error() {
         type Change = fn(&mut Command);

@@ -438,7 +438,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     mod code {
         use std::os::unix::process::ExitStatusExt;
 

@@ -5,9 +5,9 @@
 
 use crate::decode::decode;
 use crate::features::Features;
+use crate::host::translate as host;
 use crate::insn::{Access, AccessOp, AddressMode, Data, DataRegisters, ExclusiveOp, Insn, Reg};
 use crate::tlb::{Target, target};
-use crate::x86::translate as host;
 
 /// `features` は、ゲストで有効な拡張 ([`crate::probe`])。有効でない拡張の命令は None になり、kwemu が違法な命令にする
 pub fn translatable(word: u32, features: Features) -> Option<Insn> {

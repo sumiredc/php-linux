@@ -52,12 +52,12 @@ use crate::code::{CodeArea, Unplaced};
 use crate::contract::*;
 use crate::features::Features;
 use crate::guest::{Guest, Words, untag};
+use crate::host::translate as host;
 use crate::insn::Insn;
 use crate::lend::{Extent, stretch, translatable};
 use crate::state;
 use crate::tlb::{Tlb, target};
 use crate::versions::Versions;
-use crate::x86::translate as host;
 use crate::{Flush, Settings, Stats};
 
 pub struct Engine {
