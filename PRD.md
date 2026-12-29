@@ -220,7 +220,7 @@ void sandbox_result_free(sandbox_result*);       /* NULL 可 */
 | --- | --- | --- |
 | `image` | 基本イメージ（設定ファイルの `default`） | イメージの登録名。パスは受け付けない（§5.2） |
 | `memory_limit_mb` | 128 | ゲストの RAM。カーネルとファイル変更分を含む。64〜2048 |
-| `boot_timeout_ms` | 5000 | 起動の期限 |
+| `boot_timeout_ms` | 5000 | `sandbox_open` の期限。`/work` の用意までを含む |
 | `session_timeout_ms` | 600000 | セッション全体の期限。超えたら VM を破棄する |
 | `idle_timeout_ms` | 120000 | 最後の呼び出しの完了からこの時間が経ったら VM を破棄する |
 | `io_timeout_ms` | 5000 | ファイル操作 1 回の期限 |
@@ -237,7 +237,9 @@ void sandbox_result_free(sandbox_result*);       /* NULL 可 */
 | `timeout_ms` | 5000 | この実行の期限（実時間） |
 | `output_limit_bytes` | 8 MiB | stdout と stderr の合計 |
 
-- 未知のフィールドと範囲外の値は `invalid_request` にする。期限に 0（無期限）は指定できない。
+- 未知のフィールドと範囲外の値は `invalid_request` にする。期限に 0（無期限）は指定できない。期限はどれも 1 から 86400000（1 日）、`output_limit_bytes` は 1 から 1073741824（1 GiB）の整数とする。
+- 期限は、呼び出しの始まりから単調に進む時計 (`CLOCK_MONOTONIC`) で数える。時刻の変更には影響されず、ホストのサスペンド中は進まない。フレームが届き続けている間も確かめる。過ぎた後は、ワーカーを SIGKILL して回収を待つだけにし、それも 2 秒で諦めて戻る（`close` も同じ）。
+- 出力の合計が `output_limit_bytes` ちょうどなら成功とし、1 バイトでも超えたら `output_limit` にする。
 - 引数、環境変数、`cwd` の合計は 64 KiB 未満（セッションプロトコルの上限）。項目ごとの見出し 3 バイトなども含めて数える。
 - 実際の期限は、指定値とセッションの残り時間の短い方。どちらで切れたかを `error.code` に入れる。
 

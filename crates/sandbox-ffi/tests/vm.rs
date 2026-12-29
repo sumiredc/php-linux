@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use common::{Install, Session, alpine, children, command, only_child, run_c_program};
+use common::{Install, Session, alpine, children, command, only_child, run_c_program, within};
 use serde_json::{Value, json};
 
 fn open_with(config: &Value) -> Session {
@@ -130,6 +130,7 @@ fn a_vm_that_ended_while_idle_is_closed() {
 #[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
 fn the_end_of_the_vm_during_a_command_is_an_engine_error() {
     let session = open();
+    // 止まった理由を待つため、2、3 秒かかることがある。timeout_ms がそれより短ければ、timeout になる
     let outcome = session.root_sh("echo before; sleep 0.1; poweroff -f; sleep 1000");
     outcome.assert_dead("engine_error", "ゲストが電源を切った");
     assert_eq!(outcome.stdout, b"before\n");
@@ -266,6 +267,133 @@ fn unusable_images_are_engine_errors() {
             });
         }
     });
+}
+
+/// 期限を過ぎたら VM ごと破棄し、すぐに次の VM を使える。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn endless_commands_end_at_the_deadline() {
+    const MS: u64 = 1000;
+    let install = Install::real();
+    let library = install.load();
+    let input = vec![0; 4 << 20];
+    let cases = [
+        ("echo before; while :; do :; done", &b""[..]),
+        ("echo before; exec sleep 1000", b""),
+        (
+            "trap '' TERM INT HUP; echo before; while :; do sleep 1; done",
+            b"",
+        ),
+        // stdin を読まない
+        ("echo before; exec sleep 1000", &input),
+        // 出力が届き続ける
+        ("echo before; while :; do echo x >&2; sleep 0.01; done", b""),
+        // 直接の子ではないプロセス
+        ("echo before; (sleep 1000 & wait) & wait", b""),
+    ];
+    // 遅いランナーでも起動の時間を取り合わないように、2 つずつ動かす
+    for pair in cases.chunks(2) {
+        thread::scope(|scope| {
+            for (script, stdin) in pair {
+                scope.spawn(move || {
+                    let session = library.open(&json!({})).ok().unwrap();
+                    let request = json!({"command": ["sh", "-c", script], "timeout_ms": MS});
+                    let outcome = within(MS, || session.exec(&request, stdin));
+                    outcome.assert_dead("timeout", "timeout_ms の 1000 ミリ秒");
+                    assert_eq!(outcome.stdout, b"before\n", "{script}");
+                    assert_eq!(children(), Vec::<i32>::new());
+                    let next = library.open(&json!({})).ok().unwrap();
+                    next.sh("true", b"").assert_success();
+                    let outcome = session.sh("true", b"");
+                    outcome.assert_dead("session_closed", "timeout_ms の");
+                });
+            }
+        });
+    }
+}
+
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn a_fork_bomb_ends_at_the_deadline() {
+    let session = open();
+    let script = "echo before; b() { b | b & }; b; while :; do :; done";
+    let request = json!({"command": ["sh", "-c", script], "timeout_ms": 1500});
+    let start = Instant::now();
+    let outcome = session.exec(&request, b"");
+    let took = start.elapsed();
+    eprintln!("{took:?}: {}", outcome.meta);
+    assert!(took < Duration::from_millis(3500), "{took:?}");
+    // メモリかタスクが先に尽きることもある
+    let expected = ["timeout", "engine_error", "signaled"];
+    assert!(expected.contains(&outcome.status()), "{}", outcome.meta);
+    within(0, || drop(session));
+    assert_eq!(children(), Vec::<i32>::new());
+    open().sh("true", b"").assert_success();
+}
+
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn the_deadline_is_for_each_command() {
+    let session = open();
+    let request = json!({"command": ["sleep", "1"], "timeout_ms": 2500});
+    for _ in 0..3 {
+        session.exec(&request, b"").assert_success();
+    }
+}
+
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn opening_has_a_deadline() {
+    let install = Install::real();
+    let library = install.load();
+    for _ in 0..3 {
+        let config = json!({"boot_timeout_ms": 10});
+        let (status, message) = within(10, || library.open_error_with(&config));
+        assert_eq!(status, "timeout", "{message}");
+    }
+}
+
+/// ゲストの root が、手順で使う `cat` を、終わらない物に置き換える。
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn file_operations_have_a_deadline() {
+    let install = Install::real();
+    let library = install.load();
+    let replace = r#"cp "$(command -v busybox)" /tmp/busybox
+        printf '#!/tmp/busybox sh\necho partial\nexec /tmp/busybox sleep 1000\n' >/tmp/cat
+        chmod 755 /tmp/cat; echo x >/work/f; chown user /work/f; rm /bin/cat; cp /tmp/cat /bin/cat"#;
+    let data = vec![0; 1 << 20];
+    for write in [false, true] {
+        let session = library.open(&json!({"io_timeout_ms": 700})).ok().unwrap();
+        session.root_sh(replace).assert_success();
+        let outcome = within(700, || match write {
+            true => session.write_file(b"/work/f", &data),
+            false => session.read_file(b"/work/f", 100),
+        });
+        outcome.assert_dead("timeout", "io_timeout_ms の 700 ミリ秒");
+        assert_eq!(outcome.stdout, b"");
+        assert_eq!(children(), Vec::<i32>::new());
+    }
+}
+
+#[test]
+#[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
+fn the_output_limit_counts_both_streams() {
+    let session = open();
+    let exec = |script: &str| {
+        let command = ["sh", "-c", script];
+        session.exec(
+            &json!({"command": command, "output_limit_bytes": 1000}),
+            b"",
+        )
+    };
+    let outcome = exec("head -c 600 /dev/zero; head -c 400 /dev/zero >&2");
+    outcome.assert_success();
+    assert_eq!((outcome.stdout.len(), outcome.stderr.len()), (600, 400));
+    let outcome = exec("head -c 600 /dev/zero; sleep 0.1; head -c 401 /dev/zero >&2");
+    outcome.assert_dead("output_limit", "output_limit_bytes の 1000 バイト");
+    assert_eq!((outcome.stdout.len(), outcome.stderr.len()), (600, 400));
+    assert_eq!(children(), Vec::<i32>::new());
 }
 
 const LIMIT: usize = 8 << 20;

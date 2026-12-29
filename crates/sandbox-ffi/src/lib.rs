@@ -151,10 +151,12 @@ pub extern "C" fn sandbox_abi_version() -> u32 {
 /// | --- | --- | --- | --- |
 /// | `memory_limit_mb` | 整数 | 128 | ゲストの RAM。64 から 2048 |
 /// | `image` | 文字列か null | null | イメージの登録名。null なら既定のイメージ |
+/// | `boot_timeout_ms` | 整数 | 5000 | この関数の期限。1 から 86400000 |
+/// | `io_timeout_ms` | 整数 | 5000 | `sandbox_write_file` と `sandbox_read_file` 1 回の期限。1 から 86400000 |
 /// | `jit` | 真偽値 | false | `true` には、まだ対応していない |
 ///
-/// 未知のフィールド、まだ対応していないフィールド (期限など)、範囲外の値は、無視せずに
-/// `invalid_request` にする。同じ名前のフィールドが複数あれば、最後の物を使う。
+/// 未知のフィールド、まだ対応していないフィールド (`session_timeout_ms` と `idle_timeout_ms`)、範囲外の
+/// 値は、無視せずに `invalid_request` にする。同じ名前のフィールドが複数あれば、最後の物を使う。
 ///
 /// イメージは、`.so` と同じディレクトリの `php-linux-images.json` に登録する。
 ///
@@ -169,6 +171,19 @@ pub extern "C" fn sandbox_abi_version() -> u32 {
 /// - 設定ファイルがないか正しくない、イメージを開けない、イメージが要件を満たさないときは `engine_error`
 ///
 /// 成功したときは、指定したイメージで起動したことを確かめてあり、`user` が書き込める `/work` がある。
+///
+/// # 期限
+///
+/// `boot_timeout_ms`、`timeout_ms` (`sandbox_exec`)、`io_timeout_ms` のどれかを過ぎると、VM を破棄して
+/// `timeout` を返す。0 (無期限) は指定できない。要求の送信、ゲストが読まない stdin、答えない VM も含めて、
+/// 関数の始まりから実時間で数える。ホストの時刻の変更には影響されず、サスペンド中は進まない。
+///
+/// 期限の後には、ワーカーを SIGKILL して回収する時間だけがかかる。普通は数十ミリ秒までで、ワーカーがホストの
+/// カーネルの中で止まっていても、2 秒で諦めて戻る。諦めたら `sandbox_close` がもう一度回収する。この関数の
+/// 失敗では回収する機会がなく、呼び出し元が終わるまでゾンビとして残る。
+///
+/// ワーカーとイメージのファイルを開くのと、プロセスの起動は、途中でやめられない。遅いファイルシステムに
+/// 置くと、その分だけ遅れる。
 ///
 /// 戻り値は NULL にならない。`sandbox_result_free` で解放する。
 ///
@@ -213,14 +228,18 @@ pub unsafe extern "C" fn sandbox_open(
 /// | `env` | オブジェクト | `{}` | 値は文字列。名前は空にできず、`=` を含められない |
 /// | `cwd` | 文字列 | `/work` | 空にできない |
 /// | `user` | 文字列 | `user` | 名前か uid。1 から 64 バイト。既定の `user` は uid 1000 |
+/// | `timeout_ms` | 整数 | 5000 | この関数の期限。1 から 86400000。詳しくは `sandbox_open` |
+/// | `output_limit_bytes` | 整数 | 8388608 | stdout と stderr の合計の上限。1 から 1073741824 |
 ///
 /// - `env` が空のときは、省略するか `{}` にする。`[]` は `invalid_request` になる
 /// - 文字列は NUL を含められない。全体で 64 KiB 未満 (引数、`名前=値`、`cwd`、`user` の長さと、
 ///   それぞれの 3 バイト、固定の 13 バイトの合計が 65535 以下)
-/// - 未知のフィールド、まだ対応していないフィールド (`timeout_ms` など)、範囲外の値は、無視せずに
-///   `invalid_request` にする。同じ名前のフィールドが複数あれば、最後の物を使う
+/// - 未知のフィールドと範囲外の値は、無視せずに `invalid_request` にする。同じ名前のフィールドが複数あれば、
+///   最後の物を使う
 ///
-/// stdout と stderr の合計が 8 MiB を超えると、VM を破棄して `output_limit` を返す。時間の期限はまだない。
+/// 期限を過ぎたら `timeout`、stdout と stderr の合計が上限を超えたら `output_limit` を返す。どちらも VM を
+/// 破棄し、それまでの出力を、合計が上限に収まる分だけ返す。上限ちょうどなら成功する。結果は、
+/// `sandbox_result_free` まで、上限と同じ量までのメモリを使う。
 ///
 /// 戻り値は NULL にならない。`sandbox_result_free` で解放する。結果の `session_alive` が `false` なら
 /// もう使えないため、`sandbox_close` を呼ぶ。
@@ -275,7 +294,7 @@ pub unsafe extern "C" fn sandbox_exec(
 /// | `too_large` | | `max_bytes` より大きい |
 ///
 /// ゲストの `/bin/sh` や `cat` が壊されているなど、手順そのものを動かせないときは、VM を破棄して
-/// `engine_error` を返す。時間の期限はまだない。
+/// `engine_error` を返す。`sandbox_open` の `io_timeout_ms` を過ぎたら、VM を破棄して `timeout` を返す。
 ///
 /// 戻り値は NULL にならない。`sandbox_result_free` で解放する。`session` が NULL なら `invalid_request`。
 ///
@@ -307,7 +326,8 @@ pub unsafe extern "C" fn sandbox_write_file(
 
 /// ファイルを読む。成功すると `status` は `ok` で、内容を `sandbox_result_stdout` で受け取る。
 ///
-/// `path` の条件、失敗の種類、実行するユーザーは `sandbox_write_file` と同じ。
+/// `path` の条件、失敗の種類、実行するユーザー、期限は `sandbox_write_file` と同じ。失敗したら、期限を過ぎた
+/// ときも含めて、途中までの内容は返さない。
 ///
 /// - 通常のファイルだけを読む。シンボリックリンクは、指す先を読む。FIFO やデバイスは開かない
 /// - `max_bytes` ちょうどまでは読める。超えたら `too_large` にし、途中までの内容は返さない。0 なら、空の
@@ -335,6 +355,8 @@ pub unsafe extern "C" fn sandbox_read_file(
 }
 
 /// VM を破棄する。ワーカーを終了させ、回収してから戻る。NULL なら何もしない。
+///
+/// VM の状態に関わらず待たされない。SIGKILL してから 2 秒経っても終わらなければ、回収せずに戻る。
 ///
 /// 使えなくなったセッション (`session_alive` が `false`) にも必ず呼ぶ。戻った後の `session` は
 /// 解放済みで、もう一度閉じることを含め、使ったときの動作は未定義。

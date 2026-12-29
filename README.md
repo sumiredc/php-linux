@@ -17,6 +17,7 @@ require 'vendor/autoload.php';
 use PhpLinux\Config;
 use PhpLinux\Exception\CommandStartException;
 use PhpLinux\Exception\FileException;
+use PhpLinux\Exception\TimeoutException;
 use PhpLinux\Sandbox;
 
 $session = Sandbox::open(new Config(memoryLimitMb: 256));
@@ -37,9 +38,15 @@ try {
         echo $e->getErrorCode(), "\n";   // not_found。セッションは使い続けられる
     }
 
-    $session->exec(['no-such-command']);
-} catch (CommandStartException $e) {
-    echo $e->getMessage(), "\n";
+    try {
+        $session->exec(['no-such-command']);
+    } catch (CommandStartException $e) {
+        echo $e->getMessage(), "\n";
+    }
+
+    $session->exec(['sh', '-c', 'echo start; sleep 1000'], timeoutMs: 1000);
+} catch (TimeoutException $e) {
+    echo $e->getStdout();                // それまでの出力。VM は破棄済みで、使い続けるには開き直す
 } finally {
     $session->close();
 }
@@ -50,12 +57,26 @@ echo Sandbox::run(['id'])->stdout;
 
 ファイルは、絶対パスの通常のファイルだけを、`user` の権限で読み書きする。書き込みは、全てを書き終えてから置き換えるため、失敗しても元のファイルが残る。`FileException` の `getErrorCode()` は `not_found`、`permission_denied`、`not_regular_file`、`no_space`、`too_large` のどれか。詳しい条件は [PRD.md](PRD.md) の §5.1 を参照。
 
+### 期限と出力の上限
+
+| 指定 | 既定値 | 範囲 | 超えたとき |
+| --- | --- | --- | --- |
+| `Config` の `bootTimeoutMs` (`open()`) | 5000 | 1〜86400000 | `TimeoutException` |
+| `Config` の `ioTimeoutMs` (`writeFile()` と `readFile()` 1 回) | 5000 | 1〜86400000 | `TimeoutException` |
+| `exec()` の `timeoutMs` | 5000 | 1〜86400000 | `TimeoutException` |
+| `exec()` の `outputLimitBytes` (stdout と stderr の合計) | 8 MiB | 1〜1 GiB | `OutputLimitException` |
+
+- 0 (無制限) は指定できない。範囲外は `InvalidArgumentException` になる。
+- 超えると VM ごと破棄する。`exec()` の例外は、上限に収まる分の、それまでの出力を持つ。VM を残したいときは、ゲストの `timeout` コマンドで、内側に短い期限を付ける。
+- 期限は実時間で数える。過ぎてから戻るまでは、普通は数十ミリ秒、最も長くて約 2 秒 (ワーカーの終了を待つ時間の上限)。
+- 出力は `.so` から PHP の文字列に写すため、最大で `outputLimitBytes` の 2 倍ほどのメモリを使う。その半分は PHP の `memory_limit` に数えられる。
+
 例外は全て `PhpLinux\Exception\SandboxException` で、途中までの出力 (`getStdout()`、`getStderr()`)、種類 (`getErrorCode()`)、VM がまだ使えるか (`isSessionAlive()`) を持つ。
 
 まだできないこと:
 
-- **信頼できないコードの実行。** 時間の期限がなく、終わらないコマンドは待ち続ける。ワーカーの権限の制限 (seccomp など) もない。
-- `Config` の `jit`、各 `*TimeoutMs` と、`exec()` の `timeoutMs`、`outputLimitBytes`。既定値から変えると `InvalidArgumentException` になる。既定値のままでも、期限は働かない。出力の上限は 8 MiB で働く。
+- **信頼できないコードの実行。** ワーカーの権限の制限 (seccomp など) がない。
+- `Config` の `jit`、`sessionTimeoutMs`、`idleTimeoutMs`。既定値から変えると `InvalidArgumentException` になる。既定値のままでも、この 2 つの期限は働かない。
 - PHP-FPM での利用。
 
 ### イメージ

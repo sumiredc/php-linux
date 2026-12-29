@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 use std::{fs, process, ptr, slice};
 
 use serde_json::{Value, json};
@@ -102,8 +103,9 @@ impl Library {
         }
     }
 
+    /// 期限は、指定しなければ [`patient`] で延ばす。
     pub fn open(self, config: &Value) -> Result<Session, Outcome> {
-        let config = config.to_string();
+        let config = patient(config, &["boot_timeout_ms", "io_timeout_ms"]);
         // 失敗したら NULL に書き換えられることも確かめる
         let mut raw = ptr::dangling_mut();
         // SAFETY: 渡すポインタは有効
@@ -153,8 +155,9 @@ impl Library {
 }
 
 impl Session {
+    /// 期限は、指定しなければ [`patient`] で延ばす。
     pub fn exec(&self, request: &Value, stdin: &[u8]) -> Outcome {
-        let request = request.to_string();
+        let request = patient(request, &["timeout_ms"]);
         // SAFETY: 渡すポインタは有効
         unsafe {
             let result = (self.library.exec)(
@@ -253,8 +256,35 @@ impl Outcome {
     }
 }
 
+/// 期限の `names` のうち、指定されていない物を 60 秒にする。期限を調べないテストが、遅いランナーで失敗しない
+/// ようにするため。既定値は、`request.rs` のテストと `program.c` が使う。
+fn patient(fields: &Value, names: &[&str]) -> String {
+    let mut fields = fields.clone();
+    for name in names {
+        let fields = fields.as_object_mut().unwrap();
+        fields.entry(*name).or_insert(json!(60_000));
+    }
+    fields.to_string()
+}
+
 pub fn command(command: &[&str]) -> Value {
     json!({"command": command})
+}
+
+/// 期限の `limit_ms` より前に戻らず、過ぎたらすぐに戻ることを確かめる。2 秒は、`.so` がワーカーの終了を
+/// 待つ時間の上限でもある。
+#[track_caller]
+pub fn within<T>(limit_ms: u64, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let value = f();
+    let took = start.elapsed();
+    let limit = Duration::from_millis(limit_ms);
+    assert!(
+        (limit..limit + Duration::from_secs(2)).contains(&took),
+        "期限 {limit:?} に対して {took:?}"
+    );
+    eprintln!("期限 {limit:?} の {:?} 後に戻った", took - limit);
+    value
 }
 
 /// このスレッドが起動し、まだ回収されていないプロセス。テストごとにスレッドが違うため、

@@ -20,14 +20,14 @@ abstract class VmTestCase extends TestCase
     }
 
     /**
-     * 既定のユーザーと作業ディレクトリで動かす。
+     * 既定のユーザーと作業ディレクトリで動かす。期限は、遅いランナーでも失敗しないように延ばす。
      *
      * @param list<string> $command
      * @param array<string, string> $env
      */
     protected static function exec(Session $session, array $command, string $stdin = '', array $env = []): Result
     {
-        return $session->exec($command, stdin: $stdin, env: $env);
+        return $session->exec($command, stdin: $stdin, env: $env, timeoutMs: 60_000);
     }
 
     protected static function sh(Session $session, string $script, string $stdin = ''): Result
