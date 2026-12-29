@@ -52,12 +52,9 @@ use std::ops::Range;
 use super::decode::{Decoded, Flow, decode};
 use super::registers::{ARGUMENT, BUDGET, PINS, REASON, STATE};
 use super::*;
-use crate::block::{ExitReason, MAX_INSNS, Stub, Translation};
+use crate::block::{ExitReason, MAX_CODE, MAX_INSNS, Stub, Translation};
 use crate::insn::Reg;
 use crate::state::{self, TLB_SETS, TLB_WAYS, TlbEntry};
-
-/// 機械語の長さの上限。一番長くなる CRC32X だけのブロックでも、この 6 割ほどに収まる
-pub const MAX_CODE: usize = 1 << 17;
 
 /// 1 度に照合できる大きさ。DC ZVA の 64 バイトが最大
 const MAX_CHECKED: i32 = 64;

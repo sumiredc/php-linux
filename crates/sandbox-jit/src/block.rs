@@ -28,6 +28,9 @@
 /// 割り込みは別のスレッドから届き、kwemu でも時機は決まっていない。命令数の上限では、ずれずに止まる
 pub const MAX_INSNS: usize = 64;
 
+/// 機械語の長さの上限。一番長くなる CRC32X だけのブロックでも、この 6 割ほどに収まる
+pub const MAX_CODE: usize = 1 << 17;
+
 /// 変換した結果。位置は全て、`code` の中のバイト数で表す。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Translation {
@@ -112,4 +115,20 @@ pub enum ExitReason {
     LoopInterrupt = 6,
     /// 実行ループが 1 命令を実行する (揃っていない排他アクセスなど)。[`Site`] の、ホストの番地
     Step = 7,
+}
+
+impl ExitReason {
+    pub fn from_value(value: u64) -> Option<Self> {
+        [
+            Self::Budget,
+            Self::Interrupt,
+            Self::Lookup,
+            Self::Syscall,
+            Self::Miss,
+            Self::LoopInterrupt,
+            Self::Step,
+        ]
+        .into_iter()
+        .find(|reason| *reason as u64 == value)
+    }
 }

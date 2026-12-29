@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::io;
 
-use sandbox_jit::Flush;
+use sandbox_jit::{Flush, Guest, contract};
 pub use sandbox_jit::{Settings as JitSettings, Stats as JitStats};
 
 use crate::host::call_c;
@@ -66,30 +66,6 @@ pub(crate) unsafe fn check_version(kernel: *mut RawKernel) -> Result<(), &'stati
         contract::ABI_VERSION => Ok(()),
         _ => Err("KW_ABI_VERSION が想定と違う"),
     }
-}
-
-/// `kw_emu.h` (ABI 7) のうち、照合に使う値。構造体の中の位置は、バイト単位
-mod contract {
-    pub(super) const ABI_VERSION: u32 = 7;
-
-    pub(super) const CPU_SIZE: u64 = 9 << 20;
-    pub(super) const CPU_ALIGN: u64 = 8;
-    pub(super) const PHYS_BASE: u64 = 0;
-    pub(super) const PGD: u64 = 8;
-    pub(super) const IRQ_PENDING: u64 = 16;
-    pub(super) const BUDGET: u64 = 24;
-    pub(super) const ICOUNT: u64 = 32;
-    pub(super) const EVENT_KIND: u64 = 40;
-    pub(super) const EVENT_ACCESS: u64 = 44;
-    pub(super) const EVENT_ADDRESS: u64 = 48;
-
-    pub(super) const REGS_SIZE: u64 = 800;
-    pub(super) const REGS_ALIGN: u64 = 16;
-    pub(super) const PC: u64 = 256;
-
-    pub(super) const KIND_FAULT: u32 = 2;
-    pub(super) const KIND_LAST: u32 = 6;
-    pub(super) const ACCESS_EXEC: u32 = 2;
 }
 
 /// `kw_run` の前後で、`struct kw_cpu` と `struct kw_regs` の配置が想定どおりかを確かめる。
@@ -195,35 +171,44 @@ host_functions! {
             return Ok(kwemu());
         };
         host.handle.count_jit(|calls| &calls.run);
-        // cpu が不正なら、kwemu が trap する
-        let icount = || {
-            let address = cpu.wrapping_add(contract::ICOUNT);
-            host.memory.read_array(address, 0).map_or(0, u64::from_le_bytes)
+        #[cfg(all(test, kernel_linked))]
+        if checked.get()
+            && let Some(test) = differential::TEST.take()
+        {
+            test(&differential::Lab::new(kernel, host, cpu));
+        }
+        // SAFETY: 線形メモリは host と同じだけ生き、動く間は大きさが変わらない。触るのは、このスレッドだけ。
+        // cpu と regs は確かめられていないが、Guest が範囲を調べる
+        let guest = unsafe {
+            let memory = &*host.memory.as_ptr();
+            Guest::new(memory.data, memory.size, cpu, regs)
         };
-        let run = || {
+        let result = if checked.get() {
+            let icount = || {
+                let address = cpu.wrapping_add(contract::ICOUNT);
+                host.memory.read_array(address, 0).map_or(0, u64::from_le_bytes)
+            };
             let before = (icount(), jit.stats());
-            let kind = jit.run(|| {
-                let before = icount();
-                (kwemu(), icount().wrapping_sub(before))
-            });
-            let stats = jit.stats();
-            host.handle.set_jit_stats(stats);
+            // SAFETY: kwemu と同じメモリ。他は上のとおり
+            let kind = unsafe { jit.run(&guest, kwemu) };
             let counted = |stats: JitStats| stats.translated + stats.kwemu;
             debug_assert_eq!(
-                counted(stats) - counted(before.1),
+                counted(jit.stats()) - counted(before.1),
                 icount().wrapping_sub(before.0),
                 "JIT の統計が、カーネルに見せた命令の数と違う"
             );
-            kind
+            Ok(kind)
+        } else {
+            // 契約を確かめ終えるまでは、kw_cpu と kw_regs に触らない
+            Contract::before(&host.memory, host.irq_word(), pgd.get(), cpu, regs)
+                .and_then(|contract| {
+                    let kind = jit.pass(&guest, kwemu);
+                    checked.set(contract.after(kind)?);
+                    Ok(kind)
+                })
         };
-        if checked.get() {
-            return Ok(run());
-        }
-        let contract = Contract::before(&host.memory, host.irq_word(), pgd.get(), cpu, regs)
-            .map_err(|text| violated(host, text))?;
-        let kind = run();
-        checked.set(contract.after(kind).map_err(|text| violated(host, text))?);
-        Ok(kind)
+        host.handle.set_jit_stats(jit.stats());
+        result.map_err(|text| violated(host, text))
     }
 
     fn w2c_kernel_kw_set_pgd(kernel: *mut RawKernel, pgd: u64) {
@@ -266,6 +251,9 @@ host_functions! {
         Ok(())
     }
 }
+
+#[cfg(all(test, kernel_linked))]
+mod differential;
 
 #[cfg(all(test, kernel_linked))]
 mod tests {

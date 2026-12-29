@@ -1,0 +1,359 @@
+//! 変換したブロックの記録と、変換するまでの回数。
+//!
+//! どちらの表も、作るときに上限まで確保し、以後は増やさない。ゲストがどれだけ多くの番地を実行しても、使う量は
+//! [`Limits::bytes`] を超えない。記録が一杯になったら、機械語と一緒に全て捨てる。
+
+use crate::block::{MAX_CODE, MAX_INSNS, Site, Translation};
+
+/// 表の大きさ。確保はするが、触れるまでメモリは使わない
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub blocks: usize,
+    /// 変換した命令の語の合計
+    pub words: usize,
+    pub sites: usize,
+    /// 番地で引く表の組の数。2 の累乗
+    pub sets: usize,
+    /// 回数を数える番地の数。2 の累乗
+    pub counters: usize,
+}
+
+impl Limits {
+    /// 機械語の領域 (32 MiB) が先に一杯になる大きさ。ブロックは 1 つ 100 バイト前後から
+    pub const DEFAULT: Self = Self {
+        blocks: 1 << 17,
+        words: 1 << 21,
+        sites: 1 << 20,
+        sets: 1 << 16,
+        counters: 1 << 16,
+    };
+
+    pub const fn bytes(self) -> usize {
+        self.blocks * size_of::<Block>()
+            + self.words * size_of::<u32>()
+            + self.sites * size_of::<u32>()
+            + self.sets * size_of::<[u32; WAYS]>()
+            + self.counters * size_of::<u64>()
+    }
+}
+
+/// 同じ番地に、内容の違うコード (別のプロセスなど) を同時に残せる数でもある
+const WAYS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub pc: u64,
+    /// 機械語のホストの番地。[`Code::Refused`] なら、次に置くブロックの番地
+    pub address: u64,
+    words: u32,
+    sites: u32,
+    pub code: Code,
+    site_count: u16,
+    pub insns: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    /// まとめて課金する版。1 命令ごとに引く版は、要るときに作る
+    Whole { metered: Metered },
+    /// 1 命令ごとに引く版
+    Metered,
+    /// 検証器が通さなかった。同じ内容なら、変換し直さずに kwemu に任せる
+    Refused,
+}
+
+/// 1 命令ごとに引く版の、[`Blocks`] の中の番号
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Metered {
+    Unmade,
+    Made(u32),
+    Refused,
+}
+
+/// 位置を上、命令の番号を下 6 ビットに詰める。位置の順に並ぶ
+fn pack(site: &Site) -> u32 {
+    const { assert!(MAX_CODE * MAX_INSNS <= 1 << 32) };
+    debug_assert!(site.at < MAX_CODE && site.insn < MAX_INSNS);
+    (site.at * MAX_INSNS + site.insn) as u32
+}
+
+pub struct Blocks {
+    limits: Limits,
+    /// 置いた順。機械語の番地の順でもある
+    blocks: Vec<Block>,
+    words: Vec<u32>,
+    /// [`pack`] した [`Site`]
+    sites: Vec<u32>,
+    /// ブロックの番号 + 1。0 は空き
+    sets: Vec<[u32; WAYS]>,
+    /// 上位 48 ビットが pc、下位 16 ビットが実行した回数。別の番地とぶつかれば、数え直す
+    counters: Vec<u64>,
+}
+
+impl Blocks {
+    pub fn new(limits: Limits) -> Self {
+        assert!(limits.sets.is_power_of_two() && limits.counters.is_power_of_two());
+        Self {
+            limits,
+            blocks: Vec::with_capacity(limits.blocks),
+            words: Vec::with_capacity(limits.words),
+            sites: Vec::with_capacity(limits.sites),
+            sets: vec![[0; WAYS]; limits.sets],
+            counters: vec![0; limits.counters],
+        }
+    }
+
+    /// 全て捨てる。回数は残し、また動いたコードをすぐに変換し直す。
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.words.clear();
+        self.sites.clear();
+        self.sets.fill([0; WAYS]);
+    }
+
+    fn hash(pc: u64, len: usize) -> usize {
+        // 近い番地も離れた番地も散らばるように、黄金比の逆数を掛けた上位を使う
+        ((pc >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & (len - 1)
+    }
+
+    /// `pc` から始まり、今の内容 `words` から変換したブロックの番号。
+    ///
+    /// 変換した後にコードが書き換えられたり、別のページに変わったりしていれば、内容が合わず、見つからない。
+    pub fn find(&self, pc: u64, words: &[u32]) -> Option<u32> {
+        let set = &self.sets[Self::hash(pc, self.sets.len())];
+        let mut found = set.iter().filter_map(|number| number.checked_sub(1));
+        found.find(|index| {
+            let block = self.get(*index);
+            let start = block.words as usize;
+            let expected = &self.words[start..start + usize::from(block.insns)];
+            block.pc == pc && words.starts_with(expected)
+        })
+    }
+
+    pub fn get(&self, index: u32) -> &Block {
+        &self.blocks[index as usize]
+    }
+
+    /// 次のブロックが入るか。入らなければ、[`Blocks::clear`] が要る
+    pub fn has_room(&self, insns: usize, sites: usize) -> bool {
+        self.blocks.len() < self.limits.blocks
+            && self.words.len() + insns <= self.limits.words
+            && self.sites.len() + sites <= self.limits.sites
+    }
+
+    fn push(&mut self, pc: u64, address: u64, code: Code, translation: &Translation) -> u32 {
+        let Translation { insns, sites, .. } = translation;
+        debug_assert!(
+            self.blocks
+                .last()
+                .is_none_or(|last| last.address <= address)
+        );
+        let index = self.blocks.len() as u32;
+        self.blocks.push(Block {
+            pc,
+            address,
+            words: self.words.len() as u32,
+            sites: self.sites.len() as u32,
+            code,
+            site_count: u16::try_from(sites.len()).expect("検証器が通す数は、命令の数で決まる"),
+            insns: u8::try_from(*insns).expect("MAX_INSNS 以下"),
+        });
+        self.sites.extend(sites.iter().map(pack));
+        index
+    }
+
+    /// `pc` から始まるブロックを足す。`words` は変換した内容。
+    ///
+    /// # Panics
+    ///
+    /// [`Blocks::has_room`] を確かめていないとき。
+    pub fn insert(
+        &mut self,
+        pc: u64,
+        words: &[u32],
+        address: u64,
+        code: Code,
+        translation: &Translation,
+    ) -> u32 {
+        assert!(self.has_room(translation.insns, translation.sites.len()));
+        let index = self.push(pc, address, code, translation);
+        self.words.extend(&words[..translation.insns]);
+        let slot = Self::hash(pc, self.sets.len());
+        let set = &mut self.sets[slot];
+        let free = set.iter().position(|number| *number == 0);
+        // 追い出したブロックは、全て捨てるまで場所だけが残る
+        set[free.unwrap_or(index as usize % WAYS)] = index + 1;
+        index
+    }
+
+    /// ブロック `whole` の、1 命令ごとに引く版を足す。
+    ///
+    /// # Panics
+    ///
+    /// [`Blocks::has_room`] を確かめていないとき。
+    pub fn insert_metered(&mut self, whole: u32, address: u64, translation: &Translation) -> u32 {
+        assert!(self.has_room(0, translation.sites.len()));
+        let pc = self.get(whole).pc;
+        let index = self.push(pc, address, Code::Metered, translation);
+        self.set_metered(whole, Metered::Made(index));
+        index
+    }
+
+    pub fn set_metered(&mut self, whole: u32, metered: Metered) {
+        self.blocks[whole as usize].code = Code::Whole { metered };
+    }
+
+    /// 機械語の中の `address` を含むブロック
+    pub fn containing(&self, address: u64) -> Option<&Block> {
+        // 通さなかったブロックは、次に置いたブロックと同じ番地を持ち、その前に並ぶ
+        let after = self
+            .blocks
+            .partition_point(|block| block.address <= address);
+        self.blocks[..after].last()
+    }
+
+    /// ちょうど `address` にある [`Site`] の、命令の番号
+    pub fn site(&self, block: &Block, address: u64) -> Option<usize> {
+        let at = (address - block.address) as usize;
+        let start = block.sites as usize;
+        let sites = &self.sites[start..start + usize::from(block.site_count)];
+        let index = sites.partition_point(|site| (*site as usize) < at * MAX_INSNS);
+        let site = *sites.get(index)? as usize;
+        (site / MAX_INSNS == at).then_some(site % MAX_INSNS)
+    }
+
+    /// `pc` の実行を 1 回数え、今回を含む回数を返す。u16 で止まる。
+    pub fn count(&mut self, pc: u64) -> u32 {
+        let slot = Self::hash(pc, self.counters.len());
+        let counter = &mut self.counters[slot];
+        if *counter >> 16 != pc {
+            *counter = pc << 16;
+        }
+        if *counter as u16 != u16::MAX {
+            *counter += 1;
+        }
+        u32::from(*counter as u16)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SMALL: Limits = Limits {
+        blocks: 8,
+        words: 32,
+        sites: 16,
+        sets: 1,
+        counters: 1,
+    };
+
+    fn translation(insns: usize, sites: usize) -> Translation {
+        Translation {
+            insns,
+            sites: (0..sites)
+                .map(|insn| Site {
+                    at: 10 * insn,
+                    insn,
+                })
+                .collect(),
+            ..Translation::default()
+        }
+    }
+
+    const WHOLE: Code = Code::Whole {
+        metered: Metered::Unmade,
+    };
+
+    #[test]
+    fn blocks_are_found_by_place_and_content() {
+        let mut blocks = Blocks::new(SMALL);
+        let index = blocks.insert(0x1000, &[1, 2, 3], 100, WHOLE, &translation(2, 0));
+        assert_eq!(blocks.find(0x1000, &[1, 2, 9]), Some(index));
+        assert_eq!(blocks.find(0x1000, &[1, 3]), None);
+        assert_eq!(blocks.find(0x1000, &[1]), None);
+        assert_eq!(blocks.find(0x2000, &[1, 2]), None);
+        // 同じ番地の、別の内容
+        let other = blocks.insert(0x1000, &[7], 200, WHOLE, &translation(1, 0));
+        assert_eq!(blocks.find(0x1000, &[7]), Some(other));
+        assert_eq!(blocks.find(0x1000, &[1, 2]), Some(index));
+        // 組が一杯なら、どれか 1 つを忘れる
+        for number in 10..13 {
+            blocks.insert(0x1000, &[number], 300, WHOLE, &translation(1, 0));
+        }
+        let known = [1, 7, 10, 11, 12].map(|word| blocks.find(0x1000, &[word, 2]).is_some());
+        assert_eq!(known.into_iter().filter(|known| *known).count(), WAYS);
+        assert!(blocks.find(0x1000, &[12]).is_some());
+        blocks.clear();
+        assert_eq!(blocks.find(0x1000, &[12]), None);
+    }
+
+    #[test]
+    fn addresses_lead_to_blocks_and_sites() {
+        let mut blocks = Blocks::new(SMALL);
+        blocks.insert(0x1000, &[1], 100, WHOLE, &translation(1, 0));
+        blocks.insert(0x2000, &[2], 200, Code::Refused, &translation(1, 0));
+        let whole = blocks.insert(0x3000, &[3; 4], 200, WHOLE, &translation(4, 0));
+        let metered = blocks.insert_metered(whole, 300, &translation(4, 4));
+        assert_eq!(blocks.containing(99), None);
+        assert_eq!(blocks.containing(199).unwrap().pc, 0x1000);
+        assert_eq!(blocks.containing(200).unwrap().pc, 0x3000);
+        let found = *blocks.containing(320).unwrap();
+        assert_eq!(found, *blocks.get(metered));
+        assert_eq!((found.pc, found.code), (0x3000, Code::Metered));
+        assert_eq!(blocks.site(&found, 300), Some(0));
+        assert_eq!(blocks.site(&found, 320), Some(2));
+        assert_eq!(blocks.site(&found, 321), None);
+        assert_eq!(blocks.site(&found, 340), None);
+        let code = blocks.get(whole).code;
+        assert_eq!(
+            code,
+            Code::Whole {
+                metered: Metered::Made(metered)
+            }
+        );
+    }
+
+    #[test]
+    fn runs_are_counted_per_place() {
+        let mut blocks = Blocks::new(SMALL);
+        assert_eq!([(); 3].map(|()| blocks.count(0x1000)), [1, 2, 3]);
+        assert_eq!(blocks.count((1 << 48) - 4), 1);
+        // 組が 1 つなので、追い出された
+        assert_eq!(blocks.count(0x1000), 1);
+        for _ in 0..70_000 {
+            blocks.count(0x1000);
+        }
+        assert_eq!(blocks.count(0x1000), u32::from(u16::MAX));
+        assert_eq!(blocks.count(0x1004), 1);
+    }
+
+    /// どの表も、一杯になっても確保し直さない。
+    #[test]
+    fn the_heap_is_bounded() {
+        let mut blocks = Blocks::new(Limits::DEFAULT);
+        let bytes = |blocks: &Blocks| {
+            blocks.blocks.capacity() * size_of::<Block>()
+                + blocks.words.capacity() * 4
+                + blocks.sites.capacity() * 4
+                + blocks.sets.capacity() * 16
+                + blocks.counters.capacity() * 8
+        };
+        assert_eq!(bytes(&blocks), Limits::DEFAULT.bytes());
+        assert!(Limits::DEFAULT.bytes() <= 20 << 20);
+        // 1 命令、64 命令、1 命令ごとに引く版の Site で、別々の表が先に尽きる
+        for (insns, sites) in [(1, 0), (64, 0), (1, 64)] {
+            let translation = translation(insns, sites);
+            let mut count = 0;
+            while blocks.has_room(insns, sites) {
+                let pc = 4 * count;
+                blocks.insert(pc, &[5; 64], count, WHOLE, &translation);
+                blocks.count(pc);
+                count += 1;
+            }
+            assert!(count > 10_000);
+            assert_eq!(bytes(&blocks), Limits::DEFAULT.bytes());
+            blocks.clear();
+        }
+    }
+}

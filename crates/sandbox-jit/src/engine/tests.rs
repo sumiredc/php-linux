@@ -1,0 +1,444 @@
+//! kwemu の代わりに、[`Machine::interpret`] を使う。本物の kwemu との比較は `sandbox-worker` の
+//! `jit/differential.rs` にある。
+
+use std::cell::RefCell;
+use std::thread;
+
+use super::*;
+use crate::block::{Site, Stub, StubRef};
+use crate::x86::asm::Assembler;
+use crate::x86::registers::{ARGUMENT, BUDGET as BUDGET_REGISTER};
+use crate::x86::{AluOp, Cond, Inst, Width};
+
+const NOP: u32 = 0xd503_201f;
+const SVC: u32 = 0xd400_0001;
+/// ADD X1, X1, #1。変換できない
+const ADD: u32 = 0x9100_0421;
+
+const fn b(insns: i32) -> u32 {
+    0x1400_0000 | insns as u32 & 0x3ff_ffff
+}
+
+const CPU: u64 = 4096;
+const REGS: u64 = CPU + CPU_SIZE;
+const INTERRUPT: u64 = 64;
+const TABLES: u64 = REGS + 4096;
+const PAGES: u64 = TABLES + 4 * 4096;
+const PC0: u64 = 0x40_0000;
+const LEAF: u64 = PTE_VALID | PTE_READ | PTE_EXECUTE | PTE_USER | PTE_ACCESSED;
+
+struct Machine {
+    memory: RefCell<Vec<u8>>,
+    engine: Engine,
+    stats: Cell<Stats>,
+}
+
+/// `kw_run` の後の状態
+#[derive(Debug, PartialEq, Eq)]
+struct End {
+    kind: u32,
+    pc: u64,
+    left: u64,
+    retired: u64,
+}
+
+impl Machine {
+    /// `pages` ページのコードを、[`PC0`] から並べる。
+    fn new(pages: u64, limits: Limits) -> Self {
+        let size = PAGES + pages * 4096;
+        let machine = Self {
+            memory: RefCell::new(vec![0; size as usize]),
+            engine: Engine::new(Settings::FIRST_RUN, limits).unwrap(),
+            stats: Cell::default(),
+        };
+        machine.put(CPU + PGD, TABLES);
+        machine.put(CPU + IRQ_PENDING, INTERRUPT);
+        let entry = |page: u64, flags| page >> 12 << 10 | flags;
+        machine.put(TABLES, entry(TABLES + 4096, PTE_VALID));
+        machine.put(TABLES + 4096, entry(TABLES + 8192, PTE_VALID));
+        machine.put(TABLES + 8192 + 8 * 2, entry(TABLES + 12288, PTE_VALID));
+        assert!(pages <= 512);
+        for page in 0..pages {
+            let entry = entry(PAGES + 4096 * page, LEAF);
+            machine.put(TABLES + 12288 + 8 * page, entry);
+        }
+        machine
+    }
+
+    fn put(&self, address: u64, value: u64) {
+        let at = address as usize;
+        self.memory.borrow_mut()[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// [`PC0`] から `index` 番目の命令から、`words` を書く。
+    fn code(&self, index: usize, words: &[u32]) {
+        let start = PAGES as usize + 4 * index;
+        let mut memory = self.memory.borrow_mut();
+        for (at, word) in (start..).step_by(4).zip(words) {
+            memory[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn guest(&self) -> Guest {
+        let mut memory = self.memory.borrow_mut();
+        // SAFETY: 大きさは変えない。動かす間は、この Guest だけを通して触る
+        unsafe { Guest::new(memory.as_mut_ptr(), memory.len() as u64, CPU, REGS) }
+    }
+
+    /// 本物の kwemu の代わり。知らない命令は、何もせずに終える。0 は違法な命令
+    fn interpret(guest: &Guest) -> u32 {
+        loop {
+            let (left, pc) = (guest.cpu(BUDGET), guest.regs(PC));
+            if left == 0 {
+                return guest.set_event(KIND_BUDGET);
+            }
+            if guest.word(INTERRUPT).unwrap() as u32 != 0 {
+                return guest.set_event(6);
+            }
+            let Some(words) = guest.code(pc) else {
+                return guest.set_event(KIND_FAULT);
+            };
+            let word = words.as_slice()[0];
+            if word == 0 {
+                return guest.set_event(3);
+            }
+            let offset = match decode(word, FEATURES) {
+                Some(Insn::Branch { offset, .. }) => offset,
+                _ => 4,
+            };
+            guest.set_regs(PC, pc.wrapping_add_signed(offset));
+            guest.set_cpu(BUDGET, left - 1);
+            guest.set_cpu(ICOUNT, guest.cpu(ICOUNT) + 1);
+            if word == SVC {
+                return guest.set_event(KIND_SYSCALL);
+            }
+        }
+    }
+
+    /// `Jit::run` と同じ手順で動かす。
+    fn run(&mut self, pc: u64, budget: u64) -> End {
+        let guest = self.guest();
+        guest.set_regs(PC, pc);
+        guest.set_cpu(BUDGET, budget);
+        let before = guest.cpu(ICOUNT);
+        let mut run = Run::begin(&guest, &self.stats).unwrap();
+        let kind = loop {
+            // SAFETY: guest() のとおり
+            match unsafe { self.engine.advance(&guest, &mut run) } {
+                Next::Event(kind) => break kind,
+                Next::Kwemu => {
+                    let kind = Self::interpret(&guest);
+                    if let Some(kind) = self.engine.returned(&guest, &mut run, kind) {
+                        break kind;
+                    }
+                }
+            }
+        };
+        End {
+            kind,
+            pc: guest.regs(PC),
+            left: guest.cpu(BUDGET),
+            retired: guest.cpu(ICOUNT) - before,
+        }
+    }
+
+    /// `run` と、その間に増えた統計
+    fn counted(&mut self, pc: u64, budget: u64) -> (End, Stats) {
+        let before = self.stats.get();
+        let end = self.run(pc, budget);
+        let after = self.stats.get();
+        let stats = Stats {
+            translated: after.translated - before.translated,
+            kwemu: after.kwemu - before.kwemu,
+            refused: after.refused - before.refused,
+        };
+        assert_eq!(stats.translated + stats.kwemu, end.retired);
+        (end, stats)
+    }
+}
+
+const fn end(kind: u32, pc: u64, left: u64, retired: u64) -> End {
+    End {
+        kind,
+        pc,
+        left,
+        retired,
+    }
+}
+
+/// どこで命令数が尽きても、その命令で止まる。機械語だけで動く。
+#[test]
+fn the_budget_ends_at_any_instruction() {
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    // 5 命令の輪。3 番目で別のブロックに分かれる
+    machine.code(0, &[NOP, NOP, b(2), SVC, NOP, b(-5)]);
+    for budget in 0..40 {
+        let order = [0, 1, 2, 4, 5];
+        let expected = end(KIND_BUDGET, PC0 + 4 * order[budget % 5], 0, budget as u64);
+        let (actual, stats) = machine.counted(PC0, budget as u64);
+        assert_eq!(actual, expected);
+        assert_eq!((stats.kwemu, stats.refused), (0, 0), "{budget}");
+    }
+    // 自分だけに戻る輪は、1 度入れば尽きるまで回る
+    machine.code(0, &[NOP, NOP, b(-2)]);
+    for budget in [1, 2, 3, 100, 100_001] {
+        let pc = PC0 + 4 * (budget % 3);
+        assert_eq!(machine.run(PC0, budget), end(KIND_BUDGET, pc, 0, budget));
+    }
+    // 大きすぎて符号付きに収まらない数でも、終わりまで正しく数える
+    machine.code(0, &[NOP, SVC]);
+    let expected = end(KIND_SYSCALL, PC0 + 8, u64::MAX - 2, 2);
+    assert_eq!(machine.run(PC0, u64::MAX), expected);
+}
+
+#[test]
+fn hot_code_is_translated_at_the_given_run() {
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    machine.engine.translate_from = 3;
+    machine.code(0, &[NOP, ADD, SVC]);
+    let translated = [(); 5].map(|()| machine.counted(PC0, 100).1.translated);
+    // ADD の後の SVC は、NOP が別のブロックになってから数え始める
+    assert_eq!(translated, [0, 0, 1, 1, 2]);
+}
+
+/// kwemu に任せるのは、変換できない命令だけ。
+#[test]
+fn stretches_end_where_translated_code_can_run() {
+    const CBZ: u32 = 0xb400_0040;
+    assert_eq!(stretch(&[ADD, ADD, NOP], false), 2);
+    assert_eq!(stretch(&[ADD, ADD, NOP], true), 3);
+    assert_eq!(stretch(&[ADD, CBZ, ADD], false), 2);
+    assert_eq!(stretch(&[NOP, b(1), ADD], true), 2);
+    assert_eq!(stretch(&[NOP], false), 1);
+    assert_eq!(stretch(&[ADD; 64], false), 64);
+}
+
+/// 内容が変われば、フラッシュがなくても新しい物が動く。元に戻れば、前の物を使う。
+#[test]
+fn changed_code_is_translated_again() {
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    machine.code(0, &[NOP, NOP, SVC]);
+    assert_eq!(machine.run(PC0, 9), end(KIND_SYSCALL, PC0 + 12, 6, 3));
+    machine.code(1, &[SVC]);
+    assert_eq!(machine.run(PC0, 9), end(KIND_SYSCALL, PC0 + 8, 7, 2));
+    machine.code(1, &[0]);
+    assert_eq!(machine.run(PC0, 9), end(3, PC0 + 4, 8, 1));
+    let used = machine.engine.area.next();
+    machine.code(1, &[NOP]);
+    assert_eq!(machine.run(PC0, 9), end(KIND_SYSCALL, PC0 + 12, 6, 3));
+    assert_eq!(machine.engine.area.next(), used);
+}
+
+/// 動かせる番地がどれだけ多くても、記録は上限を超えず、動き続ける。
+#[test]
+fn many_addresses_fit_in_bounded_memory() {
+    const PAGES: u64 = 32;
+    let limits = Limits {
+        blocks: 1000,
+        words: 3000,
+        sites: 500,
+        sets: 64,
+        counters: 64,
+    };
+    let mut machine = Machine::new(PAGES, limits);
+    let count = PAGES as usize * 1024;
+    let words: Vec<_> = (0..count)
+        .map(|index| if index % 3 == 2 { b(1) } else { NOP })
+        .collect();
+    machine.code(0, &words);
+    machine.code(count - 1, &[b(1 - count as i32)]);
+    let empty = machine.engine.area.next();
+    let mut largest = empty;
+    let mut resets = 0;
+    let mut last = empty;
+    for round in 0..20 {
+        // 毎回違う所で尽きさせ、1 命令ごとに引く版も作る
+        for budget in [1, 2, 7001, 40_000] {
+            let pc = PC0 + 4 * (round * 1021 % count as u64);
+            let (end, stats) = machine.counted(pc, budget);
+            assert_eq!((end.kind, end.left), (KIND_BUDGET, 0));
+            assert_eq!((stats.kwemu, stats.refused), (0, 0));
+            let next = machine.engine.area.next();
+            resets += u32::from(next < last);
+            largest = largest.max(next);
+            last = next;
+        }
+    }
+    assert!(resets > 10, "{resets}");
+    assert!(largest - empty < 1000 * 1024);
+}
+
+/// 機械語の領域が先に一杯になっても、全て捨てて続ける。
+#[test]
+fn a_full_code_area_starts_over() {
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    machine.code(0, &[NOP, NOP, b(-2)]);
+    let empty = machine.engine.area.next();
+    machine.run(PC0, 6);
+    machine.engine.area.skip_links(crate::code::LINKS - 1);
+    // 1 命令ごとに引く版が入らない所と、新しいブロックが入らない所
+    machine.code(0, &[NOP, NOP, b(2)]);
+    machine.code(4, &[SVC]);
+    let (end, stats) = machine.counted(PC0, 2);
+    assert_eq!((end.pc, end.left), (PC0 + 8, 0));
+    assert_eq!((stats.kwemu, stats.refused), (0, 0));
+    let expected = super::tests::end(KIND_SYSCALL, PC0 + 20, 5, 4);
+    assert_eq!(machine.run(PC0, 9), expected);
+    assert!(machine.engine.area.next() - empty < 1024);
+}
+
+/// 通らなかったブロックは kwemu で動き、同じ内容なら 1 度しか変換しない。
+#[test]
+fn refused_blocks_run_in_kwemu() {
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    machine.engine.sabotage = Some(|translation| translation.code.push(0));
+    machine.code(0, &[NOP, NOP, SVC]);
+    for refused in [1, 0, 0] {
+        let (actual, stats) = machine.counted(PC0, 9);
+        assert_eq!(actual, end(KIND_SYSCALL, PC0 + 12, 6, 3));
+        assert_eq!((stats.kwemu, stats.refused), (3, refused));
+    }
+    // 内容が変われば、変換し直す
+    machine.engine.sabotage = None;
+    assert_eq!(machine.counted(PC0, 9).1.translated, 0);
+    machine.code(1, &[b(1)]);
+    assert_eq!(machine.counted(PC0, 9).1.translated, 3);
+    // 1 命令ごとに引く版だけが通らない
+    machine.engine.sabotage = Some(|translation| {
+        if translation.metered {
+            translation.code.push(0);
+        }
+    });
+    machine.code(1, &[NOP]);
+    machine.code(3, &[NOP, NOP, SVC]);
+    let pc = PC0 + 12;
+    assert_eq!(machine.counted(pc, 9).1.translated, 3);
+    for refused in [1, 0, 0] {
+        let (actual, stats) = machine.counted(pc, 2);
+        assert_eq!(actual, end(KIND_BUDGET, pc + 8, 0, 2));
+        assert_eq!((stats.kwemu, stats.refused), (2, refused));
+    }
+}
+
+/// 全て課金した後、`insn` 番目の命令から `stub` で戻るブロック
+fn leaving(insns: usize, metered: bool, insn: usize, stub: Stub) -> Translation {
+    let mut asm = Assembler::default();
+    let mut sites = Vec::new();
+    let mut budget = Vec::new();
+    let charges = if metered { insn + 1 } else { 1 };
+    for number in 0..charges {
+        if metered {
+            let at = asm.position();
+            sites.push(Site { at, insn: number });
+        }
+        budget.push((asm.position(), 0));
+        asm.emit(Inst::AluImmediate {
+            width: Width::W64,
+            op: AluOp::Sub,
+            dst: BUDGET_REGISTER,
+            imm: if metered { 1 } else { insns as i32 },
+        });
+        budget[number].1 = asm.jump_if(Cond::Sign);
+    }
+    let mut stubs = Vec::new();
+    let mut leave = |asm: &mut Assembler, start, stub| {
+        let address = asm.code_address(ARGUMENT);
+        asm.patch(address, start);
+        let at = asm.jump();
+        stubs.push(StubRef { at, stub });
+    };
+    let site = asm.position();
+    sites.push(Site { at: site, insn });
+    leave(&mut asm, site, stub);
+    for (start, jump) in budget {
+        asm.patch(jump, asm.position());
+        leave(&mut asm, start, Stub::Budget);
+    }
+    Translation {
+        code: asm.finish(),
+        insns,
+        metered,
+        stubs,
+        sites,
+        links: Vec::new(),
+    }
+}
+
+/// 途中で戻るブロックは、終えた命令だけを数え、その命令を kwemu が進める。1 つも進まずに戻る物ばかりでも、
+/// 命令数の上限で止まる。
+#[test]
+fn blocks_that_leave_early_still_progress() {
+    for (insn, stub) in [
+        (0, Stub::Miss),
+        (0, Stub::Step),
+        (1, Stub::Miss),
+        (2, Stub::Step),
+    ] {
+        let mut machine = Machine::new(1, Limits::DEFAULT);
+        machine.engine.sabotage = Some(match (insn, stub) {
+            (0, Stub::Miss) => |t| *t = leaving(t.insns, t.metered, 0, Stub::Miss),
+            (0, _) => |t| *t = leaving(t.insns, t.metered, 0, Stub::Step),
+            (1, _) => |t| *t = leaving(t.insns, t.metered, 1.min(t.insns - 1), Stub::Miss),
+            _ => |t| *t = leaving(t.insns, t.metered, 2.min(t.insns - 1), Stub::Step),
+        });
+        machine.code(0, &[NOP, NOP, NOP, b(-3)]);
+        for budget in 1..50 {
+            let expected = end(KIND_BUDGET, PC0 + 4 * (budget % 4), 0, budget);
+            let (actual, stats) = machine.counted(PC0, budget);
+            assert_eq!(actual, expected, "{insn} {stub:?}");
+            assert_eq!(stats.refused, 0);
+            assert_eq!(stats.kwemu > 0, budget > insn);
+        }
+    }
+}
+
+/// 側出口は、飛ばした命令を数えない。
+#[test]
+fn side_exits_count_only_retired_instructions() {
+    use crate::x86::translate::tests::with_side_exit;
+    for (x0, whole, pc) in [(0, 6, 6), (1, 4, 6)] {
+        let mut machine = Machine::new(1, Limits::DEFAULT);
+        // 2 番目から 4 番目へ飛ぶ。kwemu の代わりは飛ばないため、機械語だけを見る
+        machine.engine.sabotage = Some(|t| {
+            if t.insns == 6 {
+                *t = with_side_exit(PC0, 6, 1, PC0 + 16, t.metered);
+            }
+        });
+        machine.code(0, &[NOP, NOP, NOP, NOP, NOP, NOP, 0]);
+        machine.put(REGS, x0);
+        let (actual, stats) = machine.counted(PC0, 100);
+        assert_eq!(actual, end(3, PC0 + 4 * pc, 100 - whole, whole));
+        assert_eq!((stats.translated, stats.refused), (whole, 0));
+        // 途中で尽きる
+        let order: &[u64] = if x0 == 0 {
+            &[0, 1, 2, 3, 4, 5]
+        } else {
+            &[0, 1, 4, 5]
+        };
+        for (budget, at) in order.iter().enumerate().skip(1) {
+            let budget = budget as u64;
+            let expected = end(KIND_BUDGET, PC0 + 4 * at, 0, budget);
+            assert_eq!(machine.counted(PC0, budget).0, expected);
+        }
+    }
+}
+
+/// カーネルのタスクは、ホスト関数のために 64 KiB のスタックを残す。変換と検証は、そこに収まる。
+#[test]
+fn translating_fits_in_a_small_stack() {
+    let small = thread::Builder::new().stack_size(STACK);
+    let run = small.spawn(|| {
+        let mut machine = Machine::new(1, Limits::DEFAULT);
+        let mut words = [NOP; 1024];
+        words[63] = b(-63);
+        machine.code(0, &words);
+        for budget in [64, 63, 200] {
+            assert_eq!(machine.run(PC0, budget).retired, budget);
+        }
+        assert_eq!(machine.stats.get().refused, 0);
+    });
+    run.unwrap().join().unwrap();
+}
+
+/// 溢れると、テストのプロセスごと終わる。スレッド自体が使う分も入る
+const STACK: usize = 48 << 10;

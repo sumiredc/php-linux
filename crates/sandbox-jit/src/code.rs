@@ -21,10 +21,11 @@ use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::{self, NonNull};
 
-use crate::block::{ExitReason, MAX_INSNS, Stub, Translation};
+use crate::block::{ExitReason, MAX_CODE, MAX_INSNS, Stub, Translation};
+use crate::blocks::Limits;
 use crate::state::{self, LinkSlot, State};
 use crate::x86::stubs::{self as host, Common};
-use crate::x86::verify::{MAX_CODE, Reason, Refusal, verify};
+use crate::x86::verify::{Reason, Refusal, verify};
 
 const MIB: usize = 1 << 20;
 
@@ -46,7 +47,8 @@ pub const MEMORY_BYTES: usize = 96 * MIB;
 /// 実行ループがヒープに持つ物に使う
 pub const DATA_BYTES: usize = MEMORY_BYTES - 2 * CODE_BYTES;
 
-const _: () = assert!(TABLE_BYTES + 16 * MIB < DATA_BYTES);
+// 残りは、変換と検証の間だけ使う
+const _: () = assert!(TABLE_BYTES + Limits::DEFAULT.bytes() + 2 * MIB <= DATA_BYTES);
 
 /// ブロックの先頭を揃える大きさ
 const ALIGN: usize = 16;
@@ -232,6 +234,11 @@ impl CodeArea {
             code: self.address(start),
             links,
         }
+    }
+
+    /// 次に置くブロックの番地
+    pub fn next(&self) -> u64 {
+        self.address(self.used)
     }
 
     /// 置いたブロックを全て捨てる。領域の先頭から書き直せるようになる。

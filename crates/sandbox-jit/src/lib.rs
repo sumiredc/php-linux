@@ -1,20 +1,28 @@
 //! ゲストの A64 の命令をホストの機械語に変換する JIT (PRD §5.4)。
 //!
-//! カーネルとはワーカー (`sandbox-worker`) がつなぐ。まだ変換はせず、全ての命令を kwemu に任せる。
+//! カーネルとはワーカー (`sandbox-worker`) がつなぐ。変換できる命令は機械語で、他は元の `kw_run` (kwemu) で動かす
+//! (`engine.rs`)。
 //!
 //! 機械語を動かせるのは、x86_64 の Linux だけ。aarch64 では何も確保せず、全て kwemu に任せる。対応を足すときは、
-//! [`code`] が使う共通コードと出入口 (`x86/stubs.rs` に当たる物) を CPU ごとに選ぶ。
+//! `code.rs` が使う共通コードと出入口 (`x86/stubs.rs`)、検証器 (`x86/verify.rs`)、`engine.rs` が使う変換器
+//! (`x86/translate.rs`) に当たる物を CPU ごとに選ぶ。
 
 #![expect(
     dead_code,
-    reason = "解読器と共通の型を使う側 (変換器、検証器、実行ループ) がまだない"
+    reason = "解読器、符号化、検証器には、変換器がまだ使わない物がある"
 )]
 
 mod block;
 #[cfg(target_arch = "x86_64")]
+mod blocks;
+#[cfg(target_arch = "x86_64")]
 mod code;
+pub mod contract;
 mod decode;
+#[cfg(target_arch = "x86_64")]
+mod engine;
 mod features;
+mod guest;
 mod insn;
 mod state;
 mod x86;
@@ -24,13 +32,15 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::io;
 
+pub use guest::Guest;
+
 /// VM 1 つの JIT。
 pub struct Jit {
     settings: Settings,
     stats: Cell<Stats>,
     /// kwemu を呼ぶ間は借りない ([`Jit::run`])
     #[cfg(target_arch = "x86_64")]
-    code: RefCell<code::CodeArea>,
+    engine: RefCell<engine::Engine>,
 }
 
 /// JIT を使う VM の RSS とアドレス空間が、使わない VM より増える量の上限 (バイト)
@@ -99,7 +109,7 @@ impl Jit {
             settings,
             stats: Cell::default(),
             #[cfg(target_arch = "x86_64")]
-            code: RefCell::new(code::CodeArea::new()?),
+            engine: RefCell::new(engine::Engine::new(settings, blocks::Limits::DEFAULT)?),
         })
     }
 
@@ -112,27 +122,57 @@ impl Jit {
     #[cfg(target_arch = "x86_64")]
     pub unsafe fn probe(&self, interrupt_word: *const u32, pc: u64) -> bool {
         // SAFETY: 呼び出し側の条件による
-        unsafe { self.code.borrow_mut().probe(interrupt_word, pc) }
+        unsafe { self.engine.borrow_mut().area.probe(interrupt_word, pc) }
     }
 
     pub fn stats(&self) -> Stats {
         self.stats.get()
     }
 
-    /// ゲストを動かす。`kwemu` は、同じ引数で元の `kw_run` を呼び、その戻り値と、実行した命令の数を返す。
+    /// `kw_run` の代わりにゲストを動かし、その戻り値になる出来事を返す。`kw_cpu` と `kw_regs` は、元の `kw_run` だけで
+    /// 動かしたときと同じになる。
+    ///
+    /// `kwemu` は、`guest` と同じ引数で元の `kw_run` を呼び、その戻り値を返す。何度も呼ぶ。
     ///
     /// `kwemu` は戻らないことがあり、そのときは、このフレームもデストラクターを動かさずに捨てられる。
-    /// 呼ぶ間は、ロックや借用を持たないこと。
-    pub fn run(&self, kwemu: impl FnOnce() -> (u32, u64)) -> u32 {
-        let (event, retired) = kwemu();
+    /// 呼ぶ間は、ロックや借用を持たない。
+    ///
+    /// # Safety
+    ///
+    /// `guest` のメモリは、`kwemu` が使う物と同じで、[`Guest::new`] の条件を満たすこと。
+    pub unsafe fn run(&self, guest: &Guest, kwemu: impl Fn() -> u32) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        if self.settings != Settings::NEVER
+            && let Some(mut run) = engine::Run::begin(guest, &self.stats)
+        {
+            loop {
+                // SAFETY: 呼び出し側の条件による。借用は、この文の終わりで手放す
+                let next = unsafe { self.engine.borrow_mut().advance(guest, &mut run) };
+                let kind = match next {
+                    engine::Next::Event(kind) => return kind,
+                    engine::Next::Kwemu => kwemu(),
+                };
+                let event = self.engine.borrow_mut().returned(guest, &mut run, kind);
+                if let Some(kind) = event {
+                    return kind;
+                }
+            }
+        }
+        self.pass(guest, kwemu)
+    }
+
+    /// 全て `kwemu` に任せ、命令の数だけを数える。条件は [`Jit::run`] と同じ。
+    pub fn pass(&self, guest: &Guest, kwemu: impl Fn() -> u32) -> u32 {
+        let before = guest.icount();
+        let kind = kwemu();
         let mut stats = self.stats.get();
-        stats.kwemu += retired;
+        stats.kwemu += guest.icount().wrapping_sub(before);
         self.stats.set(stats);
-        event
+        kind
     }
 
     /// kwemu のフラッシュが済んだ後に呼ぶ。
-    pub fn flush(&self, _flush: Flush) {
-        // 変換した物を、まだ持たない
-    }
+    ///
+    /// 変換した物は、動かす前に毎回、今のページテーブルとコードに照らすため、捨てる物はない (`engine.rs`)。
+    pub fn flush(&self, _flush: Flush) {}
 }

@@ -54,6 +54,12 @@ mod linked {
         Case::new("integer"),
         Case::new("memory"),
         Case::new("branch"),
+        Case {
+            // ケースの始めの MOV 2 つと、ケースの外の分だけ
+            kwemu_per_round: || cfg!(target_arch = "x86_64").then_some(127),
+            ..Case::new("control")
+        },
+        Case::new("rewrite"),
         Case::new("system"),
         Case::new("atomic"),
         Case::new("float"),
@@ -304,6 +310,43 @@ mod linked {
         assert_eq!(kwemu.handle.jit_stats().translated, 0);
         check_totals(&jit);
         check_totals(&default);
+    }
+
+    /// 違うプログラムが、同じ番地を交代で使う。前のプログラムのコードは残らない。
+    #[test]
+    fn replaced_programs_match_kwemu() {
+        let machines = [None, Some(JitSettings::FIRST_RUN)].map(boot);
+        let script = "for i in 1 2 3 4 5; do /tmp/a 5 | md5sum; /tmp/b 5 | md5sum; done";
+        let [expected, actual] = machines.each_ref().map(|machine| {
+            for (path, case) in [("a", "control"), ("b", "branch")] {
+                let program = build(
+                    &format!("replaced-{path}"),
+                    &source(&format!("cases/{case}.S")),
+                );
+                let script = format!("cat >/tmp/{path} && chmod +x /tmp/{path}");
+                let output = machine.run(&["sh", "-c", &script], &program);
+                assert_eq!(output.text(), ("", "", &SUCCESS));
+            }
+            sh(machine, script)
+        });
+        let (sums, _, end) = expected.text();
+        assert_eq!((sums.lines().count(), end), (10, &SUCCESS));
+        assert_ne!(sums.lines().next(), sums.lines().nth(1));
+        assert_eq!(actual.text(), expected.text());
+        assert_eq!(machines[1].handle.jit_stats().refused, 0);
+    }
+
+    /// 終わらないプログラムも、ゲストの時計で止まり、他のプロセスは動き続ける。
+    #[test]
+    fn endless_loops_are_preempted() {
+        let machine = boot(Some(JitSettings::FIRST_RUN));
+        install(&machine, &build("endless", "\tb\t.\n"));
+        let script = "/tmp/case 1 & timeout 1 /tmp/case 1; echo $?; kill $!; wait $!; echo $?";
+        let (output, stats) = counted(&machine, || sh(&machine, script));
+        assert_eq!(output.text().0, "143\n143\n");
+        if cfg!(target_arch = "x86_64") {
+            check_percent(stats, 90).unwrap();
+        }
     }
 
     #[test]

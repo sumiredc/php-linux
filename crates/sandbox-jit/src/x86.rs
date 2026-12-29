@@ -16,6 +16,7 @@ pub mod registers;
 pub mod stubs;
 #[cfg(test)]
 mod tests;
+pub mod translate;
 pub mod verify;
 
 /// 汎用レジスタ。符号の番号は [`asm`] と [`decode`] が別々に持つ
