@@ -148,9 +148,11 @@ fn output_is_limited() {
     outcome.assert_success();
     assert_eq!((outcome.stdout.len(), outcome.stderr.len()), (half, half));
 
-    let outcome = session.sh("yes", b"");
-    outcome.assert_dead("output_limit", "8388608 バイト");
-    assert!(outcome.stdout == b"y\n".repeat(half));
+    // ゲストの出力は遅いため、小さい上限で確かめる
+    let request = json!({"command": ["yes"], "output_limit_bytes": 1 << 20});
+    let outcome = session.exec(&request, b"");
+    outcome.assert_dead("output_limit", "1048576 バイト");
+    assert!(outcome.stdout == b"y\n".repeat(1 << 19));
     assert_eq!(children(), Vec::<i32>::new());
 }
 
@@ -316,7 +318,8 @@ fn endless_commands_end_at_the_deadline() {
 #[ignore = "カーネルが要る。ci/ffi.sh で動かす"]
 fn a_fork_bomb_ends_at_the_deadline() {
     let session = open();
-    let script = "echo before; b() { b | b & }; b; while :; do :; done";
+    // 一番外のシェルは、増え始める前に 1 度だけ fork する。後だと fork に失敗し、期限の前に終わる
+    let script = "echo before; (b() { b | b & }; b) & while :; do :; done";
     let request = json!({"command": ["sh", "-c", script], "timeout_ms": 1500});
     let start = Instant::now();
     let outcome = session.exec(&request, b"");

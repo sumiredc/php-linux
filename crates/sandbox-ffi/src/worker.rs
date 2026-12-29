@@ -534,7 +534,13 @@ fn own_pidfd(pid: libc::pid_t) -> io::Result<OwnedFd> {
             // SAFETY: 起動した直後で、上に書いた偶然を除き、PID は自分の子を指す
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
-                while libc::waitpid(pid, ptr::null_mut(), 0) < 0 && interrupted() {}
+                // pidfd がなく poll で待てないため、短い間隔で調べる。0 は、まだ終わっていない
+                let give_up = Instant::now() + KILL_GRACE;
+                while libc::waitpid(pid, ptr::null_mut(), libc::WNOHANG) == 0
+                    && Instant::now() < give_up
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
             Err(error)
         }
@@ -585,14 +591,17 @@ enum End {
 }
 
 /// 終わったワーカーを回収する。他のコードが先に回収していたら `None`。
+///
+/// 終わった後に呼ぶため普通は待たないが、デバッガーが付いていると待つことがあるため、`WNOHANG` を付ける。
 fn reap(pidfd: &OwnedFd) -> Option<End> {
-    let info = wait_child(pidfd, libc::WEXITED).ok()?;
-    // SAFETY: 成功した waitid が埋めている
+    let info = wait_child(pidfd, libc::WEXITED | libc::WNOHANG).ok()?;
+    // SAFETY: 成功した waitid が埋めている。回収できなければ、全て 0 のまま
     let status = unsafe { info.si_status() };
-    Some(match info.si_code {
-        libc::CLD_EXITED => End::Code(status),
-        _ => End::Signal(status),
-    })
+    match info.si_code {
+        0 => None,
+        libc::CLD_EXITED => Some(End::Code(status)),
+        _ => Some(End::Signal(status)),
+    }
 }
 
 fn wait_child(pidfd: &OwnedFd, options: libc::c_int) -> io::Result<libc::siginfo_t> {
