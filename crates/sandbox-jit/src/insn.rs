@@ -43,7 +43,8 @@ pub enum Insn {
         bit: u8,
         offset: i64,
     },
-    /// BR、BLR (`link`)、RET。飛び先は、ビット 55 が 0 なら、上位 8 ビットを 0 にした値
+    /// BR、BLR (`link`)、RET。飛び先は、ビット 55 が 0 なら、上位 8 ビットを 0 にした値で、
+    /// その処理は共通コード ([`crate::block::Stub::Dispatch`]) が行う
     BranchRegister { link: bool, rn: Reg },
     /// SVC。pc を進め、`KW_EV_SYSCALL` で戻る
     Syscall,
@@ -60,7 +61,7 @@ pub enum Insn {
     /// DC ZVA。`address` を含む、64 バイト境界の 64 バイトを 0 にする。フォールトの番地は、揃える前の `address`
     ZeroBlock { address: Reg },
     /// LDXR、STXR、その組と、LDAXR、STLXR など。組なら全体の大きさに揃っていない番地は、
-    /// `KW_EV_MISALIGNED` になる。
+    /// `KW_EV_MISALIGNED` になる。読んだ値は 64 ビットにゼロ拡張する
     ///
     /// kwemu のモニタと状態が分かれるため、JIT が自分のモニタを持つなら、kwemu には実行させない
     Exclusive {
@@ -72,7 +73,8 @@ pub enum Insn {
     },
     /// CLREX。排他モニタを閉じる
     ClearExclusive,
-    /// LSE の LDADD など。元の値を `rt` に、演算の結果をメモリに書く。
+    /// LSE の LDADD など。元の値を 64 ビットにゼロ拡張して `rt` に、演算の結果をメモリに書く。
+    /// 演算は `1 << size` バイトの幅で行い、最大と最小の符号もその幅で見る。
     /// 揃っていない番地は `KW_EV_MISALIGNED` に、書けないページは書き込みのフォールトになる
     Atomic {
         op: AtomicOp,
@@ -81,7 +83,8 @@ pub enum Insn {
         rt: Reg,
         base: Reg,
     },
-    /// LSE の CAS、CASP。メモリが `expected` と同じなら `new` を書く。元の値は `expected` に入る。
+    /// LSE の CAS、CASP。メモリが `expected` と同じなら `new` を書く。比較は `1 << size` バイトの
+    /// 幅で行う。元の値は、一致したかに関係なく、64 ビットにゼロ拡張して `expected` に入る。
     /// 組なら全体の大きさに揃っていない番地は、`KW_EV_MISALIGNED` になる。
     /// 違っていて何も書かないときも、書けないページは書き込みのフォールトになる
     CompareSwap {
@@ -97,7 +100,7 @@ pub type Condition = u8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Data {
-    /// ADD、SUB (`sub`)。`set_flags` なら NZCV も書く
+    /// ADD、SUB (`sub`)。`set_flags` なら NZCV も書く。引き算の C は、借りがなければ 1 (x86 の CF と逆)
     AddSub {
         sf: bool,
         sub: bool,
@@ -143,7 +146,7 @@ pub enum Data {
         rm: Reg,
         lsb: u8,
     },
-    /// ADC、SBC (`sub`)
+    /// ADC は `rn + rm + C`、SBC (`sub`) は `rn + !rm + C`
     AddSubCarry {
         sf: bool,
         sub: bool,
