@@ -89,6 +89,8 @@ static void errors(void) {
 
     CHECK(has(run(NULL, "{\"command\":[\"true\"]}"), invalid));
     CHECK(has(sandbox_exec(NULL, NULL, 0, NULL, 0), invalid));
+    CHECK(has(sandbox_write_file(NULL, "/a", 2, "", 0), invalid));
+    CHECK(has(sandbox_read_file(NULL, "/a", 2, 1), invalid));
     CHECK(has(sandbox_open("{}", 2, NULL), invalid));
 
     const char *configs[] = {"", "{", "[]", "{\"x\":1}", "{\"jit\":true}", "{\"timeout_ms\":1}",
@@ -141,7 +143,19 @@ static void commands(void) {
     CHECK(has(run(session, "{\"command\":[\"sh\",\"-c\",\"exit 3\"]}"), "\"exit_code\":3"));
     CHECK(has(run(session, "{\"command\":[\"sh\",\"-c\",\"kill -9 $$\"]}"),
               "\"status\":\"signaled\",\"exit_code\":null,\"signal\":9"));
+    CHECK(has(sandbox_write_file(session, "/work/f", 7, "a\0\xff\n", 4), "\"status\":\"ok\""));
+    result = sandbox_read_file(session, "/work/f", 7, 4);
+    out = sandbox_result_stdout(result, &len);
+    CHECK(len == 4 && memcmp(out, "a\0\xff\n", 4) == 0);
+    CHECK(has(result, "\"status\":\"ok\""));
+    CHECK(has(sandbox_write_file(session, "/work/f", 7, NULL, 0), "\"status\":\"ok\""));
+    CHECK(has(sandbox_read_file(session, "/work/f", 7, 0), "\"status\":\"ok\""));
+
     // VM が残る失敗
+    CHECK(has(sandbox_write_file(session, "/work/f", 7, NULL, 1), "\"code\":\"invalid_request\""));
+    CHECK(has(sandbox_read_file(session, NULL, 1, 0), "\"code\":\"invalid_request\""));
+    CHECK(has(sandbox_read_file(session, "/work/g", 7, 0),
+              "\"session_alive\":true,\"error\":{\"code\":\"not_found\""));
     result = run(session, "{\"command\":[\"missing\"]}");
     CHECK(has(result, "\"status\":\"start_failed\""));
     result = run(session, "{\"command\":[]}");

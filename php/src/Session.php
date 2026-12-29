@@ -68,6 +68,48 @@ final class Session
     }
 
     /**
+     * ゲストの `user` として、ファイルを書く。あれば置き換え、親ディレクトリがなければ作る。
+     *
+     * 全てを書いてから置き換えるため、失敗したら元のファイルのまま残る。新しいファイルの権限は 644 で、
+     * 置き換えるときは元の権限を引き継ぐ。
+     *
+     * @param string $path ファイルを指す絶対パス。UTF-8 で、4095 バイトまで
+     * @param string $data バイト列
+     *
+     * @throws Exception\FileException 書けないとき。種類は `getErrorCode()` で分かり、`not_found` (パスの途中が
+     *     ディレクトリでない)、`permission_denied`、`not_regular_file` (ディレクトリやシンボリックリンク)、
+     *     `no_space` (空き容量、メモリ、プロセス数の不足) のどれか。セッションは使い続けられる
+     * @throws Exception\SandboxException
+     */
+    public function writeFile(
+        string $path,
+        #[\SensitiveParameter]
+        string $data,
+    ): void {
+        $this->vm->writeFile($path, $data)->content();
+    }
+
+    /**
+     * ゲストの `user` として、ファイルを読む。シンボリックリンクは、指す先を読む。
+     *
+     * 内容は、ゲストが自由に作れる。信頼できない値として扱う。
+     *
+     * @param string $path ファイルを指す絶対パス。UTF-8 で、4095 バイトまで
+     * @param int $maxBytes これより大きければ、途中までの内容は返さず、`too_large` にする。その 2 倍ほどの
+     *     メモリを使うため、受け取れる量にする
+     * @return string バイト列
+     *
+     * @throws Exception\FileException 読めないとき。種類は `getErrorCode()` で分かり、`not_found`、
+     *     `permission_denied`、`not_regular_file` (ディレクトリや FIFO)、`too_large`、`no_space` (メモリかプロセス数の
+     *     不足) のどれか。セッションは使い続けられる
+     * @throws Exception\SandboxException
+     */
+    public function readFile(string $path, int $maxBytes = 8388608): string
+    {
+        return $this->vm->readFile($path, $maxBytes)->content();
+    }
+
+    /**
      * VM を破棄する。何度呼んでもよい。以後の操作は `SessionClosedException` になる。
      */
     public function close(): void

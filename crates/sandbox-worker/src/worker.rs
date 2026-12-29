@@ -30,6 +30,7 @@
 //! 文言は、[`Failure::Engine`](sandbox_proto::Failure::Engine) にだけ入れる。
 
 mod control;
+mod files;
 mod isolation;
 mod setup;
 

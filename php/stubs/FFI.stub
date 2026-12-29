@@ -6,6 +6,8 @@
  * @method int sandbox_abi_version()
  * @method FFI\CData sandbox_open(string $config_json, int $config_len, FFI\CData $out)
  * @method FFI\CData sandbox_exec(FFI\CData $session, string $request_json, int $request_len, string $stdin_data, int $stdin_len)
+ * @method FFI\CData sandbox_write_file(FFI\CData $session, string $path, int $path_len, string $data, int $data_len)
+ * @method FFI\CData sandbox_read_file(FFI\CData $session, string $path, int $path_len, int $max_bytes)
  * @method void sandbox_close(FFI\CData $session)
  * @method FFI\CData sandbox_result_meta(FFI\CData $result, FFI\CData $len)
  * @method FFI\CData sandbox_result_stdout(FFI\CData $result, FFI\CData $len)

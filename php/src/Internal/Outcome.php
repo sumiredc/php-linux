@@ -85,6 +85,14 @@ final readonly class Outcome
         };
     }
 
+    /**
+     * ファイル操作の結果。読み込みなら、その内容。成功していなければ例外を投げる。
+     */
+    public function content(): string
+    {
+        return $this->status === Status::Ok ? $this->stdout : throw $this->exception();
+    }
+
     public function exception(?\Throwable $previous = null): SandboxException
     {
         return match ($this->status) {

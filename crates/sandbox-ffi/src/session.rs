@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use sandbox_proto::{Exec, Exit, Failure, Reply, Request};
+use sandbox_proto::{Exec, Exit, Failure, ReadFile, Reply, Request, WriteFile};
 
 use crate::images;
 use crate::request::Config;
@@ -48,6 +48,59 @@ impl Session {
     }
 
     pub(crate) fn exec(&mut self, request: Exec, stdin: &[u8]) -> Outcome {
+        self.call(|worker, output| run(worker, request, stdin, output))
+    }
+
+    pub(crate) fn write_file(&mut self, path: String, data: &[u8]) -> Outcome {
+        self.call(|worker, _| {
+            let size = data.len() as u64;
+            worker.send(&Request::WriteFile(WriteFile { path, size }))?;
+            match worker.next(&mut Input::new(data))? {
+                Reply::Done => Ok(Outcome::ok()),
+                Reply::Failed(Failure::File { code, message }) => {
+                    Ok(Outcome::file_error(code, message))
+                }
+                _ => Err(Lost::unexpected().into()),
+            }
+        })
+    }
+
+    /// 内容は `stdout` に入れる。失敗したら、途中までの内容は返さない。
+    pub(crate) fn read_file(&mut self, path: String, max_bytes: usize) -> Outcome {
+        self.call(|worker, output| {
+            let limit = max_bytes as u64;
+            worker.send(&Request::ReadFile(ReadFile {
+                path,
+                max_bytes: limit,
+            }))?;
+            let mut content = Vec::new();
+            loop {
+                match worker.next(&mut Input::none())? {
+                    Reply::Stdout(data) if data.len() <= max_bytes - content.len() => {
+                        content.extend_from_slice(&data);
+                    }
+                    Reply::Stdout(_) => {
+                        let message = "max_bytes を超える内容を送ってきた";
+                        return Err(Lost::Violation(message.into()).into());
+                    }
+                    Reply::Done => {
+                        output.stdout = content;
+                        return Ok(Outcome::ok());
+                    }
+                    Reply::Failed(Failure::File { code, message }) => {
+                        return Ok(Outcome::file_error(code, message));
+                    }
+                    _ => return Err(Lost::unexpected().into()),
+                }
+            }
+        })
+    }
+
+    /// 要求を 1 つ処理する。`f` は、要求を送って終端の応答までを受け取る。
+    fn call(
+        &mut self,
+        f: impl FnOnce(&mut Worker, &mut Output) -> Result<Outcome, Stop>,
+    ) -> Outcome {
         let start = Instant::now();
         let worker = match &mut self.0 {
             State::Open(worker) if worker.is_forked() => {
@@ -61,7 +114,7 @@ impl Session {
                 return Outcome::failure(Status::SessionClosed, reason.clone());
             }
         };
-        // 待機中に止まっていたら、コマンドは始まっていない。実行中の失敗とは区別する
+        // 待機中に止まっていたら、要求は始まっていない。処理中の失敗とは区別する
         if let Err(lost) = worker.check_idle() {
             let reason = worker.explain(lost);
             self.abandon(&*reason);
@@ -69,14 +122,9 @@ impl Session {
         }
 
         let mut output = Output::default();
-        let outcome = match run(worker, request, stdin, &mut output) {
-            Ok(end) => {
-                let outcome = match end {
-                    End::Exited(Exit::Code(code)) => Outcome::exited(code),
-                    End::Exited(Exit::Signal(signal)) => Outcome::signaled(signal),
-                    End::StartFailed(message) => Outcome::failure(Status::StartFailed, message),
-                };
-                // コマンドの結果は確定している。この後に VM が止まっても、結果は返す
+        let outcome = match f(worker, &mut output) {
+            Ok(outcome) => {
+                // 結果は確定している。この後に VM が止まっても、結果は返す
                 if let Err(lost) = worker.finish_input() {
                     let reason = worker.explain(lost);
                     self.abandon(reason);
@@ -120,11 +168,6 @@ fn boot(config: &Config) -> Result<Worker, Outcome> {
     }
 }
 
-enum End {
-    Exited(Exit),
-    StartFailed(String),
-}
-
 enum Stop {
     OutputLimit,
     Lost(Lost),
@@ -136,15 +179,27 @@ impl From<Lost> for Stop {
     }
 }
 
-fn run(worker: &mut Worker, request: Exec, stdin: &[u8], output: &mut Output) -> Result<End, Stop> {
+fn run(
+    worker: &mut Worker,
+    request: Exec,
+    stdin: &[u8],
+    output: &mut Output,
+) -> Result<Outcome, Stop> {
     worker.send(&Request::Exec(request))?;
     let mut input = Input::new(stdin);
     loop {
         let fits = match worker.next(&mut input)? {
             Reply::Stdout(data) => output.push(&data, |output| &mut output.stdout),
             Reply::Stderr(data) => output.push(&data, |output| &mut output.stderr),
-            Reply::Exited(exit) => return Ok(End::Exited(exit)),
-            Reply::Failed(Failure::Start { message }) => return Ok(End::StartFailed(message)),
+            Reply::Exited(exit) => {
+                return Ok(match exit {
+                    Exit::Code(code) => Outcome::exited(code),
+                    Exit::Signal(signal) => Outcome::signaled(signal),
+                });
+            }
+            Reply::Failed(Failure::Start { message }) => {
+                return Ok(Outcome::failure(Status::StartFailed, message));
+            }
             Reply::Done | Reply::Failed(_) => return Err(Lost::unexpected().into()),
         };
         if !fits {

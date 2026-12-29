@@ -43,6 +43,8 @@ pub fn build_dir() -> PathBuf {
 type Open = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void) -> *mut c_void;
 type Exec =
     unsafe extern "C" fn(*mut c_void, *const c_char, usize, *const c_char, usize) -> *mut c_void;
+type WriteFile = Exec;
+type ReadFile = unsafe extern "C" fn(*mut c_void, *const c_char, usize, usize) -> *mut c_void;
 type Field = unsafe extern "C" fn(*const c_void, *mut usize) -> *const c_char;
 type Free = unsafe extern "C" fn(*mut c_void);
 
@@ -50,6 +52,8 @@ type Free = unsafe extern "C" fn(*mut c_void);
 pub struct Library {
     open: Open,
     exec: Exec,
+    write_file: WriteFile,
+    read_file: ReadFile,
     close: Free,
     fields: [Field; 3],
     free: Free,
@@ -83,6 +87,12 @@ impl Library {
             Self {
                 open: std::mem::transmute::<*mut c_void, Open>(symbol(c"sandbox_open")),
                 exec: std::mem::transmute::<*mut c_void, Exec>(symbol(c"sandbox_exec")),
+                write_file: std::mem::transmute::<*mut c_void, WriteFile>(symbol(
+                    c"sandbox_write_file",
+                )),
+                read_file: std::mem::transmute::<*mut c_void, ReadFile>(symbol(
+                    c"sandbox_read_file",
+                )),
                 close: std::mem::transmute::<*mut c_void, Free>(symbol(c"sandbox_close")),
                 fields: [
                     field(c"sandbox_result_meta"),
@@ -160,6 +170,29 @@ impl Session {
         }
     }
 
+    pub fn write_file(&self, path: &[u8], data: &[u8]) -> Outcome {
+        // SAFETY: 渡すポインタは有効
+        unsafe {
+            let result = (self.library.write_file)(
+                self.raw,
+                path.as_ptr().cast(),
+                path.len(),
+                data.as_ptr().cast(),
+                data.len(),
+            );
+            self.library.take(result)
+        }
+    }
+
+    pub fn read_file(&self, path: &[u8], max_bytes: usize) -> Outcome {
+        // SAFETY: 渡すポインタは有効
+        unsafe {
+            let result =
+                (self.library.read_file)(self.raw, path.as_ptr().cast(), path.len(), max_bytes);
+            self.library.take(result)
+        }
+    }
+
     /// 既定のユーザーと作業ディレクトリで、シェルのスクリプトを実行する。
     pub fn sh(&self, script: &str, stdin: &[u8]) -> Outcome {
         self.exec(&command(&["sh", "-c", script]), stdin)
@@ -197,6 +230,20 @@ impl Outcome {
     pub fn assert_success(&self) {
         assert_eq!(self.meta["exit_code"], 0, "{self:?}");
         assert_eq!(self.meta["session_alive"], true, "{self:?}");
+    }
+
+    #[track_caller]
+    pub fn assert_ok(&self) {
+        assert_eq!(self.status(), "ok", "{}", self.meta);
+        assert_eq!(self.meta["session_alive"], true);
+    }
+
+    #[track_caller]
+    pub fn assert_file_error(&self, code: &str) {
+        assert_eq!(self.status(), "file_error", "{}", self.meta);
+        assert_eq!(self.meta["error"]["code"], code, "{}", self.meta);
+        assert_eq!(self.meta["session_alive"], true);
+        assert!(self.stdout.is_empty() && self.stderr.is_empty());
     }
 
     #[track_caller]
