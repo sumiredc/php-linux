@@ -53,60 +53,78 @@ mod linked {
 
     const INSTRUCTIONS: &[Case] = &[
         Case {
-            kwemu_per_round: || common_kwemu(13, 0),
+            kwemu_per_round: || limit(0),
             ..Case::new("integer")
         },
         Case {
             // ベクトルの即値と複写が 8 つ、ページをまたぐ読み書きが 3 つ
-            kwemu_per_round: || common_kwemu(5, 8 + 3),
+            kwemu_per_round: || limit(8 + 3),
             ..Case::new("memory")
         },
         Case {
             // 実行したページへの書き込みと、DC CVAU と IC IVAU が 2 つずつ
-            kwemu_per_round: || common_kwemu(3, 6),
+            kwemu_per_round: || limit(6),
             ..Case::new("branch")
         },
         Case {
-            kwemu_per_round: || common_kwemu(1, 0),
+            kwemu_per_round: || limit(0),
             ..Case::new("control")
         },
         Case {
             // 実行したページへの書き込み
-            kwemu_per_round: || common_kwemu(1, 6),
+            kwemu_per_round: || limit(6),
             ..Case::new("rewrite")
         },
         // カーネルが書いた後の動き方は、機械語の割合では決まらない
         Case::new("read"),
         Case {
-            // 有効な拡張か kwemu の版で値が変わる ID レジスタ 3 つと、FPCR と FPSR の読み書き 14 個
-            kwemu_per_round: || common_kwemu(4, 3 + 14),
+            // 有効な拡張か kwemu の版で値が変わる ID レジスタ
+            kwemu_per_round: || limit(3),
             ..Case::new("system")
         },
         Case {
-            kwemu_per_round: || common_kwemu(8, 0),
+            kwemu_per_round: || limit(0),
             ..Case::new("atomic")
         },
-        Case::new("float"),
+        Case {
+            // ベクトルの演算、FZ が 1 の 1 周分、NaN と範囲の外の値
+            kwemu_per_round: || float_limit(128),
+            ..Case::new("float")
+        },
         Case {
             // 読み書きの他の、ベクトルの命令
-            kwemu_per_round: || common_kwemu(2, 55),
+            kwemu_per_round: || limit(42),
             ..Case::new("vector")
         },
         Case {
             source: |_| random::integer(24),
             // ページをまたぐ、始めの値の LDP
-            kwemu_per_round: || common_kwemu(24, 2),
+            kwemu_per_round: || limit(2),
             ..Case::new("random-integer")
+        },
+        Case {
+            source: |_| random::float(16),
+            // NaN、範囲の外の値、FZ
+            kwemu_per_round: || float_limit(45),
+            ..Case::new("random-float")
         },
     ];
 
-    /// ケースの `others` 個の他に kwemu で動く、どのケースにも共通の命令の数。
-    ///
-    /// どれも FPCR と FPSR の読み書きになる。`checks` は CHECK の数
-    fn common_kwemu(checks: u64, others: u64) -> Option<u64> {
-        const ROUND: u64 = 2;
-        const CHECK: u64 = 2;
-        cfg!(target_arch = "x86_64").then_some(ROUND + CHECK * checks + others)
+    /// 変換できるホストで、1 周に kwemu で動いてよい命令の数。どのケースにも共通の部分は、全て機械語で動く
+    fn limit(insns: u64) -> Option<u64> {
+        cfg!(target_arch = "x86_64").then_some(insns)
+    }
+
+    /// 浮動小数点を使う物の [`limit`]。割合にも使う。ホストの CPU に命令がなければ、もっと多くが kwemu で動く
+    fn float_limit(insns: u64) -> Option<u64> {
+        #[cfg(target_arch = "x86_64")]
+        if !(is_x86_feature_detected!("sse4.1")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c"))
+        {
+            return None;
+        }
+        limit(insns)
     }
 
     impl Case {
@@ -159,7 +177,8 @@ mod linked {
         Program::new(
             "浮動小数点",
             "awk 'BEGIN { for (i = 1; i < 500; i++) x += sin(i) / i; print x, exp(1) }'",
-        ),
+        )
+        .percent(|| float_limit(98)),
         Program::new("sha256sum", "head -c 400000 /dev/zero | sha256sum")
             .percent(|| cfg!(target_arch = "x86_64").then_some(99)),
         Program::new(

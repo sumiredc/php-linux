@@ -12,15 +12,17 @@
 use std::collections::VecDeque;
 
 use super::asm::Assembler;
+use super::processor::Processor;
 use super::registers::{ARGUMENT, BUDGET, REASON, STATE};
 use super::stubs::{field, indexed, pointed};
 use super::*;
 use crate::block::{ExitReason, LinkRef, MAX_INSNS, Site, Stub, StubRef, Translation};
-use crate::insn::{Insn, Reg, SystemRegister, SystemValue};
+use crate::insn::{FPCR_MASK, FPSR_MASK, Insn, Reg, SystemRegister, SystemValue};
 use crate::state;
 
 mod atomic;
 mod flags;
+mod float;
 mod integer;
 mod memory;
 mod pins;
@@ -31,10 +33,16 @@ use flags::{Kind, Test};
     allow(unused_imports, reason = "実行ループだけが使う")
 )]
 pub use flags::{pack_flags, unpack_flags};
+#[cfg_attr(
+    not(target_arch = "x86_64"),
+    allow(unused_imports, reason = "実行ループだけが使う")
+)]
+pub use float::{fp_flags, mxcsr};
 
 /// この命令を変換できるか。できなければ、kwemu に任せる。拡張が有効かは、解読のときに決まっている
 pub fn supports(insn: &Insn) -> bool {
     match insn {
+        Insn::Float(float) => Processor::current().supports(float),
         Insn::Data(_)
         | Insn::Address { .. }
         | Insn::Branch { .. }
@@ -49,15 +57,9 @@ pub fn supports(insn: &Insn) -> bool {
         | Insn::Exclusive { .. }
         | Insn::ClearExclusive
         | Insn::Atomic { .. }
-        | Insn::CompareSwap { .. } => true,
-        // FPCR と FPSR は、MXCSR と合わせて扱う必要があるため、浮動小数点の演算と一緒に足す
-        Insn::ReadSystem { value, .. } => !matches!(
-            value,
-            SystemValue::Register(SystemRegister::Fpcr | SystemRegister::Fpsr)
-        ),
-        Insn::WriteSystem { register, .. } => {
-            !matches!(register, SystemRegister::Fpcr | SystemRegister::Fpsr)
-        }
+        | Insn::CompareSwap { .. }
+        | Insn::ReadSystem { .. }
+        | Insn::WriteSystem { .. } => true,
     }
 }
 
@@ -115,8 +117,8 @@ enum Cold {
         found: usize,
         tag: i32,
     },
-    /// 番地が揃っていなかった。kwemu に [`Site`] の命令を任せる
-    Misaligned { jump: usize, site: usize },
+    /// 揃っていない番地や NaN などで、kwemu に [`Site`] の命令を任せる
+    Step { jump: usize, site: usize },
 }
 
 pub(super) struct Builder {
@@ -132,6 +134,8 @@ pub(super) struct Builder {
     targets: Vec<bool>,
     /// ゲストの NZCV が、状態ではなくホストのフラグにある。その意味
     pending: Option<Kind>,
+    /// ここに来るなら、0 だと確かめてある FPCR のビット
+    known_clear: i32,
     cold: VecDeque<Cold>,
     stubs: Vec<StubRef>,
     sites: Vec<Site>,
@@ -149,6 +153,7 @@ impl Builder {
             starts: Vec::with_capacity(insns),
             targets: vec![false; insns],
             pending: None,
+            known_clear: 0,
             cold: VecDeque::new(),
             stubs: Vec::new(),
             sites: Vec::new(),
@@ -163,6 +168,7 @@ impl Builder {
         // 他から飛んでくる所では、フラグは状態にある
         if self.targets[index] {
             self.flush();
+            self.known_clear = 0;
         }
         let start = self.asm.position();
         self.starts.push(start);
@@ -189,6 +195,7 @@ impl Builder {
         match *insn {
             Insn::Nop => {}
             Insn::Data(data) => self.data(data),
+            Insn::Float(float) => self.float(float),
             Insn::Address { rd, page, offset } => {
                 let from = if page { pc & !0xfff } else { pc };
                 self.constant(rd, from.wrapping_add_signed(offset));
@@ -245,11 +252,7 @@ impl Builder {
                 }
                 self.jump_stub(Stub::Dispatch);
             }
-            Insn::Syscall => {
-                self.asm.set(ARGUMENT, next);
-                self.asm.set(REASON, ExitReason::Syscall as u64);
-                self.jump_stub(Stub::Exit);
-            }
+            Insn::Syscall => self.exit(ExitReason::Syscall, next),
             Insn::Access(access) => self.access(access),
             Insn::ZeroBlock { address } => self.zero_block(address),
             Insn::ReadSystem { rt, value } => self.read_system(rt, value),
@@ -260,8 +263,18 @@ impl Builder {
                         self.asm.store(field(state::THREAD_POINTER), Gpr::Rax);
                     }
                     SystemRegister::Flags => self.write_nzcv(),
-                    SystemRegister::Fpcr | SystemRegister::Fpsr => {
-                        panic!("変換できない命令: {insn:?}")
+                    // ない機能のビットは、書いても 0 のまま
+                    SystemRegister::Fpcr => {
+                        self.asm
+                            .alu_immediate_32(AluOp::And, Gpr::Rax, FPCR_MASK as i32);
+                        self.asm.store(field(state::FP_CONTROL), Gpr::Rax);
+                        self.exit(ExitReason::Control, next);
+                    }
+                    SystemRegister::Fpsr => {
+                        self.asm
+                            .alu_immediate_32(AluOp::And, Gpr::Rax, FPSR_MASK as i32);
+                        self.asm.store(field(state::FP_STATUS), Gpr::Rax);
+                        self.exit(ExitReason::Status, next);
                     }
                 }
             }
@@ -309,9 +322,10 @@ impl Builder {
                 self.asm.load(Gpr::Rax, field(state::THREAD_POINTER));
             }
             SystemValue::Register(SystemRegister::Flags) => self.read_nzcv(),
-            SystemValue::Register(SystemRegister::Fpcr | SystemRegister::Fpsr) => {
-                panic!("変換できない値: {value:?}")
+            SystemValue::Register(SystemRegister::Fpcr) => {
+                self.asm.load(Gpr::Rax, field(state::FP_CONTROL));
             }
+            SystemValue::Register(SystemRegister::Fpsr) => self.read_fpsr(),
         }
         self.write(rt, Gpr::Rax);
     }
@@ -327,6 +341,13 @@ impl Builder {
 
     fn current_pc(&self) -> u64 {
         self.pc.wrapping_add(4 * self.current as u64)
+    }
+
+    /// `reason` を渡して実行ループに戻り、`next` から続ける。
+    fn exit(&mut self, reason: ExitReason, next: u64) {
+        self.asm.set(ARGUMENT, next);
+        self.asm.set(REASON, reason as u64);
+        self.jump_stub(Stub::Exit);
     }
 
     fn jump_stub(&mut self, stub: Stub) {
@@ -436,7 +457,7 @@ impl Builder {
             | Cold::SideExit { jump, .. }
             | Cold::Dispatch { jump, .. }
             | Cold::SecondWay { jump, .. }
-            | Cold::Misaligned { jump, .. }) = cold;
+            | Cold::Step { jump, .. }) = cold;
             self.asm.patch_here(jump);
             match cold {
                 Cold::Budget { start, .. } => self.leave_at(start, Stub::Budget),
@@ -458,7 +479,7 @@ impl Builder {
                 Cold::SecondWay {
                     site, found, tag, ..
                 } => self.second_way(site, found, tag),
-                Cold::Misaligned { site, .. } => self.leave_at(site, Stub::Step),
+                Cold::Step { site, .. } => self.leave_at(site, Stub::Step),
             }
         }
         Translation {

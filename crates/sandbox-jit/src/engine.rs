@@ -38,6 +38,12 @@
 //! フォールト、割り込み、命令数の上限で戻っても、タスクを切り替えても、kwemu だけで動かしたときと同じ状態が続く。
 //! 例外からの復帰と `kw_set_pgd` でカーネルが閉じたことも、そのまま見える。
 //!
+//! # 浮動小数点
+//!
+//! ゲストの丸めは、入るたびに FPCR から MXCSR に入れる。起きた例外は MXCSR のフラグに残し、出た後に FPSR に足す。
+//! Rust と C のコードには、[`crate::x86::stubs::enter`] が、いつも元の MXCSR に戻して返す。FPCR と FPSR に書く
+//! 命令では、一度ここに戻る。
+//!
 //! # 出来事
 //!
 //! SVC の他の出来事 (命令数の上限、割り込み、フォールトなど) は、どれも kwemu に作らせる。命令数の上限と割り込みでは、
@@ -57,6 +63,7 @@ use crate::lend::{Extent, stretch, translatable};
 use crate::state;
 use crate::tlb::{Tlb, target};
 use crate::versions::Versions;
+use crate::x86::processor::Processor;
 use crate::x86::translate as host;
 use crate::{Flush, Settings, Stats};
 
@@ -154,6 +161,8 @@ impl<'a> Run<'a> {
 
 impl Engine {
     pub fn new(settings: Settings, limits: Limits) -> io::Result<Self> {
+        // CPUID は、システムコールを絞る前に済ませる
+        Processor::current();
         Ok(Self {
             area: CodeArea::new()?,
             blocks: Blocks::new(limits),
@@ -357,7 +366,9 @@ impl Engine {
         let state = self.area.state();
         guest.set_registers(&state.registers);
         guest.set_regs(PC, run.pc);
-        guest.set_nzcv(host::unpack_flags(state.flags));
+        guest.set_regs_half(NZCV, host::unpack_flags(state.flags));
+        guest.set_regs_half(FPCR, state.fp_control as u32);
+        guest.set_regs_half(FPSR, state.fp_status as u32);
         guest.set_regs(THREAD_POINTER, state.thread_pointer);
         guest.set_cpu(MONITOR_ADDRESS, state.monitor_address);
         guest.set_monitor_size(state.monitor_size as u32);
@@ -370,7 +381,9 @@ impl Engine {
         run.held = true;
         let state = self.area.state();
         state.registers = guest.registers();
-        state.flags = host::pack_flags(guest.nzcv());
+        state.flags = host::pack_flags(guest.regs_half(NZCV));
+        state.fp_control = guest.regs_half(FPCR).into();
+        state.fp_status = guest.regs_half(FPSR).into();
         state.thread_pointer = guest.regs(THREAD_POINTER);
         // 前に戻った後に、カーネルか kwemu が変えているかもしれない
         state.monitor_address = guest.cpu(MONITOR_ADDRESS);
@@ -529,10 +542,16 @@ impl Engine {
         state.interrupt_word = run.interrupt_word as u64;
         state.vector_registers = guest.vectors();
         state.counter = icount.wrapping_add(given);
+        state.mxcsr = host::mxcsr(state.fp_control).into();
         // SAFETY: この番号のブロックは、置いてから捨てていない。ジャンプキャッシュと連結も、捨てるときに同時に空にする。
         // TLB は、このゲストのメモリの物だけを持つ (Tlb::enter)。番地の入る欄は、上で置いた
         let rest = unsafe { self.area.run(self.blocks.get(index).address, given as i64) };
         let (reason, pc, unused) = self.exit();
+        // FPSR に書いた後なら、それより前に起きた分は残さない
+        if reason != ExitReason::Status {
+            let state = self.area.state();
+            state.fp_status |= host::fp_flags(state.mxcsr);
+        }
         let rest = u64::try_from(rest + unused).ok();
         let ran = rest.and_then(|rest| given.checked_sub(rest));
         let ran = ran.expect("機械語が、課金より多く戻した");
@@ -554,7 +573,11 @@ impl Engine {
         let (reason, at) = (state.exit_reason, state.exit_pc);
         let reason = ExitReason::from_value(reason).expect("機械語が、知らない理由で戻った");
         match reason {
-            ExitReason::Interrupt | ExitReason::Lookup | ExitReason::Syscall => {
+            ExitReason::Interrupt
+            | ExitReason::Lookup
+            | ExitReason::Syscall
+            | ExitReason::Control
+            | ExitReason::Status => {
                 return (reason, at, 0);
             }
             ExitReason::Budget

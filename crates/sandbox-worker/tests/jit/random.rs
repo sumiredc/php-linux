@@ -8,7 +8,7 @@
 use std::fmt::Write;
 
 /// 命令の形。どの組み合わせも正しい符号になるように、使えない値のある欄は行を分ける
-struct Form {
+pub struct Form {
     bits: u32,
     /// 乱数にするビット。レジスタの欄は含めない
     free: u32,
@@ -118,6 +118,148 @@ const FLOW: &[Form] = &[
     form(0xd503_309f, 0x0000_0f20, &[]),
     form(0xd503_30df, 0x0000_0f00, &[]),
 ];
+
+/// スカラーの浮動小数点。Rd と Rn は、命令によって汎用レジスタか V レジスタになる
+pub const FLOATS: &[Form] = &[
+    // FMUL、FDIV、FADD、FSUB、FMAX、FMIN、FMAXNM、FMINNM と、FNMUL
+    form(0x1e20_0800, 0x0040_7000, &[Rd, Rn, Rm]),
+    form(0x1e20_8800, 0x0040_0000, &[Rd, Rn, Rm]),
+    // FMOV、FABS、FNEG、FSQRT
+    form(0x1e20_4000, 0x0041_8000, &[Rd, Rn]),
+    // FRINTN、FRINTP、FRINTM、FRINTZ と、FRINTA、FRINTX と FRINTI
+    form(0x1e24_4000, 0x0041_8000, &[Rd, Rn]),
+    form(0x1e26_4000, 0x0040_0000, &[Rd, Rn]),
+    form(0x1e27_4000, 0x0040_8000, &[Rd, Rn]),
+    // FCVT。単精度から、倍精度から、半精度から
+    form(0x1e22_c000, 0, &[Rd, Rn]),
+    form(0x1e23_c000, 0, &[Rd, Rn]),
+    form(0x1e62_4000, 0, &[Rd, Rn]),
+    form(0x1e63_c000, 0, &[Rd, Rn]),
+    form(0x1ee2_4000, 0, &[Rd, Rn]),
+    form(0x1ee2_c000, 0, &[Rd, Rn]),
+    // FMADD、FMSUB、FNMADD、FNMSUB
+    form(0x1f00_0000, 0x0060_8000, &[Rd, Rn, Rm, Ra]),
+    // FCMP、FCMPE と、0.0 との比較、FCCMP、FCCMPE、FCSEL
+    form(0x1e20_2000, 0x0040_0010, &[Rn, Rm]),
+    form(0x1e20_2008, 0x0040_0010, &[Rn]),
+    form(0x1e20_0400, 0x0040_f01f, &[Rn, Rm]),
+    form(0x1e20_0c00, 0x0040_f000, &[Rd, Rn, Rm]),
+    // FMOV の即値と、汎用レジスタとの間
+    form(0x1e20_1000, 0x005f_e000, &[Rd]),
+    form(0x1e26_0000, 0x0001_0000, &[Rd, Rn]),
+    form(0x9e66_0000, 0x0001_0000, &[Rd, Rn]),
+    form(0x9eae_0000, 0x0001_0000, &[Rd, Rn]),
+    // FCVTNS、FCVTPS、FCVTMS、FCVTZS と、FCVTAS。符号なしも
+    form(0x1e20_0000, 0x8059_0000, &[Rd, Rn]),
+    form(0x1e24_0000, 0x8041_0000, &[Rd, Rn]),
+    // SCVTF、UCVTF
+    form(0x1e22_0000, 0x8041_0000, &[Rd, Rn]),
+    // 小数部のビット数がある、SCVTF と FCVTZS。32 ビットは 32 まで
+    form(0x1e02_8000, 0x0041_7c00, &[Rd, Rn]),
+    form(0x9e02_0000, 0x0041_fc00, &[Rd, Rn]),
+    form(0x1e18_8000, 0x0041_7c00, &[Rd, Rn]),
+    form(0x9e18_0000, 0x0041_fc00, &[Rd, Rn]),
+    // 整数も V レジスタに置く、同じ変換
+    form(0x5e21_a800, 0x20c0_1000, &[Rd, Rn]),
+    form(0x5e21_c800, 0x2040_0000, &[Rd, Rn]),
+    form(0x5e21_d800, 0x2040_0000, &[Rd, Rn]),
+    // FJCVTZS
+    form(0x1e7e_0000, 0, &[Rd, Rn]),
+    // FPCR と FPSR を読む
+    form(0xd53b_4400, 0x0000_0020, &[Rd]),
+];
+
+/// FPCR と FPSR に書く。[`integer`] と同じ記録の仕方では、続く CHECK の結果が変わるため、1 命令ずつの確認にだけ使う
+const FLOAT_CONTROL: &[Form] = &[form(0xd51b_4400, 0x0000_0020, &[Rt])];
+
+/// 1 命令ずつ確かめるための、浮動小数点の語と、[`FLOATS`] の中の番号。
+///
+/// 番号のない物は、浮動小数点とベクトルの符号から何でも選ぶ。違法な命令や、変換しない命令を取り違えれば見つかる
+pub fn any_float_word(random: &mut Random) -> (Option<usize>, u32) {
+    if random.below(4) == 0 {
+        // 半分は、スカラーの符号に近い物にする
+        let scalar = if random.below(2) == 0 { 0x1000_0000 } else { 0 };
+        return (
+            None,
+            random.next() as u32 & 0xf1ff_ffff | 0x0e00_0000 | scalar,
+        );
+    }
+    let number = random.below(FLOATS.len() as u32 + FLOAT_CONTROL.len() as u32) as usize;
+    let form = FLOATS.iter().chain(FLOAT_CONTROL).nth(number).unwrap();
+    let same = (random.below(4) == 0).then(|| random.register());
+    let word = form.fill(random, |random, _| {
+        same.unwrap_or_else(|| random.register())
+    });
+    ((number < FLOATS.len()).then_some(number), word)
+}
+
+/// FPCR の値。丸めの 4 つを同じだけ、FZ、DN、AHP は少なめにする
+pub fn float_control(random: &mut Random) -> u32 {
+    let rounding = random.below(4) << 22;
+    let special = if random.below(4) == 0 {
+        random.below(8) << 24
+    } else {
+        0
+    };
+    rounding | special
+}
+
+/// V レジスタの下位 64 ビット。倍精度、単精度、半精度のどれかの、結果が変わりやすい値を多くする
+pub fn float_value(random: &mut Random) -> u64 {
+    // 指数と仮数のビット数
+    let (exponent, fraction) = [(11, 52), (8, 23), (5, 10)][random.below(5) as usize % 3];
+    let bias = (1 << (exponent - 1)) - 1;
+    let most = 2 * bias + 1;
+    let power: i64 = match random.below(12) {
+        // 0 と非正規化数、NaN と無限大、正規化数の両端
+        0 => 0,
+        1 => most,
+        2 => [1, 2, most - 1][random.below(3) as usize],
+        // 積や商が、非正規化数との境になる
+        3 => bias / 2 + i64::from(random.below(4)),
+        // 整数や小数部のある整数の範囲の端
+        4 => bias + [30, 31, 32, 52, 53, 62, 63, 64][random.below(8) as usize],
+        // 他の精度の範囲の端
+        5 => bias - [14, 15, 24, 25, 126, 127, 149, 150][random.below(8) as usize],
+        6 => bias + [15, 16, 127, 128][random.below(4) as usize],
+        7 | 8 => i64::from(random.below(most as u32 + 1)),
+        _ => bias - 2 + i64::from(random.below(12)),
+    }
+    .clamp(0, most);
+    let all = (1_u64 << fraction) - 1;
+    let bit = 1 << random.below(fraction);
+    let low = match random.below(8) {
+        0 | 1 => 0,
+        2 => 1,
+        3 => all,
+        4 => bit,
+        // 丸めの、ちょうど中間と、その隣
+        5 => (random.next() & all & !(2 * bit - 1)) | bit,
+        6 => (random.next() & all & !(2 * bit - 1)) | (bit - 1),
+        _ => random.next() & all,
+    };
+    let sign = u64::from(random.below(2));
+    let value = sign << (exponent + fraction) | (power as u64) << fraction | low;
+    // 残りの上位は、読まれない
+    let used = 1 + exponent + fraction;
+    if used == 64 {
+        value
+    } else {
+        value | random.next() << used
+    }
+}
+
+/// 浮動小数点に変える整数。丸めが要る値を多くする
+pub fn float_integer(random: &mut Random) -> u64 {
+    let value = random.value();
+    match random.below(3) {
+        0 => value,
+        1 => value >> random.below(64),
+        _ => (1_u64 << random.below(64))
+            .wrapping_add(value % 5)
+            .wrapping_sub(2),
+    }
+}
 
 /// 1 命令ずつ確かめるための、どの形でも選ぶ語。レジスタの重なり、SP と XZR、固定されたレジスタ (x0〜x3)、
 /// 端のシフトの量を多くする
@@ -411,6 +553,46 @@ pub fn integer(groups: u32) -> String {
             writeln!(text, "\t.quad\t{:#x}", random.value()).unwrap();
         }
         writeln!(text, "\t.quad\t{:#x}\n9:", random.below(16) << 28).unwrap();
+    }
+    text
+}
+
+/// [`integer`] と同じ形の、浮動小数点の命令列。1 組の前に FPCR と V レジスタも置く。
+pub fn float(groups: u32) -> String {
+    let mut random = Random(0x57);
+    let mut text = String::new();
+    assert!((groups * LENGTH / 2) as usize >= FLOATS.len());
+    let mut forms = FLOATS.iter().cycle();
+    for group in 0..groups {
+        text += "\tadr\tx30, 8f\n\tldr\tx28, [x30, #672]\n\tmsr\tfpcr, x28\n";
+        for i in (0..28).step_by(2) {
+            let next = i + 1;
+            writeln!(text, "\tldp\tx{i}, x{next}, [x30, #{}]", i * 8).unwrap();
+            writeln!(text, "\tldp\tq{i}, q{next}, [x30, #{}]", 224 + i * 16).unwrap();
+        }
+        for i in 0..LENGTH {
+            let form = if i % 2 == 0 {
+                forms.next().unwrap()
+            } else {
+                &FLOATS[random.below(FLOATS.len() as u32) as usize]
+            };
+            let word = form.word(&mut random, FIRST_RD + i);
+            writeln!(text, "\t.inst\t{word:#010x}").unwrap();
+        }
+        // 番地の計算のために、16 バイトに揃える
+        write!(
+            text,
+            "\tCHECK\t\"float-{group}\"\n\tmsr\tfpcr, xzr\n\tb\t9f\n\t.balign 16\n8:\n"
+        )
+        .unwrap();
+        for _ in 0..28 {
+            writeln!(text, "\t.quad\t{:#x}", float_integer(&mut random)).unwrap();
+        }
+        for _ in 0..28 {
+            let (low, high) = (float_value(&mut random), random.next());
+            writeln!(text, "\t.quad\t{low:#x}, {high:#x}").unwrap();
+        }
+        writeln!(text, "\t.quad\t{:#x}\n9:", float_control(&mut random)).unwrap();
     }
     text
 }

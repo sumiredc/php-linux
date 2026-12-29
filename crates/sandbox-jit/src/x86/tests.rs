@@ -7,14 +7,18 @@ use AluOp::{Adc, Add, And, Cmp, Or, Sbb, Sub, Xor};
 use Extend::{Sign32, Sign64, Zero};
 use Gpr::*;
 use Inst::*;
+use Precision::{Double, Single};
 use Scale::{Eight, One};
 use Size::{B1, B2, B4, B8};
 use Width::{W32, W64};
+use Xmm::{Xmm0, Xmm1, Xmm2};
 
 const REGISTERS: [Gpr; 16] = [
     Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15,
 ];
 const WIDTHS: [Width; 2] = [W32, W64];
+const XMMS: [Xmm; 3] = [Xmm0, Xmm1, Xmm2];
+const PRECISIONS: [Precision; 2] = [Single, Double];
 const ALU: [AluOp; 8] = [Add, Or, Adc, Sbb, And, Sub, Xor, Cmp];
 const SHIFTS: [ShiftOp; 5] = [
     ShiftOp::RotateLeft,
@@ -24,7 +28,7 @@ const SHIFTS: [ShiftOp; 5] = [
     ShiftOp::ArithmeticRight,
 ];
 const WIDE: [WideOp; 4] = [WideOp::Mul, WideOp::Imul, WideOp::Div, WideOp::Idiv];
-const CONDITIONS: [Cond; 14] = [
+const CONDITIONS: [Cond; 16] = [
     Cond::Overflow,
     Cond::NotOverflow,
     Cond::Below,
@@ -35,6 +39,8 @@ const CONDITIONS: [Cond; 14] = [
     Cond::Above,
     Cond::Sign,
     Cond::NotSign,
+    Cond::Parity,
+    Cond::NotParity,
     Cond::Less,
     Cond::GreaterOrEqual,
     Cond::LessOrEqual,
@@ -168,6 +174,7 @@ fn all_forms(mut visit: impl FnMut(Inst)) {
             visit(JumpIf { cond, relative });
         }
     }
+    float_forms(&mut visit);
     let indexes = REGISTERS
         .into_iter()
         .filter(|index| *index != Rsp)
@@ -177,6 +184,96 @@ fn all_forms(mut visit: impl FnMut(Inst)) {
         for base in REGISTERS {
             for displacement in IMMEDIATES {
                 memory_forms(mem(base, index, displacement), &mut visit);
+            }
+        }
+    }
+}
+
+fn float_forms(visit: &mut impl FnMut(Inst)) {
+    for xmm in XMMS {
+        visit(ClearXmm { reg: xmm });
+        for reg in REGISTERS {
+            for width in WIDTHS {
+                visit(GprToXmm {
+                    width,
+                    dst: xmm,
+                    src: reg,
+                });
+                visit(XmmToGpr {
+                    width,
+                    dst: reg,
+                    src: xmm,
+                });
+                visit(DoubleToInteger {
+                    width,
+                    dst: reg,
+                    src: xmm,
+                });
+            }
+            for precision in PRECISIONS {
+                visit(IntegerToFloat {
+                    precision,
+                    dst: xmm,
+                    src: reg,
+                });
+            }
+        }
+    }
+    for (dst, src) in XMMS.into_iter().flat_map(|dst| XMMS.map(|src| (dst, src))) {
+        visit(HalfToSingle { dst, src });
+        visit(SingleToHalf { dst, src });
+        for precision in PRECISIONS {
+            for op in [
+                FloatOp::Add,
+                FloatOp::Mul,
+                FloatOp::Sub,
+                FloatOp::Div,
+                FloatOp::Sqrt,
+            ] {
+                visit(Float {
+                    precision,
+                    op,
+                    dst,
+                    src,
+                });
+            }
+            visit(ConvertFloat {
+                from: precision,
+                dst,
+                src,
+            });
+            for (first, second) in [(false, false), (false, true), (true, false), (true, true)] {
+                visit(CompareFloat {
+                    precision,
+                    signal: first,
+                    a: dst,
+                    b: src,
+                });
+                for a in XMMS {
+                    visit(MultiplyAdd {
+                        precision,
+                        negate_product: first,
+                        negate_addend: second,
+                        dst,
+                        a,
+                        b: src,
+                    });
+                }
+                for to in [
+                    RoundTo::Nearest,
+                    RoundTo::Down,
+                    RoundTo::Up,
+                    RoundTo::Zero,
+                    RoundTo::Current,
+                ] {
+                    visit(RoundFloat {
+                        precision,
+                        to,
+                        inexact: first,
+                        dst,
+                        src,
+                    });
+                }
             }
         }
     }
@@ -226,6 +323,7 @@ fn register_pairs(width: Width, dst: Gpr, src: Gpr, visit: &mut impl FnMut(Inst)
 
 fn memory_forms(mem: Mem, visit: &mut impl FnMut(Inst)) {
     visit(JumpMemory { mem });
+    visit(StoreControl { mem });
     for reg in REGISTERS {
         for (size, extend) in EXTENSIONS.into_iter().chain([(B4, Zero), (B8, Zero)]) {
             visit(Load {
@@ -743,6 +841,22 @@ fn encodings_match_another_assembler() {
             },
             "41ff24cf",
         ),
+        // xorps xmm1, xmm1
+        (ClearXmm { reg: Xmm1 }, "0f57c9"),
+        // stmxcsr [r15 + 104]
+        (
+            StoreControl {
+                mem: mem(R15, None, 104),
+            },
+            "410fae5f68",
+        ),
+        // stmxcsr [rcx + rdx]
+        (
+            StoreControl {
+                mem: mem(Rcx, Some((Rdx, One)), 0),
+            },
+            "0fae1c11",
+        ),
         // ret
         (Return, "c3"),
         // int3
@@ -751,6 +865,184 @@ fn encodings_match_another_assembler() {
     for (inst, hex) in expected {
         assert_eq!(bytes(inst), from_hex(hex), "{inst:?}");
         assert_eq!(decode(&from_hex(hex), 0).unwrap().inst, inst);
+    }
+}
+
+/// 浮動小数点の符号。期待する値は GNU as の出力
+#[test]
+fn float_encodings_match_another_assembler() {
+    let float = |precision, op, dst, src| Float {
+        precision,
+        op,
+        dst,
+        src,
+    };
+    let multiply_add = |precision, negate_product, negate_addend, dst, a, b| MultiplyAdd {
+        precision,
+        negate_product,
+        negate_addend,
+        dst,
+        a,
+        b,
+    };
+    let compare = |precision, signal, a, b| CompareFloat {
+        precision,
+        signal,
+        a,
+        b,
+    };
+    let round = |precision, to, inexact, dst, src| RoundFloat {
+        precision,
+        to,
+        inexact,
+        dst,
+        src,
+    };
+    let to_xmm = |width, dst, src| GprToXmm { width, dst, src };
+    let from_xmm = |width, dst, src| XmmToGpr { width, dst, src };
+    let convert = |from, dst, src| ConvertFloat { from, dst, src };
+    let to_integer = |width, dst, src| DoubleToInteger { width, dst, src };
+    let from_integer = |precision, dst, src| IntegerToFloat {
+        precision,
+        dst,
+        src,
+    };
+    for (inst, hex, text) in [
+        (to_xmm(W32, Xmm0, Rdx), "660f6ec2", "movd xmm0, edx"),
+        (to_xmm(W64, Xmm2, Rdx), "66480f6ed2", "movq xmm2, rdx"),
+        (to_xmm(W32, Xmm1, R9), "66410f6ec9", "movd xmm1, r9d"),
+        (from_xmm(W32, Rax, Xmm1), "660f7ec8", "movd eax, xmm1"),
+        (from_xmm(W64, Rsi, Xmm2), "66480f7ed6", "movq rsi, xmm2"),
+        (from_xmm(W64, R8, Xmm0), "66490f7ec0", "movq r8, xmm0"),
+        (
+            float(Double, FloatOp::Add, Xmm0, Xmm1),
+            "f20f58c1",
+            "addsd xmm0, xmm1",
+        ),
+        (
+            float(Single, FloatOp::Sub, Xmm2, Xmm1),
+            "f30f5cd1",
+            "subss xmm2, xmm1",
+        ),
+        (
+            float(Double, FloatOp::Mul, Xmm1, Xmm2),
+            "f20f59ca",
+            "mulsd xmm1, xmm2",
+        ),
+        (
+            float(Single, FloatOp::Div, Xmm0, Xmm2),
+            "f30f5ec2",
+            "divss xmm0, xmm2",
+        ),
+        (
+            float(Double, FloatOp::Sqrt, Xmm0, Xmm0),
+            "f20f51c0",
+            "sqrtsd xmm0, xmm0",
+        ),
+        (
+            multiply_add(Double, false, false, Xmm0, Xmm1, Xmm2),
+            "c4e2f1b9c2",
+            "vfmadd231sd xmm0, xmm1, xmm2",
+        ),
+        (
+            multiply_add(Single, false, true, Xmm0, Xmm1, Xmm2),
+            "c4e271bbc2",
+            "vfmsub231ss xmm0, xmm1, xmm2",
+        ),
+        (
+            multiply_add(Single, true, false, Xmm2, Xmm0, Xmm1),
+            "c4e279bdd1",
+            "vfnmadd231ss xmm2, xmm0, xmm1",
+        ),
+        (
+            multiply_add(Double, true, true, Xmm0, Xmm1, Xmm2),
+            "c4e2f1bfc2",
+            "vfnmsub231sd xmm0, xmm1, xmm2",
+        ),
+        (
+            compare(Double, false, Xmm0, Xmm1),
+            "660f2ec1",
+            "ucomisd xmm0, xmm1",
+        ),
+        (
+            compare(Single, false, Xmm2, Xmm0),
+            "0f2ed0",
+            "ucomiss xmm2, xmm0",
+        ),
+        (
+            compare(Double, true, Xmm0, Xmm1),
+            "660f2fc1",
+            "comisd xmm0, xmm1",
+        ),
+        (
+            compare(Single, true, Xmm1, Xmm2),
+            "0f2fca",
+            "comiss xmm1, xmm2",
+        ),
+        (
+            convert(Double, Xmm1, Xmm0),
+            "f20f5ac8",
+            "cvtsd2ss xmm1, xmm0",
+        ),
+        (
+            convert(Single, Xmm2, Xmm1),
+            "f30f5ad1",
+            "cvtss2sd xmm2, xmm1",
+        ),
+        (
+            round(Double, RoundTo::Nearest, false, Xmm1, Xmm0),
+            "660f3a0bc808",
+            "roundsd xmm1, xmm0, 8",
+        ),
+        (
+            round(Single, RoundTo::Current, true, Xmm0, Xmm2),
+            "660f3a0ac204",
+            "roundss xmm0, xmm2, 4",
+        ),
+        (
+            round(Double, RoundTo::Zero, true, Xmm0, Xmm0),
+            "660f3a0bc003",
+            "roundsd xmm0, xmm0, 3",
+        ),
+        (
+            to_integer(W32, Rax, Xmm0),
+            "f20f2cc0",
+            "cvttsd2si eax, xmm0",
+        ),
+        (
+            to_integer(W64, R9, Xmm1),
+            "f24c0f2cc9",
+            "cvttsd2si r9, xmm1",
+        ),
+        (
+            from_integer(Double, Xmm0, Rax),
+            "f2480f2ac0",
+            "cvtsi2sd xmm0, rax",
+        ),
+        (
+            from_integer(Single, Xmm1, R8),
+            "f3490f2ac8",
+            "cvtsi2ss xmm1, r8",
+        ),
+        (
+            HalfToSingle {
+                dst: Xmm2,
+                src: Xmm1,
+            },
+            "c4e27913d1",
+            "vcvtph2ps xmm2, xmm1",
+        ),
+        (
+            SingleToHalf {
+                dst: Xmm0,
+                src: Xmm1,
+            },
+            "c4e3791dc804",
+            "vcvtps2ph xmm0, xmm1, 4",
+        ),
+    ] {
+        assert_eq!(bytes(inst), from_hex(hex), "{text}");
+        assert_eq!(decode(&from_hex(hex), 0).unwrap().inst, inst, "{text}");
     }
 }
 
@@ -903,21 +1195,59 @@ fn other_encodings_are_refused() {
         ("cd03", "int 3"),
         ("0f0b", "ud2"),
         ("90", "nop"),
-        ("0f8a00000000", "jp"),
-        ("0f9ac0", "setp al"),
-        ("480f4bc1", "cmovnp"),
         ("0fba e801", "bts"),
         ("6348c1", "REX の位置"),
         ("63c1", "REX.W のない movsxd"),
         ("0fae01", "fxsave"),
         ("c5f877", "vzeroupper"),
-        // XMM。残った値はホストの番地かもしれない
+        // XMM とメモリの間、使わないレジスタ、幅、演算
         ("660f6f0439", "movdqa xmm0, [rcx + rdi]"),
         ("f30f6f0439", "movdqu xmm0, [rcx + rdi]"),
         ("f30f7f0439", "movdqu [rcx + rdi], xmm0"),
         ("660f7f0439", "movdqa [rcx + rdi], xmm0"),
         ("0f100439", "movups xmm0, [rcx + rdi]"),
-        ("66480f7ec0", "movq rax, xmm0"),
+        ("f20f1000", "movsd xmm0, [rax]"),
+        ("f20f5800", "addsd xmm0, [rax]"),
+        ("c4e2f1b900", "vfmadd231sd xmm0, xmm1, [rax]"),
+        ("c4e3791d0804", "vcvtps2ph [rax], xmm1, 4"),
+        ("660f6ed8", "movd xmm3, eax"),
+        ("66440f6ec0", "movd xmm8, eax"),
+        ("660f7e00", "movd [rax], xmm0"),
+        ("0f57db", "xorps xmm3, xmm3"),
+        ("f20f58c3", "addsd xmm0, xmm3"),
+        ("f2410f58c0", "addsd xmm0, xmm8"),
+        ("c4e2e1b9c2", "vfmadd231sd xmm0, xmm3, xmm2"),
+        ("c4e2b1b9c2", "vfmadd231sd xmm0, xmm9, xmm2"),
+        ("c462f1b9c2", "vfmadd231sd xmm8, xmm1, xmm2"),
+        ("c4c2f1b9c2", "vfmadd231sd xmm0, xmm1, xmm10"),
+        ("0f57c1", "xorps xmm0, xmm1"),
+        ("660f57c0", "xorpd xmm0, xmm0"),
+        ("0f28c1", "movaps xmm0, xmm1"),
+        ("660f58c1", "addpd xmm0, xmm1"),
+        ("0f58c1", "addps xmm0, xmm1"),
+        ("f20f5dc1", "minsd xmm0, xmm1"),
+        ("f2480f58c1", "addsd の REX.W"),
+        ("66480f2ec1", "ucomisd の REX.W"),
+        ("f20f2ac0", "cvtsi2sd xmm0, eax"),
+        ("f30f2cc0", "cvttss2si eax, xmm0"),
+        ("f20f2dc0", "cvtsd2si eax, xmm0"),
+        ("660f3a0bc010", "roundsd の、使わないビット"),
+        ("660f3a09c008", "roundpd"),
+        ("c4e2f1a9c2", "vfmadd213sd"),
+        ("c4e2f1b8c2", "vfmadd231pd"),
+        ("c4e2f5b9c2", "vfmadd231sd の L"),
+        ("c4e2f0b9c2", "vfmadd231sd の接頭辞なし"),
+        ("c4e27d13c1", "vcvtph2ps ymm0, xmm1"),
+        ("c4e27113c1", "vcvtph2ps の、使わないレジスタの欄"),
+        ("c4e2f913c1", "vcvtph2ps の W"),
+        ("c4e3791dc800", "vcvtps2ph の、決まった丸め"),
+        ("48c4e2f1b9c2", "VEX の前の REX"),
+        ("66c4e2f1b9c2", "VEX の前の 66"),
+        ("c5f358c2", "vaddsd"),
+        ("410fae5768", "ldmxcsr [r15 + 104]"),
+        ("410f ae6768", "xsave [r15 + 104]"),
+        ("490fae5f68", "stmxcsr の REX.W"),
+        ("0faed8", "stmxcsr のレジスタ"),
         ("660fd60439", "movq [rcx + rdi], xmm0"),
         ("0fae0439", "fxsave [rcx + rdi]"),
         // STLR には使わない
@@ -1229,6 +1559,29 @@ fn effects_match_the_processor() {
         (FlagsToAh, "", "ah", None, "SZAPC", "------"),
         (AhToFlags, "ah", "", None, "", "-DDDDD"),
         (AddAl { imm: 1 }, "al", "al", None, "", "DDDDDD"),
+        (GprToXmm { width: W32, dst: Xmm0, src: Rcx }, "ecx", "", None, "", "------"),
+        (GprToXmm { width: W64, dst: Xmm0, src: Rcx }, "rcx", "", None, "", "------"),
+        (XmmToGpr { width: W32, dst: Rbx, src: Xmm0 }, "", "ebx", None, "", "------"),
+        (XmmToGpr { width: W64, dst: Rbx, src: Xmm0 }, "", "rbx", None, "", "------"),
+        (ClearXmm { reg: Xmm0 }, "", "", None, "", "------"),
+        (Float { precision: Double, op: FloatOp::Add, dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
+        (
+            MultiplyAdd { precision: Double, negate_product: false, negate_addend: false, dst: Xmm0, a: Xmm1, b: Xmm2 },
+            "", "", None, "", "------",
+        ),
+        (CompareFloat { precision: Double, signal: false, a: Xmm0, b: Xmm1 }, "", "", None, "", "DDDDDD"),
+        (CompareFloat { precision: Single, signal: true, a: Xmm0, b: Xmm1 }, "", "", None, "", "DDDDDD"),
+        (ConvertFloat { from: Double, dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
+        (
+            RoundFloat { precision: Double, to: RoundTo::Zero, inexact: true, dst: Xmm0, src: Xmm1 },
+            "", "", None, "", "------",
+        ),
+        (DoubleToInteger { width: W32, dst: Rbx, src: Xmm0 }, "", "ebx", None, "", "------"),
+        (DoubleToInteger { width: W64, dst: Rbx, src: Xmm0 }, "", "rbx", None, "", "------"),
+        (IntegerToFloat { precision: Double, dst: Xmm0, src: Rcx }, "rcx", "", None, "", "------"),
+        (HalfToSingle { dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
+        (SingleToHalf { dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
+        (StoreControl { mem: at }, "", "", Some((Write, B4)), "", "------"),
         (Jump { relative: 0 }, "", "", None, "", "------"),
         (Breakpoint, "", "", None, "", "------"),
         (JumpRegister { reg: Rbx }, "rbx", "", None, "", "------"),
@@ -1245,6 +1598,8 @@ fn effects_match_the_processor() {
         (Cond::Above, "ZC"),
         (Cond::Sign, "S"),
         (Cond::NotSign, "S"),
+        (Cond::Parity, "P"),
+        (Cond::NotParity, "P"),
         (Cond::Less, "OS"),
         (Cond::GreaterOrEqual, "OS"),
         (Cond::LessOrEqual, "OSZ"),
@@ -1294,6 +1649,27 @@ fn effects_match_the_processor() {
     all_forms(|inst| {
         let kind = std::mem::discriminant(&inst);
         assert!(seen.contains(&kind), "表にない: {inst:?}");
+    });
+}
+
+/// 下位だけを書く命令は、元の値も読む。消すか全体を書く命令だけが、読まずに書く。
+#[test]
+fn xmm_effects_include_the_kept_parts() {
+    all_forms(|inst| {
+        let reads: Vec<_> = inst.xmm_reads().collect();
+        let (expected, written) = match inst {
+            GprToXmm { dst, .. } | ClearXmm { reg: dst } => (vec![], Some(dst)),
+            XmmToGpr { src, .. } | DoubleToInteger { src, .. } => (vec![src], None),
+            HalfToSingle { dst, src } | SingleToHalf { dst, src } => (vec![src], Some(dst)),
+            IntegerToFloat { dst, .. } => (vec![dst], Some(dst)),
+            Float { dst, src, .. }
+            | ConvertFloat { dst, src, .. }
+            | RoundFloat { dst, src, .. } => (vec![dst, src], Some(dst)),
+            MultiplyAdd { dst, a, b, .. } => (vec![dst, a, b], Some(dst)),
+            CompareFloat { a, b, .. } => (vec![a, b], None),
+            _ => (vec![], None),
+        };
+        assert_eq!((reads, inst.xmm_writes()), (expected, written), "{inst:?}");
     });
 }
 

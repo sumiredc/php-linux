@@ -197,7 +197,8 @@ impl Program {
 /// 自分の番号だけを割り当てて確かめる
 pub fn check(translation: &Translation) -> Result<(), Refusal> {
     let slots = FIRST_SLOT..FIRST_SLOT + translation.links.len() as u32;
-    verify(PC, translation, translation.metered, slots)
+    let metered = translation.metered;
+    super::verify_for(super::Processor::ALL, PC, translation, metered, slots)
 }
 
 /// 変換器が作った物に、[`check`] が割り当てる番号を書き込む
@@ -495,6 +496,51 @@ impl Block {
     }
 
     /// 実行ループに 1 命令を任せる
+    pub fn gpr_to_xmm(&mut self, dst: Xmm, src: Gpr) {
+        let width = Width::W64;
+        self.emit(Inst::GprToXmm { width, dst, src });
+    }
+
+    /// RDX を使う
+    pub fn load_xmm(&mut self, dst: Xmm, mem: Mem) {
+        self.load(Gpr::Rdx, mem);
+        self.gpr_to_xmm(dst, Gpr::Rdx);
+    }
+
+    pub fn read_xmm(&mut self, dst: Gpr, src: Xmm) {
+        let width = Width::W64;
+        self.emit(Inst::XmmToGpr { width, dst, src });
+    }
+
+    pub fn float(&mut self, op: FloatOp, dst: Xmm, src: Xmm) {
+        self.emit(Inst::Float {
+            precision: Precision::Double,
+            op,
+            dst,
+            src,
+        });
+    }
+
+    pub fn multiply_add(&mut self, dst: Xmm, a: Xmm, b: Xmm) {
+        self.emit(Inst::MultiplyAdd {
+            precision: Precision::Double,
+            negate_product: false,
+            negate_addend: false,
+            dst,
+            a,
+            b,
+        });
+    }
+
+    pub fn compare_float(&mut self, a: Xmm, b: Xmm) {
+        self.emit(Inst::CompareFloat {
+            precision: Precision::Double,
+            signal: false,
+            a,
+            b,
+        });
+    }
+
     pub fn step_if(&mut self, cond: Cond) {
         self.jump_out(cond, |block| {
             let here = block.place();

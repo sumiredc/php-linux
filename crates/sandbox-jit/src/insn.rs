@@ -71,6 +71,8 @@ pub enum Insn {
         data: DataRegisters,
         base: Reg,
     },
+    /// スカラーの浮動小数点
+    Float(Float),
     /// CLREX。排他モニタを閉じる
     ClearExclusive,
     /// LSE の LDADD など。元の値を 64 ビットにゼロ拡張して `rt` に、演算の結果をメモリに書く。
@@ -400,12 +402,175 @@ pub enum AtomicOp {
     Swap,
 }
 
+/// スカラーの浮動小数点の命令。レジスタの番号は V0〜V31 の物で、`double` なら 64 ビット、違えば 32 ビットを使う。
+/// V レジスタに書くと、残りの上位は 0 になる。
+///
+/// 丸め、非正規化数を 0 にするか、既定の NaN は FPCR で決まり、起きた例外は FPSR に足す。NaN の選び方は、変換器では
+/// 扱わず、kwemu に任せる ([`crate::x86::translate`])。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Float {
+    /// FMOV (即値)
+    Constant { rd: u8, value: u64 },
+    /// FMOV、FABS、FNEG。NaN でもビットを変えるだけで、FPCR によらない
+    Sign {
+        double: bool,
+        op: SignOp,
+        rd: u8,
+        rn: u8,
+    },
+    /// FMOV。汎用レジスタの下位から V レジスタへ
+    FromGeneral { place: Place, rd: u8, rn: Reg },
+    /// FMOV。汎用レジスタの残りの上位は 0 になる
+    ToGeneral { place: Place, rd: Reg, rn: u8 },
+    /// FCSEL
+    Select {
+        double: bool,
+        condition: Condition,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// FADD、FMAX など
+    Binary {
+        double: bool,
+        op: BinaryOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// FSQRT
+    SquareRoot { double: bool, rd: u8, rn: u8 },
+    /// FMADD など。±`ra` ± `rn` × `rm` を 1 回だけ丸める
+    MultiplyAdd {
+        double: bool,
+        negate_product: bool,
+        negate_addend: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        ra: u8,
+    },
+    /// FCMP、FCMPE (`signal`)。`rm` がなければ 0.0 と比べる。大小が決まらなければ NZCV は 0011
+    Compare {
+        double: bool,
+        signal: bool,
+        rn: u8,
+        rm: Option<u8>,
+    },
+    /// FCCMP、FCCMPE。条件が違えば、比べずに `otherwise` を NZCV に書く
+    CompareIf {
+        double: bool,
+        signal: bool,
+        condition: Condition,
+        otherwise: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// FCVT
+    Convert {
+        from: Format,
+        to: Format,
+        rd: u8,
+        rn: u8,
+    },
+    /// FRINTN など。`exact` (FRINTX) なら、値が変わったときに IXC を立てる
+    Round {
+        double: bool,
+        rounding: Rounding,
+        exact: bool,
+        rd: u8,
+        rn: u8,
+    },
+    /// FCVTZS など。2 の `fraction` 乗を掛けてから丸める。範囲の外は一番近い端に、NaN は 0 になり、IOC を立てる
+    ToInteger {
+        double: bool,
+        rounding: Rounding,
+        unsigned: bool,
+        sf: bool,
+        fraction: u8,
+        rd: IntegerRegister,
+        rn: u8,
+    },
+    /// SCVTF、UCVTF。2 の `fraction` 乗で割った値を、1 回だけ丸める
+    FromInteger {
+        double: bool,
+        unsigned: bool,
+        sf: bool,
+        fraction: u8,
+        rd: u8,
+        rn: IntegerRegister,
+    },
+    /// FJCVTZS。0 の向きに丸め、下位 32 ビットを取る。NZCV は、値が変わらなければ 0100、違えば 0000
+    ToJavaScript { rd: Reg, rn: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignOp {
+    Copy,
+    /// 符号を 0 にする
+    Absolute,
+    Negate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Multiply,
+    Divide,
+    Add,
+    Subtract,
+    /// どちらかが NaN なら、NaN
+    Maximum,
+    Minimum,
+    /// 片方だけが quiet NaN なら、もう片方
+    MaximumNumber,
+    MinimumNumber,
+    /// 積の符号を変える。NaN でも変える
+    MultiplyNegate,
+}
+
+/// 汎用レジスタとやり取りする、V レジスタの部分
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Low32,
+    Low64,
+    /// 上位 64 ビット。書いても、下位は残る
+    High64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Half,
+    Single,
+    Double,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rounding {
+    /// 一番近い値。中間なら偶数
+    Nearest,
+    Up,
+    Down,
+    Zero,
+    /// 一番近い値。中間なら 0 から遠い方
+    NearestAway,
+    /// FPCR の丸め
+    Current,
+}
+
+/// 整数の置き場所。V レジスタなら、大きさは `double` と同じ
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntegerRegister {
+    General(Reg),
+    Vector(u8),
+}
+
 impl Insn {
     /// この命令が属する拡張。kwemu で有効なときだけ実行できる
     pub fn features(&self) -> Features {
         match self {
             Self::Data(Data::Crc32 { .. }) => Features::CRC32,
             Self::Atomic { .. } | Self::CompareSwap { .. } => Features::LSE,
+            Self::Float(Float::ToJavaScript { .. }) => Features::JSCVT,
             _ => Features::NONE,
         }
     }
@@ -414,7 +579,14 @@ impl Insn {
     pub fn ends_block(&self) -> bool {
         matches!(
             self,
-            Self::Branch { .. } | Self::BranchRegister { .. } | Self::Syscall
+            Self::Branch { .. }
+                | Self::BranchRegister { .. }
+                | Self::Syscall
+                // 後の命令は、新しい MXCSR で動かす
+                | Self::WriteSystem {
+                    register: SystemRegister::Fpcr | SystemRegister::Fpsr,
+                    ..
+                }
         )
     }
 }
