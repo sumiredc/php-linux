@@ -155,7 +155,7 @@ impl Vm {
             Wasi::new(config.cmdline, config.initrd),
         );
         host.image = config.image;
-        host.jit = config.jit.map(Jit::new);
+        host.jit = config.jit.map(Jit::new).transpose()?;
         Ok(Self {
             kernel: Kernel::new(),
             host: Box::new(host),
@@ -171,7 +171,7 @@ impl Vm {
         self.run_from(w2c_kernel_0x5Fstart)
     }
 
-    fn run_from(self, entry: unsafe extern "C" fn(*mut RawKernel)) -> io::Result<Exit> {
+    pub(crate) fn run_from(self, entry: unsafe extern "C" fn(*mut RawKernel)) -> io::Result<Exit> {
         let kernel = self.kernel.0.as_ptr();
         let host = &raw const *self.host;
         let first = self.task(move || {

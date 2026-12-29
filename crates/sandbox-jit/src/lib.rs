@@ -1,6 +1,9 @@
 //! ゲストの A64 の命令をホストの機械語に変換する JIT (PRD §5.4)。
 //!
 //! カーネルとはワーカー (`sandbox-worker`) がつなぐ。まだ変換はせず、全ての命令を kwemu に任せる。
+//!
+//! 機械語を動かせるのは、x86_64 の Linux だけ。aarch64 では何も確保せず、全て kwemu に任せる。対応を足すときは、
+//! [`code`] が使う共通コードと出入口 (`x86/stubs.rs` に当たる物) を CPU ごとに選ぶ。
 
 #![expect(
     dead_code,
@@ -8,6 +11,8 @@
 )]
 
 mod block;
+#[cfg(target_arch = "x86_64")]
+mod code;
 mod decode;
 mod features;
 mod insn;
@@ -15,13 +20,30 @@ mod state;
 mod x86;
 
 use std::cell::Cell;
+#[cfg(target_arch = "x86_64")]
+use std::cell::RefCell;
+use std::io;
 
 /// VM 1 つの JIT。
-#[derive(Debug, Default)]
 pub struct Jit {
     settings: Settings,
     stats: Cell<Stats>,
+    /// kwemu を呼ぶ間は借りない ([`Jit::run`])
+    #[cfg(target_arch = "x86_64")]
+    code: RefCell<code::CodeArea>,
 }
+
+/// JIT を使う VM の RSS とアドレス空間が、使わない VM より増える量の上限 (バイト)
+#[cfg(target_arch = "x86_64")]
+pub const MEMORY_BYTES: usize = code::MEMORY_BYTES;
+#[cfg(not(target_arch = "x86_64"))]
+pub const MEMORY_BYTES: usize = 0;
+
+/// [`MEMORY_BYTES`] のうち、非共有で書き込める量 (`RLIMIT_DATA` に数えられる)
+#[cfg(target_arch = "x86_64")]
+pub const DATA_BYTES: usize = code::DATA_BYTES;
+#[cfg(not(target_arch = "x86_64"))]
+pub const DATA_BYTES: usize = 0;
 
 /// 変換した結果のうち、使えなくなった物
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,11 +91,28 @@ pub struct Stats {
 }
 
 impl Jit {
-    pub fn new(settings: Settings) -> Self {
-        Self {
+    /// 実行できるメモリもここで確保する。rlimit と seccomp をかける前に呼ぶ。
+    ///
+    /// 確保できなければエラーにする。JIT なしで続けると、遅くなった理由が分からなくなるため。
+    pub fn new(settings: Settings) -> io::Result<Self> {
+        Ok(Self {
             settings,
             stats: Cell::default(),
-        }
+            #[cfg(target_arch = "x86_64")]
+            code: RefCell::new(code::CodeArea::new()?),
+        })
+    }
+
+    /// 書いたばかりの機械語が動き、戻れるかを確かめる。ワーカーの、rlimit と seccomp のテストで使う。
+    ///
+    /// # Safety
+    ///
+    /// `interrupt_word` は読めること。読めなければ、機械語の中でアクセス違反になる。
+    #[doc(hidden)]
+    #[cfg(target_arch = "x86_64")]
+    pub unsafe fn probe(&self, interrupt_word: *const u32, pc: u64) -> bool {
+        // SAFETY: 呼び出し側の条件による
+        unsafe { self.code.borrow_mut().probe(interrupt_word, pc) }
     }
 
     pub fn stats(&self) -> Stats {
