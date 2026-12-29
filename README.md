@@ -99,7 +99,9 @@ echo Sandbox::run(['id'])->stdout;
 - イメージと設定ファイルは、PHP の実行ユーザーが読めればよい。書き込めないようにしておく。使っているイメージは中身を書き換えず、別のファイルを作って `mv` で入れ替える。
 - `install.sh` は、設定ファイルがなければ基本イメージだけを登録した物を作り、あれば変えない。基本イメージ (`alpine.erofs`) は毎回置き直す。
 
-イメージの要件は [images/README.md](images/README.md) を参照。
+Python 入りのイメージは `images/build-python.sh` で作る。作り方と、イメージの要件は [images/README.md](images/README.md) を参照。
+
+JIT がまだないため、ゲストの計算はネイティブより大幅に遅い。手元の測定では、Python の整数計算が約 74 倍、起動が約 28 倍 (約 0.4 秒) で、2,000 行の CSV を集計するスクリプトに 2〜3 秒かかる (PC が混んでいると、その 2 倍近く)。`exec()` の `timeoutMs` の既定値 (5 秒) では足りないことがあるため、Python を動かすときは延ばす。測定の条件と結果は [PRD.md](PRD.md) の §3 を参照。
 
 ### ライブラリの場所
 
@@ -119,6 +121,7 @@ kernel/build.sh          # カーネルを取得し、静的ライブラリに�
 images/fetch.sh          # 基本イメージを取得する。ワーカーのテストで使う
 ci/local.sh kernel       # カーネル CI と同じ検査 (ワーカーと、PHP から VM を動かすテストを含む) を Docker の中で動かす
 ci/php-docker.sh --vm    # PHP から VM を動かすテストだけを動かす。先に ci/local.sh kernel で lib/ を作っておく
+bench/run.sh             # Python 入りのイメージで、速度をネイティブと比べる (CI では動かさない)
 
 cargo run -p sandbox-headers   # .so の C ABI を変えたときに、crates/sandbox-ffi/include/ のヘッダーを作り直す
 
