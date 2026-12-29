@@ -786,19 +786,52 @@ mod linked {
         });
     }
 
+    /// `b .` だけの aarch64 の実行ファイル
+    fn endless_program() -> Vec<u8> {
+        const BASE: u64 = 0x40_0000;
+        const CODE: u64 = 64 + 56;
+        let mut file = b"\x7fELF\x02\x01\x01".to_vec();
+        file.resize(16, 0);
+        let half = |file: &mut Vec<u8>, values: &[u16]| {
+            values.iter().for_each(|v| file.extend(v.to_le_bytes()));
+        };
+        let words = |file: &mut Vec<u8>, values: &[u32]| {
+            values.iter().for_each(|v| file.extend(v.to_le_bytes()));
+        };
+        let longs = |file: &mut Vec<u8>, values: &[u64]| {
+            values.iter().for_each(|v| file.extend(v.to_le_bytes()));
+        };
+        half(&mut file, &[2, 183]); // ET_EXEC、EM_AARCH64
+        words(&mut file, &[1]);
+        longs(&mut file, &[BASE + CODE, 64, 0]);
+        words(&mut file, &[0]);
+        half(&mut file, &[64, 56, 1, 0, 0, 0]);
+        words(&mut file, &[1, 5]); // PT_LOAD、読み込みと実行
+        longs(&mut file, &[0, BASE, BASE, CODE + 4, CODE + 4, 4096]);
+        words(&mut file, &[0x1400_0000]);
+        file
+    }
+
     /// 通信路をつないだまま、何も閉じない。期限だけで終わること。
     #[test]
     fn the_session_deadline_ends_the_worker_in_every_state() {
+        const JIT: &str = "機械語の中で回り続けている";
         type Start<'a> = &'a (dyn Fn(Worker) -> Worker + Sync);
         let running = |worker: Worker, script: &str| {
             worker.send(&Request::Exec(sh(script)));
             worker
         };
-        let states: [(&str, Start); 6] = [
+        let states: [(&str, Start); 7] = [
             ("待機中", &|worker| worker),
             ("実行中", &|worker| running(worker, "sleep 1000")),
             ("計算中", &|worker| {
                 running(worker, "while :; do :; done")
+            }),
+            (JIT, &|worker| {
+                let worker = running(worker, "cat >/tmp/a; chmod +x /tmp/a; exec /tmp/a");
+                worker.send(&Request::Stdin(endless_program()));
+                worker.send(&Request::StdinEnd);
+                worker
             }),
             ("出力が詰まっている", &blocked_output),
             ("stdin が詰まっている", &blocked_stdin),
@@ -815,7 +848,12 @@ mod linked {
                     let (mut worker, begin) = loop {
                         let begin = Instant::now();
                         // 待機の期限の方が後に来る
-                        let prepare = || start(Worker::opened_for(limit, limit));
+                        let millis = limit.as_millis() as u64;
+                        let mut open = open_for(128, millis, millis);
+                        if let Request::Open(open) = &mut open {
+                            open.jit = name == JIT;
+                        }
+                        let prepare = || start(Worker::silent().open(&open));
                         let worker = panic::catch_unwind(panic::AssertUnwindSafe(prepare));
                         match worker {
                             Ok(worker) if begin.elapsed() < limit => break (worker, begin),

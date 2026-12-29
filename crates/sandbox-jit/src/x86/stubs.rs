@@ -61,7 +61,7 @@ impl Common {
 }
 
 /// 基準のレジスタからの距離にある欄
-const fn field(displacement: i32) -> Mem {
+pub(super) const fn field(displacement: i32) -> Mem {
     Mem {
         base: STATE,
         index: None,
@@ -69,7 +69,7 @@ const fn field(displacement: i32) -> Mem {
     }
 }
 
-const fn indexed(index: Gpr, scale: Scale, displacement: i32) -> Mem {
+pub(super) const fn indexed(index: Gpr, scale: Scale, displacement: i32) -> Mem {
     Mem {
         base: STATE,
         index: Some((index, scale)),
@@ -77,7 +77,7 @@ const fn indexed(index: Gpr, scale: Scale, displacement: i32) -> Mem {
     }
 }
 
-const fn pointed(base: Gpr, displacement: i32) -> Mem {
+pub(super) const fn pointed(base: Gpr, displacement: i32) -> Mem {
     Mem {
         base,
         index: None,
@@ -86,7 +86,7 @@ const fn pointed(base: Gpr, displacement: i32) -> Mem {
 }
 
 impl Assembler {
-    fn load(&mut self, dst: Gpr, mem: Mem) {
+    pub(super) fn load(&mut self, dst: Gpr, mem: Mem) {
         self.emit(Inst::Load {
             size: Size::B8,
             extend: Extend::Zero,
@@ -95,7 +95,7 @@ impl Assembler {
         });
     }
 
-    fn store(&mut self, mem: Mem, src: Gpr) {
+    pub(super) fn store(&mut self, mem: Mem, src: Gpr) {
         self.emit(Inst::Store {
             size: Size::B8,
             mem,
@@ -111,7 +111,7 @@ impl Assembler {
         });
     }
 
-    fn set(&mut self, dst: Gpr, value: u64) {
+    pub(super) fn set(&mut self, dst: Gpr, value: u64) {
         self.emit(Inst::MoveImmediate { dst, value });
     }
 
@@ -124,7 +124,7 @@ impl Assembler {
         });
     }
 
-    fn alu_immediate(&mut self, op: AluOp, dst: Gpr, imm: usize) {
+    pub(super) fn alu_immediate(&mut self, op: AluOp, dst: Gpr, imm: usize) {
         self.emit(Inst::AluImmediate {
             width: Width::W64,
             op,
@@ -142,7 +142,7 @@ impl Assembler {
         });
     }
 
-    fn patch_here(&mut self, at: usize) {
+    pub(super) fn patch_here(&mut self, at: usize) {
         self.patch(at, self.position());
     }
 
