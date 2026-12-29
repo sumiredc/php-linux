@@ -13,6 +13,7 @@
 mod asm;
 mod decode;
 mod registers;
+pub mod stubs;
 #[cfg(test)]
 mod tests;
 mod verify;

@@ -7,6 +7,7 @@
 //! `kw_run` の前に解除していて、ここで足すと、kwemu だけのときと結果が変わりうる。
 
 use std::cell::Cell;
+use std::io;
 
 use sandbox_jit::Flush;
 pub use sandbox_jit::{Settings as JitSettings, Stats as JitStats};
@@ -35,12 +36,13 @@ pub(crate) struct Jit {
 }
 
 impl Jit {
-    pub(crate) fn new(settings: JitSettings) -> Self {
-        Self {
-            jit: sandbox_jit::Jit::new(settings),
+    /// 実行できるメモリもここで確保する。
+    pub(crate) fn new(settings: JitSettings) -> io::Result<Self> {
+        Ok(Self {
+            jit: sandbox_jit::Jit::new(settings)?,
             pgd: Cell::default(),
             checked: Cell::default(),
-        }
+        })
     }
 }
 
@@ -178,7 +180,10 @@ unsafe fn host<'a>(kernel: *mut RawKernel) -> &'a Host {
     unsafe { &*(*kernel).unkernel.cast::<Host>() }
 }
 
-// どれも、元の関数を呼ぶ間は、ロックと借用を持たない (call_c の条件)
+// どれも、元の関数を呼ぶ間は、ロックと借用を持たない (call_c の条件)。
+//
+// 機械語は、call_c ではなくホスト関数の本体で動かす。検証器が確かめたアクセスは違反にならないため、機械語の中の
+// アクセス違反は、ゲストのメモリの範囲で起きても trap にせず、ワーカーの不具合としてプロセスごと終わる
 
 host_functions! {
     fn w2c_kernel_kw_run(kernel: *mut RawKernel, cpu: u64, regs: u64) -> u32 {
@@ -430,6 +435,80 @@ mod tests {
             };
             let expected = if jit { expected } else { JitCalls::default() };
             assert_eq!(handle.jit_calls(), expected);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod code {
+        use std::os::unix::process::ExitStatusExt;
+
+        use super::*;
+        use crate::vm::{Config, Vm};
+        use crate::worker::isolation::{MemoryBudget, limit_resources};
+        use crate::worker::seccomp::tests::{alone, confined};
+
+        /// ワーカーと同じ順に準備した VM
+        fn prepare() -> Vm {
+            let config = Config {
+                memory_mb: 64,
+                cmdline: Vec::new(),
+                initrd: Vec::new(),
+                image: None,
+                jit: Some(JitSettings::default()),
+            };
+            let budget = MemoryBudget::new(config.memory_mb, true);
+            let vm = Vm::new(config, Handle::new().unwrap()).unwrap();
+            limit_resources(&budget).unwrap();
+            vm
+        }
+
+        host_functions! {
+            /// ホスト関数の中で、割り込みのワードを `address` として機械語を動かす。kw_run と同じ入り方になる
+            fn test_run_code(kernel: *mut RawKernel, address: *const u32, pc: u64) -> u32 {
+                // SAFETY: タスクの中で呼ばれる。address は、テストがわざと不正にする他は読める
+                Ok(unsafe {
+                    let jit = &host(kernel).jit.as_ref().unwrap().jit;
+                    u32::from(jit.probe(address, pc))
+                })
+            }
+        }
+
+        /// rlimit と seccomp の下で、タスクのスタックから機械語に入って戻れる。同じ番地に書き直しても動く。
+        #[test]
+        fn code_runs_inside_the_sandbox() {
+            unsafe extern "C" fn entry(kernel: *mut RawKernel) {
+                // SAFETY: タスクの中で呼ばれる
+                unsafe {
+                    for pc in 0..1000 {
+                        assert_eq!(test_run_code(kernel, &0, pc), 1);
+                    }
+                    halt(kernel);
+                }
+            }
+            if alone("jit::tests::code::code_runs_inside_the_sandbox") {
+                let status = confined(prepare, |vm| {
+                    assert_eq!(vm.run_from(entry).unwrap(), Exit::Halt(Halt::Halt));
+                });
+                assert_eq!(status.code(), Some(0), "{status}");
+            }
+        }
+
+        /// ゲストのメモリの範囲でも、trap ではなくワーカーの不具合になる。
+        #[test]
+        fn a_fault_in_code_ends_the_process() {
+            unsafe extern "C" fn entry(kernel: *mut RawKernel) {
+                // SAFETY: タスクの中で呼ばれる。予約の中の、アクセスできない番地を読ませる
+                unsafe {
+                    let start = (*host(kernel).memory.as_ptr()).data;
+                    test_run_code(kernel, start.add(OUTSIDE as usize).cast(), 0);
+                }
+            }
+            if alone("jit::tests::code::a_fault_in_code_ends_the_process") {
+                let status = confined(prepare, |vm| {
+                    let _ = vm.run_from(entry);
+                });
+                assert_eq!(status.signal(), Some(libc::SIGSEGV), "{status}");
+            }
         }
     }
 }
