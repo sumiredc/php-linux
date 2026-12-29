@@ -6,11 +6,13 @@
 #![allow(dead_code)]
 
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::{fs, process, ptr, slice};
+use std::{fs, io, process, ptr, slice};
 
 use serde_json::{Value, json};
 
@@ -273,6 +275,28 @@ pub fn only_child() -> i32 {
         [pid] => pid,
         ref pids => panic!("{pids:?}"),
     }
+}
+
+/// PHP や拡張が開いた物の代わりに、close-on-exec のない、ファイルとソケットの fd を開く。
+/// 大きい番号も使う。
+pub fn leak_descriptors(file: &Path) -> Vec<OwnedFd> {
+    fs::write(file, "").unwrap();
+    let file = fs::File::open(file).unwrap();
+    let socket = UnixStream::pair().unwrap().0;
+    [
+        (file.as_raw_fd(), 5),
+        (socket.as_raw_fd(), 100),
+        (file.as_raw_fd(), 900),
+    ]
+    .map(|(fd, least)| {
+        // SAFETY: fd は開いている。できた fd は、他に持つ者がいない
+        unsafe {
+            let copy = libc::fcntl(fd, libc::F_DUPFD, least);
+            assert!(copy >= least, "{}", io::Error::last_os_error());
+            OwnedFd::from_raw_fd(copy)
+        }
+    })
+    .into()
 }
 
 /// `.so` の写しを置いたディレクトリ。ワーカーとイメージは、テストが置く。

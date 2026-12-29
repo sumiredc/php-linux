@@ -54,7 +54,7 @@ echo Sandbox::run(['id'])->stdout;
 
 まだできないこと:
 
-- **信頼できないコードの実行。** 時間の期限がなく、終わらないコマンドは待ち続ける。ワーカーの権限の制限 (seccomp など) もない。
+- **信頼できないコードの実行。** 時間の期限がなく、終わらないコマンドは待ち続ける。ワーカーの権限の制限も途中で、seccomp がない。
 - `Config` の `jit`、各 `*TimeoutMs` と、`exec()` の `timeoutMs`、`outputLimitBytes`。既定値から変えると `InvalidArgumentException` になる。既定値のままでも、期限は働かない。出力の上限は 8 MiB で働く。
 - PHP-FPM での利用。
 
