@@ -6,6 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
@@ -460,6 +461,7 @@ fn endless_commands_end_at_the_deadline() {
 fn exec_measured(session: &Session, request: &Value) -> (Outcome, u64) {
     let status = format!("/proc/{}/status", only_child());
     let done = AtomicBool::new(false);
+    let (ready, started) = mpsc::channel();
     thread::scope(|scope| {
         let peak = scope.spawn(|| {
             let mut peak = 0;
@@ -469,10 +471,13 @@ fn exec_measured(session: &Session, request: &Value) -> (Outcome, u64) {
                 let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
                 let kib = line.map(|l| l.trim_end_matches("kB").trim().parse::<u64>().unwrap());
                 peak = peak.max(kib.unwrap_or(0) / 1024);
+                let _ = ready.send(());
                 thread::sleep(Duration::from_millis(1));
             }
             peak
         });
+        // CPU が混んでいても、測り始める前に終わらないようにする
+        started.recv().unwrap();
         let outcome = session.exec(request, b"");
         done.store(true, Ordering::Relaxed);
         (outcome, peak.join().unwrap())
