@@ -12,7 +12,8 @@ in_rust_container() { # シェルのコマンド
   docker build --quiet --tag "$image" --build-arg "RUST_VERSION=$version" - <ci/Dockerfile
 
   # CI と同じく毎回まっさらな状態からビルドする。ホストの target/ とも混ざらない
-  docker run --rm --init \
+  # SYS_PTRACE は、ci/Dockerfile で権限を付けた perl だけが使う。一般ユーザーで動く他のプロセスには付かない
+  docker run --rm --init --cap-add SYS_PTRACE \
     --user "$(id -u):$(id -g)" \
     --volume "$PWD:$PWD" --workdir "$PWD" \
     --env CARGO_TARGET_DIR=/tmp/target \
