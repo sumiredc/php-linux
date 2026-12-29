@@ -1,0 +1,420 @@
+//! 解読したゲストの命令。変換器は、命令の語ではなく、この型だけを見て機械語を作る。
+//!
+//! 意味は kwemu (ABI 7) に合わせてある。変換器が満たすこと:
+//!
+//! - `sf` が false なら 32 ビットの演算で、結果は 64 ビットにゼロ拡張して書く。
+//! - `Reg::Zr` は 0 として読み、書き込みは捨てる。
+//! - 命令が使うレジスタは、書き込む前に全て読む (書き込み先と重なることがある)。
+//! - `offset` は、断りがなければ、その命令の pc からの距離。
+
+use crate::features::Features;
+
+/// 汎用レジスタ。符号の 31 番は、命令によって SP か XZR を指す。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reg {
+    /// X0〜X30
+    X(u8),
+    Sp,
+    Zr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Insn {
+    /// 整数のデータ処理。メモリと pc には触らない
+    Data(Data),
+    /// ADR、ADRP。`page` なら、pc のページの先頭からの距離
+    Address { rd: Reg, page: bool, offset: i64 },
+
+    /// B、BL。`link` なら、次の命令の pc を X30 に書く
+    Branch { link: bool, offset: i64 },
+    /// B.cond
+    BranchIf { condition: Condition, offset: i64 },
+    /// CBZ、CBNZ (`nonzero`)
+    CompareBranch {
+        sf: bool,
+        nonzero: bool,
+        rt: Reg,
+        offset: i64,
+    },
+    /// TBZ、TBNZ (`nonzero`)
+    TestBranch {
+        nonzero: bool,
+        rt: Reg,
+        bit: u8,
+        offset: i64,
+    },
+    /// BR、BLR (`link`)、RET。飛び先は、ビット 55 が 0 なら、上位 8 ビットを 0 にした値で、
+    /// その処理は共通コード ([`crate::block::Stub::Dispatch`]) が行う
+    BranchRegister { link: bool, rn: Reg },
+    /// SVC。pc を進め、`KW_EV_SYSCALL` で戻る
+    Syscall,
+
+    /// ヒント、バリア、プリフェッチ。CPU が 1 つなので、何もしない
+    Nop,
+    /// MRS
+    ReadSystem { rt: Reg, value: SystemValue },
+    /// MSR
+    WriteSystem { rt: Reg, register: SystemRegister },
+
+    /// 普通の読み書きと、LDAR、STLR、LDAPR
+    Access(Access),
+    /// DC ZVA。`address` を含む、64 バイト境界の 64 バイトを 0 にする。フォールトの番地は、揃える前の `address`
+    ZeroBlock { address: Reg },
+    /// LDXR、STXR、その組と、LDAXR、STLXR など。組なら全体の大きさに揃っていない番地は、
+    /// `KW_EV_MISALIGNED` になる。読んだ値は 64 ビットにゼロ拡張する
+    ///
+    /// kwemu のモニタと状態が分かれるため、JIT が自分のモニタを持つなら、kwemu には実行させない
+    Exclusive {
+        op: ExclusiveOp,
+        /// レジスタ 1 つ分のバイト数の log2
+        size: u8,
+        data: DataRegisters,
+        base: Reg,
+    },
+    /// CLREX。排他モニタを閉じる
+    ClearExclusive,
+    /// LSE の LDADD など。元の値を 64 ビットにゼロ拡張して `rt` に、演算の結果をメモリに書く。
+    /// 演算は `1 << size` バイトの幅で行い、最大と最小の符号もその幅で見る。
+    /// 揃っていない番地は `KW_EV_MISALIGNED` に、書けないページは書き込みのフォールトになる
+    Atomic {
+        op: AtomicOp,
+        size: u8,
+        rs: Reg,
+        rt: Reg,
+        base: Reg,
+    },
+    /// LSE の CAS、CASP。メモリが `expected` と同じなら `new` を書く。比較は `1 << size` バイトの
+    /// 幅で行う。元の値は、一致したかに関係なく、64 ビットにゼロ拡張して `expected` に入る。
+    /// 組なら全体の大きさに揃っていない番地は、`KW_EV_MISALIGNED` になる。
+    /// 違っていて何も書かないときも、書けないページは書き込みのフォールトになる
+    CompareSwap {
+        size: u8,
+        expected: DataRegisters,
+        new: DataRegisters,
+        base: Reg,
+    },
+}
+
+/// 条件の符号 (0〜15)。14 と 15 は、どちらも常に成り立つ。
+pub type Condition = u8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Data {
+    /// ADD、SUB (`sub`)。`set_flags` なら NZCV も書く。引き算の C は、借りがなければ 1 (x86 の CF と逆)
+    AddSub {
+        sf: bool,
+        sub: bool,
+        set_flags: bool,
+        rd: Reg,
+        rn: Reg,
+        operand: Operand,
+    },
+    /// AND、ORR、EOR と、`operand` を反転する (`invert`) BIC、ORN、EON。
+    /// `set_flags` なら C と V は 0 になる
+    Logic {
+        sf: bool,
+        op: LogicOp,
+        invert: bool,
+        set_flags: bool,
+        rd: Reg,
+        rn: Reg,
+        operand: Operand,
+    },
+    /// MOVZ、MOVN。書く値はゼロ拡張まで済んでいる
+    Move { rd: Reg, value: u64 },
+    /// MOVK。`shift` からの 16 ビットだけを置き換える
+    MoveKeep {
+        sf: bool,
+        rd: Reg,
+        value: u16,
+        shift: u8,
+    },
+    /// SBFM、BFM、UBFM。`rotate` は immr、`last` は imms
+    Bitfield {
+        sf: bool,
+        op: BitfieldOp,
+        rd: Reg,
+        rn: Reg,
+        rotate: u8,
+        last: u8,
+    },
+    /// EXTR。`rn:rm` を `lsb` だけ右にずらした下位
+    Extract {
+        sf: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        lsb: u8,
+    },
+    /// ADC は `rn + rm + C`、SBC (`sub`) は `rn + !rm + C`
+    AddSubCarry {
+        sf: bool,
+        sub: bool,
+        set_flags: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    /// CCMN、CCMP (`sub`)。条件が成り立てば比較の、違えば `otherwise` (NZCV の 4 ビット) のフラグを書く
+    CompareIf {
+        sf: bool,
+        sub: bool,
+        condition: Condition,
+        otherwise: u8,
+        rn: Reg,
+        operand: Operand,
+    },
+    /// CSEL、CSINC、CSINV、CSNEG。条件が成り立てば `rn`、違えば `rm` を反転、+1 の順に加工した値
+    Select {
+        sf: bool,
+        condition: Condition,
+        invert: bool,
+        increment: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    /// RBIT、REV、CLZ など
+    Unary {
+        sf: bool,
+        op: UnaryOp,
+        rd: Reg,
+        rn: Reg,
+    },
+    /// UDIV、SDIV。0 で割ると 0、SDIV の最小値 ÷ -1 は最小値
+    Divide {
+        sf: bool,
+        signed: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    /// LSLV、LSRV、ASRV、RORV。ずらす量は `rm` をレジスタのビット数で割った余り
+    ShiftBy {
+        sf: bool,
+        shift: Shift,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    /// MADD、MSUB (`sub`): `ra ± rn * rm`
+    Multiply {
+        sf: bool,
+        sub: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        ra: Reg,
+    },
+    /// SMADDL、UMSUBL など: 64 ビットの `ra ± rn * rm`。`rn` と `rm` は下位 32 ビットを拡張して使う
+    MultiplyLong {
+        signed: bool,
+        sub: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        ra: Reg,
+    },
+    /// SMULH、UMULH: 128 ビットの積の上位 64 ビット
+    MultiplyHigh {
+        signed: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    /// CRC32B〜X と、`castagnoli` なら CRC32CB〜CX。`rn` の下位 32 ビットに、`rm` の `1 << size` バイトを足す
+    Crc32 {
+        castagnoli: bool,
+        size: u8,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operand {
+    /// `sf` が false なら 32 ビットに収まる
+    Immediate(u64),
+    Shifted {
+        rm: Reg,
+        shift: Shift,
+        amount: u8,
+    },
+    /// `rm` を拡張してから、左に `amount` だけずらす
+    Extended {
+        rm: Reg,
+        extend: Extend,
+        amount: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shift {
+    Left,
+    LogicalRight,
+    ArithmeticRight,
+    RotateRight,
+}
+
+/// レジスタの下位 `1 << size` バイトを 64 ビットに拡張する。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extend {
+    pub signed: bool,
+    pub size: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogicOp {
+    And,
+    Or,
+    Xor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitfieldOp {
+    Signed,
+    /// 書き込み先の、他のビットを残す
+    Insert,
+    Unsigned,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    ReverseBits,
+    /// `1 << size` バイトごとに、バイトの順を逆にする
+    ReverseBytes {
+        size: u8,
+    },
+    LeadingZeros,
+    /// 符号ビットと同じ値が続く数。符号ビット自身は数えない
+    LeadingSigns,
+}
+
+/// EL0 から書けるシステムレジスタ
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemRegister {
+    ThreadPointer,
+    /// NZCV。ビット 31〜28 以外は、読むと 0 で、書いても捨てる
+    Flags,
+    /// 書くと [`FPCR_MASK`] のビットだけが残る
+    Fpcr,
+    /// 書くと [`FPSR_MASK`] のビットだけが残る
+    Fpsr,
+}
+
+pub const FPCR_MASK: u32 = 0x07c0_0000;
+pub const FPSR_MASK: u32 = 0x0800_009f;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemValue {
+    Register(SystemRegister),
+    /// CNTVCT_EL0。この命令より前に終えた命令の数 (`kw_cpu` の `icount`)
+    Counter,
+    Constant(u64),
+}
+
+/// 番地は、LDAR などの `aligned` を除き、揃っていなくてよい。フォールトした命令は何も変えない。
+///
+/// 書き込み先が重なる物 (`LDR X0, [X0], #8` など) は、解読の時点で kwemu に任せてある。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Access {
+    pub op: AccessOp,
+    /// レジスタ 1 つ分のバイト数の log2。組の 2 つ目は、その直後の番地にある
+    pub size: u8,
+    pub data: DataRegisters,
+    pub address: AddressMode,
+    /// 大きさに揃っていない番地は、`KW_EV_MISALIGNED` になる
+    pub aligned: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessOp {
+    Store,
+    /// 残りの上位ビットを 0 にする。ベクトルレジスタは常にこれ
+    Load,
+    /// 32 ビットに符号拡張し、上位は 0 にする
+    LoadSigned32,
+    LoadSigned64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataRegisters {
+    General(Reg),
+    GeneralPair(Reg, Reg),
+    /// V0〜V31
+    Vector(u8),
+    VectorPair(u8, u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressMode {
+    /// `[base, #offset]`。`offset` は `base` からの距離
+    Offset {
+        base: Reg,
+        offset: i64,
+    },
+    /// `[base, #offset]!`。成功したら、使った番地を `base` に書く
+    PreIndex {
+        base: Reg,
+        offset: i64,
+    },
+    /// `[base], #offset`。`base` の番地を使い、成功したら `offset` を足す
+    PostIndex {
+        base: Reg,
+        offset: i64,
+    },
+    /// `[base, index, extend #amount]`
+    Indexed {
+        base: Reg,
+        index: Reg,
+        extend: Extend,
+        amount: u8,
+    },
+    Literal {
+        offset: i64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExclusiveOp {
+    /// 読んで、モニタを開く。組の 2 つが同じレジスタなら、2 つ目の値が残る
+    Load,
+    /// モニタの番地と大きさが同じなら書いて `status` を 0 に、違えばメモリに触らずに
+    /// 1 にする。どちらでもモニタを閉じる
+    Store { status: Reg },
+}
+
+/// メモリの値と `rs` から、メモリに書く値を作る演算
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicOp {
+    Add,
+    /// `rs` のビットを 0 にする
+    Clear,
+    Xor,
+    Or,
+    SignedMax,
+    SignedMin,
+    UnsignedMax,
+    UnsignedMin,
+    Swap,
+}
+
+impl Insn {
+    /// この命令が属する拡張。kwemu で有効なときだけ実行できる
+    pub fn features(&self) -> Features {
+        match self {
+            Self::Data(Data::Crc32 { .. }) => Features::CRC32,
+            Self::Atomic { .. } | Self::CompareSwap { .. } => Features::LSE,
+            _ => Features::NONE,
+        }
+    }
+
+    /// 次の命令には続かない。条件分岐は、分岐しなければ続く
+    pub fn ends_block(&self) -> bool {
+        matches!(
+            self,
+            Self::Branch { .. } | Self::BranchRegister { .. } | Self::Syscall
+        )
+    }
+}
