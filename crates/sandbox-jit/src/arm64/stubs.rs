@@ -1,7 +1,7 @@
 //! 全てのブロックで使う共通コード ([`Stub`]) と、Rust からの出入口、機械語を書いた後の同期。
 //!
 //! go-linux の `internal/translate` の `stubs_unix_arm64.go`、`enter_arm64.s`、`arena_unix_arm64.go` を手本にした
-//! (`LICENSE-go-linux`)。連結、TLB、浮動小数点に使う物はまだない。
+//! (`LICENSE-go-linux`)。浮動小数点に使う物はまだない (#64)。
 //!
 //! # 機械語の決まり
 //!
@@ -33,15 +33,14 @@
 
 use std::mem::offset_of;
 
-use super::asm::{Assembler, aimed, shifted};
+use super::asm::{Assembler, aimed, link_words, shifted};
 use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE};
 use super::*;
 use crate::block::{ExitReason, Stub, StubRef, Translation};
 use crate::insn::{
-    Access, AccessOp, AddressMode, BitfieldOp, Data, DataRegisters, Extend, LogicOp, Operand,
-    Shift, SystemRegister, SystemValue,
+    AccessOp, BitfieldOp, Data, DataRegisters, LogicOp, Operand, Shift, SystemRegister, SystemValue,
 };
-use crate::state::{self, JumpEntry};
+use crate::state::{self, JumpEntry, LinkSlot};
 
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests;
@@ -98,28 +97,6 @@ impl Assembler {
         }
     }
 
-    /// `rn` の `low` ビット目からの `width` ビットを取り出す。
-    fn extract(&mut self, op: BitfieldOp, rd: Reg, rn: Reg, low: u32, width: u32) {
-        self.data(Data::Bitfield {
-            sf: true,
-            op,
-            rd,
-            rn,
-            rotate: low as u8,
-            last: (low + width - 1) as u8,
-        });
-    }
-
-    /// `rt` が 0 でなければ分岐する。
-    fn jump_if_set(&mut self, sf: bool, rt: Reg) -> usize {
-        self.open(Insn::CompareBranch {
-            sf,
-            nonzero: true,
-            rt,
-            offset: 0,
-        })
-    }
-
     /// `rd` を、`rn` へ分岐したときに届く番地にする。ビット 55 が 0 なら、上位 8 ビットを外す
     fn untag(&mut self, rd: Reg, rn: Reg) {
         let other = SCRATCH[3];
@@ -169,11 +146,14 @@ pub fn common() -> Common {
     }
 
     offsets[Stub::Dispatch as usize] = asm.position();
-    dispatch(&mut asm, exit);
+    dispatch(&mut asm, exit, false);
 
-    // 連結はまだ作らず (#63)、検証器が断る。届かない
     offsets[Stub::Unlinked as usize] = asm.position();
-    asm.word(u32::from_le_bytes(FILLER));
+    let slot = SCRATCH[2];
+    asm.add_sub(false, slot, STATE, shifted(ARGUMENT, Shift::Left, 3));
+    asm.store(slot, STATE, state::LINK_SLOT);
+    asm.load(ARGUMENT, slot, offset_of!(LinkSlot, pc) as i32);
+    dispatch(&mut asm, exit, true);
 
     Common {
         code: asm.finish(),
@@ -189,8 +169,8 @@ fn leave(asm: &mut Assembler, reason: ExitReason, exit: usize) {
     asm.patch(at, exit);
 }
 
-/// [`Stub::Dispatch`]
-fn dispatch(asm: &mut Assembler, exit: usize) {
+/// [`Stub::Dispatch`]。`link` なら、見つけた機械語を [`state::LINK_SLOT`] の指す所につなぐ。
+fn dispatch(asm: &mut Assembler, exit: usize, link: bool) {
     const PAGE_BITS: u32 = 12;
     let [first, _, tag, other] = SCRATCH;
     // 1. 割り込み
@@ -209,21 +189,7 @@ fn dispatch(asm: &mut Assembler, exit: usize) {
         tag,
         Operand::Immediate(state::EPOCHS as u64 / 8),
     );
-    asm.emit(Insn::Access(Access {
-        op: AccessOp::Load,
-        size: 3,
-        data: DataRegisters::General(tag),
-        address: AddressMode::Indexed {
-            base: STATE,
-            index: tag,
-            extend: Extend {
-                signed: false,
-                size: 3,
-            },
-            amount: 3,
-        },
-        aligned: false,
-    }));
+    asm.indexed(AccessOp::Load, 3, tag, (STATE, tag), 3);
     asm.logic(LogicOp::Xor, tag, tag, ARGUMENT);
 
     // first = 項目の番地 (`state::jump_entry`)。組の 1 つ目と 2 つ目を順に見る
@@ -262,6 +228,9 @@ fn dispatch(asm: &mut Assembler, exit: usize) {
         asm.access(AccessOp::Load, 3, entry, first, near);
         asm.logic(LogicOp::Xor, other, other, tag);
         missed = asm.jump_if_set(true, other);
+        if link {
+            note_link(asm, first);
+        }
         asm.jump_register(first);
         if !second {
             asm.patch_here(missed);
@@ -282,6 +251,33 @@ fn dispatch(asm: &mut Assembler, exit: usize) {
     asm.patch_here(interrupted);
     asm.untag(ARGUMENT, ARGUMENT);
     leave(asm, ExitReason::Interrupt, exit);
+}
+
+/// `code` を [`state::LINK_SLOT`] の指す所につなぎ、控える。[`SCRATCH`] の `code` の他を壊す。
+///
+/// 連結の表はデータで、機械語は書き換えない。書くのも、後で読んで飛ぶのも、機械語を動かすこのスレッドなので、命令
+/// キャッシュの同期もバリアも要らない
+fn note_link(asm: &mut Assembler, code: Reg) {
+    let [_, slot, count, place] = SCRATCH;
+    asm.load(slot, STATE, state::LINK_SLOT);
+    asm.store(code, slot, offset_of!(LinkSlot, code) as i32);
+    asm.load(count, STATE, state::LINKED_COUNT);
+    // 数は LINKED_ENTRIES で止まるため、そのビットが立っていれば一杯
+    const { assert!(state::LINKED_ENTRIES.is_power_of_two()) };
+    let full = asm.open(Insn::TestBranch {
+        nonzero: true,
+        rt: count,
+        bit: state::LINKED_ENTRIES.ilog2() as u8,
+        offset: 0,
+    });
+    asm.add_sub(false, place, STATE, shifted(count, Shift::Left, 3));
+    let near = state::LINKED & 0xfff;
+    let far = Operand::Immediate((state::LINKED - near) as u64);
+    asm.add_sub(false, place, place, far);
+    asm.store(slot, place, near);
+    asm.add_sub(false, count, count, Operand::Immediate(1));
+    asm.store(count, STATE, state::LINKED_COUNT);
+    asm.patch_here(full);
 }
 
 /// `pc` へ [`Stub::Dispatch`] で飛ぶだけの、1 命令のブロック。共通コードが動くことを確かめるのに使う。
@@ -324,6 +320,21 @@ pub fn aim_stub(code: &mut [u8], at: usize, offset: i64) -> bool {
     // 領域は 128 MiB より小さく、必ず届く
     place
         .map(|place| *place = aimed(u32::from_le_bytes(*place), offset).to_le_bytes())
+        .is_some()
+}
+
+/// `code` の `at` にある、連結の番号を [`ARGUMENT`] に入れる 2 語 ([`Assembler::link_number`]) を、番号 `index` の物に
+/// する。範囲の外なら、何もせずに false を返す。置く前の写しに書くため、命令キャッシュには関わらない
+pub fn number_link(code: &mut [u8], at: usize, index: u32) -> bool {
+    let place = code
+        .get_mut(at..)
+        .and_then(|rest| rest.first_chunk_mut::<8>());
+    let [low, high] = link_words(ARGUMENT, index).map(u32::to_le_bytes);
+    place
+        .map(|place| {
+            place[..4].copy_from_slice(&low);
+            place[4..].copy_from_slice(&high);
+        })
         .is_some()
 }
 

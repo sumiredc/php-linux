@@ -1,28 +1,79 @@
 use super::*;
 use crate::block::{Site, Stub, StubRef};
-use crate::x86::asm::Assembler;
-use crate::x86::registers::{ARGUMENT, BUDGET as BUDGET_REGISTER};
-use crate::x86::{AluOp, Cond, Inst, Width};
+use crate::host::asm::Assembler;
+use crate::host::registers::{ARGUMENT, BUDGET as BUDGET_REGISTER};
+
+/// `insns` を課金し、足りなければ飛ぶ。飛び先の決まっていない分岐の位置を返す
+#[cfg(target_arch = "x86_64")]
+fn charge(asm: &mut Assembler, insns: usize) -> usize {
+    use crate::x86::{AluOp, Cond, Inst, Width};
+    asm.emit(Inst::AluImmediate {
+        width: Width::W64,
+        op: AluOp::Sub,
+        dst: BUDGET_REGISTER,
+        imm: insns as i32,
+    });
+    asm.jump_if(Cond::Sign)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn charge(asm: &mut Assembler, insns: usize) -> usize {
+    use crate::insn::{Insn, Operand};
+    let insns = Operand::Immediate(insns as u64);
+    asm.add_sub(true, BUDGET_REGISTER, BUDGET_REGISTER, insns);
+    asm.open(Insn::TestBranch {
+        nonzero: true,
+        rt: BUDGET_REGISTER,
+        bit: 63,
+        offset: 0,
+    })
+}
+
+/// 必ず飛ぶが、検証器には続きもあるように見える分岐。続きを確かめない x86_64 では None
+#[cfg(target_arch = "x86_64")]
+fn always(_: &mut Assembler) -> Option<usize> {
+    None
+}
+
+#[cfg(target_arch = "aarch64")]
+fn always(asm: &mut Assembler) -> Option<usize> {
+    use crate::insn::{Insn, Reg};
+    Some(asm.open(Insn::CompareBranch {
+        sf: true,
+        nonzero: false,
+        rt: Reg::Zr,
+        offset: 0,
+    }))
+}
 
 /// 全て課金した後、`insn` 番目の命令から `stub` で戻るブロック
+///
+/// aarch64 の検証器は、1 命令ごとに引く版に、全ての命令の課金を求める。そのため、動かない残りの課金も置く。
 fn leaving(insns: usize, metered: bool, insn: usize, stub: Stub) -> Translation {
     let mut asm = Assembler::default();
     let mut sites = Vec::new();
     let mut budget = Vec::new();
-    let charges = if metered { insn + 1 } else { 1 };
-    for number in 0..charges {
+    let mut out = None;
+    let mut site = 0;
+    for number in 0..if metered { insns } else { 1 } {
+        let start = asm.position();
         if metered {
-            let at = asm.position();
-            sites.push(Site { at, insn: number });
+            sites.push(Site {
+                at: start,
+                insn: number,
+            });
         }
-        budget.push((asm.position(), 0));
-        asm.emit(Inst::AluImmediate {
-            width: Width::W64,
-            op: AluOp::Sub,
-            dst: BUDGET_REGISTER,
-            imm: if metered { 1 } else { insns as i32 },
-        });
-        budget[number].1 = asm.jump_if(Cond::Sign);
+        budget.push((start, charge(&mut asm, if metered { 1 } else { insns })));
+        if !metered || number == insn {
+            site = asm.position();
+            sites.push(Site { at: site, insn });
+            if metered && insn + 1 < insns {
+                out = always(&mut asm);
+            }
+            if out.is_none() {
+                break;
+            }
+        }
     }
     let mut stubs = Vec::new();
     let mut leave = |asm: &mut Assembler, start, stub| {
@@ -31,8 +82,11 @@ fn leaving(insns: usize, metered: bool, insn: usize, stub: Stub) -> Translation 
         let at = asm.jump();
         stubs.push(StubRef { at, stub });
     };
-    let site = asm.position();
-    sites.push(Site { at: site, insn });
+    if let Some(out) = out {
+        let (last, _) = budget[insns - 1];
+        leave(&mut asm, last, stub);
+        asm.patch(out, asm.position());
+    }
     leave(&mut asm, site, stub);
     for (start, jump) in budget {
         asm.patch(jump, asm.position());

@@ -1,11 +1,13 @@
 //! 共通コードと出入口を、手書きの短いブロックで動かす。
 
+use std::io::{self, Write};
 use std::mem::offset_of;
 use std::ptr;
 
 use super::*;
-use crate::code::CodeArea;
-use crate::state::State;
+use crate::block::LinkRef;
+use crate::code::{CodeArea, LINKS};
+use crate::state::{EPOCH_ENTRIES, LINKED_ENTRIES, State};
 
 const BUDGET_GIVEN: i64 = 1000;
 
@@ -72,12 +74,22 @@ impl Machine {
 struct Block {
     asm: Assembler,
     stubs: Vec<StubRef>,
+    links: Vec<LinkRef>,
 }
 
 impl Block {
     fn jump(&mut self, stub: Stub) {
         let at = self.asm.jump();
         self.stubs.push(StubRef { at, stub });
+    }
+
+    /// 変換器が作る連結と同じ形: MOVZ と MOVK X17, 番号; LDR X16, [X25, X17, LSL #3]; BR X16
+    fn link(&mut self, pc: u64) {
+        let at = self.asm.link_number(ARGUMENT, u32::MAX);
+        self.links.push(LinkRef { at, pc });
+        self.asm
+            .indexed(AccessOp::Load, 3, REASON, (STATE, ARGUMENT), 3);
+        self.asm.jump_register(REASON);
     }
 
     fn exit(reason: ExitReason, pc: u64) -> Self {
@@ -96,6 +108,7 @@ impl Block {
         Translation {
             code: self.asm.finish(),
             stubs: self.stubs,
+            links: self.links,
             ..Translation::default()
         }
     }
@@ -422,6 +435,97 @@ fn an_interrupt_comes_before_the_lookup() {
     assert_eq!(machine.dispatch(TARGET), arrived());
 }
 
+/// 全て捨てた後は、前のブロックへ飛ばず、連結の控えも残らない。
+#[test]
+fn clearing_forgets_the_blocks() {
+    let mut machine = Machine::new();
+    let target = machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    for second in [false, true] {
+        machine.cache(TARGET, target, second);
+    }
+    assert_eq!(machine.dispatch(TARGET), arrived());
+    machine.area.state().linked_count = 3;
+    machine.area.clear();
+    assert_eq!(machine.area.state().linked_count, 0);
+    // 古い番地へ飛んでも壊れず、理由の違いで分かるように、同じ物を置く
+    machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    assert_eq!(machine.dispatch(TARGET), end(ExitReason::Lookup, TARGET));
+}
+
+#[test]
+fn a_link_is_made_once_and_noted() {
+    let mut machine = Machine::new();
+    let target = machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    let mut block = Block::default();
+    block.link(TARGET);
+    // SAFETY: 正しいブロック
+    let placed = unsafe { machine.area.place_unverified(0, &block.finish()) }.unwrap();
+    let slot = machine.area.link_address(placed.links.start as usize);
+
+    // 見つからない間はつながない
+    let missing = end(ExitReason::Lookup, TARGET);
+    assert_eq!(machine.run(placed.code), missing);
+    *machine.interrupt = 1;
+    machine.cache(TARGET, target, true);
+    let interrupted = end(ExitReason::Interrupt, TARGET);
+    assert_eq!(machine.run(placed.code), interrupted);
+    assert_eq!(machine.area.state().linked_count, 0);
+    *machine.interrupt = 0;
+
+    assert_eq!(machine.run(placed.code), arrived());
+    let state = machine.area.state();
+    assert_eq!((state.linked_count, state.linked[0]), (1, slot));
+    // 次からは、ジャンプキャッシュも割り込みのワードも見ずに飛ぶ
+    state.clear_jump_cache();
+    *machine.interrupt = 1;
+    assert_eq!(machine.run(placed.code), arrived());
+    assert_eq!(machine.area.state().linked_count, 1);
+}
+
+#[test]
+fn the_notes_of_links_do_not_overflow() {
+    let mut machine = Machine::new();
+    let target = machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    machine.cache(TARGET, target, false);
+    for (before, after) in [
+        (LINKED_ENTRIES - 1, LINKED_ENTRIES),
+        (LINKED_ENTRIES, LINKED_ENTRIES),
+    ] {
+        let state = machine.area.state();
+        state.linked.fill(0);
+        state.linked_count = before as u64;
+        let mut block = Block::default();
+        block.link(TARGET);
+        let code = machine.place(block);
+        assert_eq!(machine.run(code), arrived());
+        let state = machine.area.state();
+        assert_eq!(state.linked_count, after as u64);
+        let noted = state.linked.iter().filter(|slot| **slot != 0).count();
+        assert_eq!(noted, after - before);
+        // つなぐことはできている
+        state.clear_jump_cache();
+        assert_eq!(machine.run(code), arrived());
+        machine.cache(TARGET, target, false);
+    }
+    let zero = |epochs: &[u64; EPOCH_ENTRIES]| epochs.iter().filter(|e| **e != 0).count();
+    assert_eq!(zero(&machine.area.state().epochs), 1);
+}
+
+/// 表の最後の連結にも、番号で届く。
+#[test]
+fn the_last_link_is_reachable() {
+    let mut machine = Machine::new();
+    let target = machine.place(Block::exit(ExitReason::Syscall, ARRIVED));
+    machine.cache(TARGET, target, false);
+    machine.area.skip_links(LINKS - 1);
+    let mut block = Block::default();
+    block.link(TARGET);
+    let code = machine.place(block);
+    assert_eq!(machine.run(code), arrived());
+    let last = machine.area.link_address(LINKS - 1);
+    assert_eq!(machine.area.state().linked[0], last);
+}
+
 /// 共通コードは、ゲストのフラグを変えない。
 #[test]
 fn flags_survive_the_stubs() {
@@ -434,6 +538,13 @@ fn flags_survive_the_stubs() {
             machine.dispatch(pc);
             assert_eq!(machine.area.state().flags, flags << 28);
         }
+        // 控えて、つなぐとき
+        let mut block = Block::default();
+        block.link(TARGET);
+        let code = machine.place(block);
+        machine.area.state().flags = flags << 28;
+        assert_eq!(machine.run(code), arrived());
+        assert_eq!(machine.area.state().flags, flags << 28);
     }
 }
 
@@ -442,6 +553,13 @@ fn flags_survive_the_stubs() {
 /// 命令キャッシュが追従する CPU では、同期を忘れても正しく動く。同期が要る状態の移り変わりも確かめる。
 #[test]
 fn rewritten_code_runs_at_once() {
+    let cache: u64;
+    // SAFETY: 値を読むだけ。`synchronize` も読む
+    unsafe { std::arch::asm!("mrs {}, ctr_el0", out(reg) cache) };
+    // CI の CPU が、どちらの同期を省けるかを、いつも記録に残す
+    let (idc, dic) = (cache >> 28 & 1, cache >> 29 & 1);
+    let line = format!("CTR_EL0 {cache:#x}: IDC {idc}、DIC {dic}\n");
+    io::stderr().write_all(line.as_bytes()).unwrap();
     let mut machine = Machine::new();
     let mut previous = None;
     assert!(!machine.area.is_fresh());

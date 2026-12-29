@@ -8,18 +8,21 @@
 //! 整数の命令は、レジスタだけを [`registers`] の割り当てに読み替えて、同じ命令にする。ゲストの NZCV はホストの NZCV に
 //! 置いたままなので、他の処理は、フラグを変えない命令だけを使う。
 //!
-//! 直接の分岐も、連結 (#63) を足すまでは [`Stub::Dispatch`] を通る。割り込みはそこで確かめるため、ここで確かめるのは、
-//! 自分の先頭へ戻る所だけになる。
+//! メモリの読み書きは [`memory`]、排他アクセスとアトミックは [`atomic`] にある。
 
 use std::collections::VecDeque;
 
 use super::asm::{Assembler, shifted};
 use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE, home};
 use super::*;
-use crate::block::{ExitReason, MAX_INSNS, Site, Stub, StubRef, Translation};
-use crate::insn::{BitfieldOp, Condition, Data, Operand, Shift, SystemRegister, SystemValue};
+use crate::block::{ExitReason, LinkRef, MAX_INSNS, Site, Stub, StubRef, Translation};
+use crate::insn::{
+    AccessOp, BitfieldOp, Condition, Data, Operand, Shift, SystemRegister, SystemValue,
+};
 use crate::state::{self, State};
 
+mod atomic;
+mod memory;
 #[cfg(test)]
 pub mod tests;
 
@@ -47,16 +50,22 @@ pub fn collect_float_flags(_: &mut State) {}
 /// この命令を変換できるか。できなければ、kwemu に任せる
 pub fn supports(insn: &Insn) -> bool {
     match insn {
-        // CRC32 は、ホストとゲストの両方で有効なときだけ使える。まだ調べていない (#64)
-        Insn::Data(data) => !matches!(data, Data::Crc32 { .. }),
-        Insn::Address { .. }
+        // CRC32 は、ホストにもあるときだけ、ゲストの拡張に残る ([`extensions`])
+        Insn::Data(_)
+        | Insn::Address { .. }
         | Insn::Branch { .. }
         | Insn::BranchIf { .. }
         | Insn::CompareBranch { .. }
         | Insn::TestBranch { .. }
         | Insn::BranchRegister { .. }
         | Insn::Syscall
-        | Insn::Nop => true,
+        | Insn::Nop
+        | Insn::Access(_)
+        | Insn::ZeroBlock { .. }
+        | Insn::Exclusive { .. }
+        | Insn::ClearExclusive
+        | Insn::Atomic { .. }
+        | Insn::CompareSwap { .. } => true,
         // FPCR と FPSR は、浮動小数点の演算と一緒に足す (#64)
         Insn::ReadSystem { value, .. } => !matches!(
             value,
@@ -67,13 +76,6 @@ pub fn supports(insn: &Insn) -> bool {
         }
         // #64 で足す
         Insn::Float(_) | Insn::Vector(_) | Insn::Structure(_) => false,
-        // #63 で足す
-        Insn::Access(_)
-        | Insn::ZeroBlock { .. }
-        | Insn::Exclusive { .. }
-        | Insn::ClearExclusive
-        | Insn::Atomic { .. }
-        | Insn::CompareSwap { .. } => false,
     }
 }
 
@@ -107,6 +109,16 @@ enum Cold {
         insn: usize,
         target: u64,
     },
+    /// 割り込みがあった。`pc` へ、共通コードを通って進む (そこで戻る)
+    Dispatch { jump: usize, pc: u64 },
+    /// TLB の組の 1 つ目が外れた。2 つ目が合えば `site` に戻る
+    SecondWay {
+        jump: usize,
+        check: memory::Check,
+        site: usize,
+    },
+    /// 番地が揃っていなかった。kwemu に [`Site`] の命令を任せる
+    Misaligned { jump: usize, site: usize },
 }
 
 struct Builder {
@@ -121,6 +133,7 @@ struct Builder {
     cold: VecDeque<Cold>,
     stubs: Vec<StubRef>,
     sites: Vec<Site>,
+    links: Vec<LinkRef>,
 }
 
 impl Builder {
@@ -135,6 +148,7 @@ impl Builder {
             cold: VecDeque::new(),
             stubs: Vec::new(),
             sites: Vec::new(),
+            links: Vec::new(),
         }
     }
 
@@ -161,13 +175,21 @@ impl Builder {
         self.cold.push_back(Cold::Budget { jump, start });
     }
 
+    /// 今の命令の pc
+    fn current_pc(&self) -> u64 {
+        self.pc.wrapping_add(4 * self.current as u64)
+    }
+
     /// 今の命令を変換する。
     fn insn(&mut self, insn: &Insn) {
-        let pc = self.pc.wrapping_add(4 * self.current as u64);
+        let pc = self.current_pc();
         let next = pc.wrapping_add(4);
         match *insn {
             Insn::Nop => {}
             Insn::Data(data) => self.data(data),
+            Insn::Float(_) | Insn::Vector(_) | Insn::Structure(_) => {
+                panic!("変換できない命令: {insn:?}")
+            }
             Insn::Address { rd, page, offset } => {
                 let from = if page { pc & !0xfff } else { pc };
                 self.constant(rd, from.wrapping_add_signed(offset));
@@ -243,7 +265,28 @@ impl Builder {
                     }
                 }
             }
-            _ => panic!("変換できない命令: {insn:?}"),
+            Insn::Access(access) => self.access(access),
+            Insn::ZeroBlock { address } => self.zero_block(address),
+            Insn::Exclusive {
+                op,
+                size,
+                data,
+                base,
+            } => self.exclusive(op, size, data, base),
+            Insn::ClearExclusive => self.close_monitor(),
+            Insn::Atomic {
+                op,
+                size,
+                rs,
+                rt,
+                base,
+            } => self.atomic(op, size, (rs, rt), base),
+            Insn::CompareSwap {
+                size,
+                expected,
+                new,
+                base,
+            } => self.compare_swap(size, (expected, new), base),
         }
     }
 
@@ -312,6 +355,15 @@ impl Builder {
         // 番号が同じでも、作業用のレジスタはゲストの X16 などではない
         if !stays(guest) {
             self.asm.store(result, STATE, slot(guest));
+        }
+    }
+
+    /// `guest` を、ホストのレジスタ `value` の値にする。
+    fn put(&mut self, guest: Reg, value: Reg) {
+        if home(guest) {
+            self.asm.copy(guest, value);
+        } else {
+            self.write(guest, value);
         }
     }
 
@@ -385,8 +437,21 @@ impl Builder {
             self.asm.patch(again, 0);
             return self.leave_at(0, Stub::LoopInterrupt);
         }
-        self.asm.set(ARGUMENT, pc);
-        self.jump_stub(Stub::Dispatch);
+        // 同じページの前方へは、確かめずに進める (`crate::block::MAX_INSNS`)
+        if pc < self.pc || pc >> 12 != self.pc >> 12 {
+            let interrupt = SCRATCH[0];
+            self.asm.read_interrupt(interrupt);
+            let jump = self.asm.jump_if_set(false, interrupt);
+            self.cold.push_back(Cold::Dispatch { jump, pc });
+        }
+        // 番号は、置くときに書き込む ([`super::stubs::number_link`])。機械語は、その後は変えない
+        let index = state::link_index(self.links.len() as u32);
+        let at = self.asm.link_number(ARGUMENT, index);
+        self.links.push(LinkRef { at, pc });
+        let target = SCRATCH[0];
+        self.asm
+            .indexed(AccessOp::Load, 3, target, (STATE, ARGUMENT), 3);
+        self.asm.jump_register(target);
     }
 
     /// `target` が、`insn` 番目より後ろの、このブロックの命令なら、その番号
@@ -426,24 +491,32 @@ impl Builder {
     fn finish(mut self) -> Translation {
         assert_eq!(self.starts.len(), self.insns);
         while let Some(cold) = self.cold.pop_front() {
+            let (Cold::Budget { jump, .. }
+            | Cold::SideExit { jump, .. }
+            | Cold::Dispatch { jump, .. }
+            | Cold::SecondWay { jump, .. }
+            | Cold::Misaligned { jump, .. }) = cold;
+            self.asm.patch_here(jump);
             match cold {
-                Cold::Budget { jump, start } => {
-                    self.asm.patch_here(jump);
-                    self.leave_at(start, Stub::Budget);
+                Cold::Budget { start, .. } => self.leave_at(start, Stub::Budget),
+                Cold::SideExit { insn, target, .. } => self.leave_side(insn, target),
+                Cold::Dispatch { pc, .. } => {
+                    self.asm.set(ARGUMENT, pc);
+                    self.jump_stub(Stub::Dispatch);
                 }
-                Cold::SideExit { jump, insn, target } => {
-                    self.asm.patch_here(jump);
-                    self.leave_side(insn, target);
-                }
+                Cold::SecondWay { check, site, .. } => self.second_way(check, site),
+                Cold::Misaligned { site, .. } => self.leave_at(site, Stub::Step),
             }
         }
+        // 実行ループは、位置の順に並んでいる物から探す。1 命令ごとに引く版では、課金の場所もここに入る
+        debug_assert!(self.sites.is_sorted_by_key(|site| site.at));
         Translation {
             code: self.asm.finish(),
             insns: self.insns,
             metered: self.metered,
             stubs: self.stubs,
             sites: self.sites,
-            links: Vec::new(),
+            links: self.links,
         }
     }
 }

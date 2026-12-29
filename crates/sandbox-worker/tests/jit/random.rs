@@ -380,6 +380,10 @@ pub struct MemoryWord {
     pub conditional: bool,
     /// DC ZVA。番地の下位 6 ビットを使わない
     pub zero: bool,
+    /// 書き戻すレジスタに読み込む。結果が決まっていないため、変換しない
+    pub overlaps: bool,
+    /// LD1 や ST4 など
+    pub structure: bool,
 }
 
 pub struct Index {
@@ -403,7 +407,7 @@ impl MemoryWord {
     }
 }
 
-/// 使うレジスタの分け方。どれも互いに重ならない
+/// 使うレジスタの分け方。`data` が `bases` と重なれば、番地と値が同じ物も作る
 pub struct Registers<'a> {
     pub bases: &'a [u32],
     pub indexes: &'a [u32],
@@ -412,7 +416,7 @@ pub struct Registers<'a> {
 
 /// 整数とベクトルの読み書きと、構造体の読み書き、排他アクセス、LSE のアトミックの、どれか。`near` なら即値を小さくする。
 ///
-/// 組の読み込みで 2 つが同じ物と、書き戻しと重なる物は、結果が決まっていないため作らない
+/// 組の読み込みで 2 つが同じ物は、結果が決まっていないため作らない
 pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> MemoryWord {
     let pick = |random: &mut Random, from: &[u32]| from[random.below(from.len() as u32) as usize];
     let base = pick(random, registers.bases);
@@ -436,6 +440,8 @@ pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> Me
         aligned: false,
         conditional: false,
         zero: false,
+        overlaps: false,
+        structure: false,
     };
     let v = u32::from(vector) << 26;
     // 符号付きの即値。`near` なら -8〜7
@@ -463,6 +469,9 @@ pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> Me
             result.offset = if mode == 1 { 0 } else { i64::from(imm) << size };
             result.bytes = 2 << size;
             result.store = store;
+            // 番地の 31 は SP で、値の XZR とは重ならない
+            let same = base != 31 && (rt == base || rt2 == base);
+            result.overlaps = !store && !vector && matches!(mode, 1 | 3) && same;
         }
         // LDAR、STLR
         6 | 7 => {
@@ -483,6 +492,7 @@ pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> Me
             result.word = word | base << 5;
             result.bytes = bytes;
             result.store = word >> 22 & 1 == 0;
+            result.structure = true;
         }
         8 => {
             // 31 は SP ではなく XZR になる
@@ -538,6 +548,8 @@ pub fn memory_word(random: &mut Random, registers: &Registers, near: bool) -> Me
                     let imm = signed(random, 9);
                     result.word |= 0x3800_0000 | (imm as u32 & 0x1ff) << 12 | mode << 10;
                     result.offset = if mode == 1 { 0 } else { imm.into() };
+                    let same = base != 31 && rt == base;
+                    result.overlaps = !result.store && !vector && mode != 0 && same;
                 }
             }
         }

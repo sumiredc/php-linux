@@ -338,6 +338,13 @@ pub fn aim_stub(code: &mut [u8], at: usize, offset: i64) -> bool {
     place.map(|place| *place = relative.to_le_bytes()).is_some()
 }
 
+/// `code` の `at` の、[`crate::block::LinkRef`] の 4 バイトを、連結の番号 `index` にする。範囲の外なら、何もせずに false を
+/// 返す
+pub fn number_link(code: &mut [u8], at: usize, index: u32) -> bool {
+    let place = code.get_mut(at..).and_then(|rest| rest.first_chunk_mut());
+    place.map(|place| *place = index.to_le_bytes()).is_some()
+}
+
 /// 機械語に入り、[`Stub::Exit`] で戻るまで動かす。命令数の残りを返す。
 ///
 /// 汎用レジスタを消すのは、Rust が残した値 (書き込み用の写しの番地など) を機械語に渡さないため。XMM は消さず、同じ値が

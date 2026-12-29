@@ -376,10 +376,6 @@ fn an_interrupt_stops_an_endless_loop() {
     });
 }
 
-/// 読み書き、アトミック、CRC32 も変換し、ブロックをつなぐホストか。どれもしなければ、それらが機械語で動いたことは確かめない。
-/// 結果は同じに比べる。
-const MEMORY_AND_LINKS: bool = cfg!(target_arch = "x86_64");
-
 const ROUNDS: u64 = if cfg!(debug_assertions) { 2000 } else { 20_000 };
 
 /// LDXR から STXR までの間に起こることを、全ての順に並べる。別々の `kw_run` でも、1 つの続いた列でも、どこで切っても、
@@ -494,7 +490,7 @@ fn exclusive_sequences(lab: &Lab) {
         });
     }
     println!("機械語の命令 {translated}");
-    assert!(!MEMORY_AND_LINKS || translated > 10_000);
+    assert!(translated > 10_000);
     lab.finish();
 }
 
@@ -527,10 +523,10 @@ fn an_exclusive_loop_runs_only_in_machine_code() {
             let seen = lab.run(jit, 0, 100_000);
             assert_eq!(seen.kind, KIND_SYSCALL);
             assert_eq!(lab.word(lab.page(DATA)), 1000);
-            assert!(!MEMORY_AND_LINKS || lab.stats().kwemu == before.kwemu);
+            assert!(lab.stats().kwemu == before.kwemu);
             vec![seen]
         });
-        assert!(!MEMORY_AND_LINKS || translated == 6001);
+        assert!(translated == 6001);
         lab.finish();
     });
 }
@@ -567,10 +563,11 @@ fn disabled_extensions_are_illegal() {
                 let runs = ENABLED.get() || index == 7;
                 let kind = lab.word(lab.cpu + EVENT_KIND) as u32;
                 assert_eq!(kind, if runs { KIND_SYSCALL } else { ILLEGAL }, "{word:#x}");
-                // 前の NOP と後の SVC は、どのホストでも変換する
-                let expected = match (runs, MEMORY_AND_LINKS) {
-                    (true, true) => 9,
-                    (true, false) => 6,
+                // 前の NOP と後の SVC は、いつも変換する。aarch64 では、浮動小数点をまだ変換しない (#64)
+                let float = index == 6 && cfg!(target_arch = "aarch64");
+                let expected = match (runs, float) {
+                    (true, false) => 9,
+                    (true, true) => 6,
                     (false, _) => 3,
                 };
                 assert_eq!(translated, expected, "{word:#x}");
@@ -882,10 +879,7 @@ fn every_translated_form_matches_kwemu() {
                 let words: Vec<_> = (0..1024)
                     .map(|index| {
                         if index % slot < count {
-                            let word = any_word(random);
-                            let crc = word & 0x7fe0_e000 == 0x1ac0_4000;
-                            // CRC32 は、まだ変換しないホストがある
-                            if crc && !MEMORY_AND_LINKS { NOP } else { word }
+                            any_word(random)
                         } else {
                             SVC
                         }
@@ -1119,6 +1113,9 @@ fn every_float_encoding_matches_kwemu() {
     });
 }
 
+/// LD1〜LD4 と ST1〜ST4 を変換するホストか。aarch64 では #64 で足す
+const TRANSLATES_STRUCTURES: bool = cfg!(target_arch = "x86_64");
+
 /// 構造体の読み書きの符号の、レジスタの欄を除く全て。違法な命令も、番地が使えないときの状態も一致する。
 #[test]
 fn every_structure_encoding_matches_kwemu() {
@@ -1161,7 +1158,7 @@ fn every_structure_encoding_matches_kwemu() {
         println!("{:?}、機械語だけ {native}", lab.stats());
         assert_eq!(lab.stats().refused, 0);
         // 正しい符号は、およそ 4 つに 1 つ。半分の番地は、必ず使える
-        assert!(!MEMORY_AND_LINKS || native > 1000);
+        assert!(!TRANSLATES_STRUCTURES || native > 1000);
         lab.finish();
     });
 }
@@ -1386,8 +1383,8 @@ fn compare_from(
     actual.0
 }
 
-/// 読み書きの全ての形を、番地と権限を変えて 1 つずつ動かす。終えた命令は、ページをまたぐ物とコードに書く物の他は、
-/// 機械語で動く。
+/// 読み書きの全ての形を、番地と権限を変えて 1 つずつ動かす。番地と値が同じレジスタの物も試す。終えた命令は、
+/// ページをまたぐ物、コードに書く物、書き戻すレジスタに読み込む物と、aarch64 での構造体の他は、機械語で動く。
 #[test]
 fn every_memory_form_matches_kwemu() {
     check(|lab| {
@@ -1401,6 +1398,7 @@ fn every_memory_form_matches_kwemu() {
         }
         let (mut native, mut faults, mut runs) = (0, 0, 0);
         let mut exclusives = [0; 2];
+        let mut overlaps = 0;
         for _ in 0..MEMORY_ROUNDS {
             // それぞれの読み書きの後に SVC を置く
             let words: Vec<_> = (0..CODE_PAGES * 512)
@@ -1408,9 +1406,9 @@ fn every_memory_form_matches_kwemu() {
                     // 31 は、番地では SP、データでは XZR。5 は、SP を使えない DC ZVA のため
                     let base = random.pointer();
                     let bases = if base == 31 { [31, 5] } else { [base; 2] };
-                    let data: Vec<u32> = (0..32)
-                        .filter(|reg| *reg == 31 || !bases.contains(reg))
-                        .collect();
+                    // 4 回に 1 回は、番地と同じ物を多くする
+                    let count = if random.below(4) == 0 { 4 } else { 32 };
+                    let data: Vec<u32> = (base..base + count).map(|reg| reg % 32).collect();
                     let registers = Registers {
                         bases: &bases,
                         indexes: &indexes(random, &bases),
@@ -1454,11 +1452,10 @@ fn every_memory_form_matches_kwemu() {
                 let crosses = first % 4096 + word.bytes > 4096;
                 let code = word.store && target < LOW + 8 * 4096;
                 let kwemu = after.kwemu - stats.kwemu;
-                assert!(
-                    !MEMORY_AND_LINKS || kwemu == 0 || crosses || code,
-                    "{}",
-                    name()
-                );
+                let untranslated = word.structure && !TRANSLATES_STRUCTURES;
+                let allowed = crosses || code || word.overlaps || untranslated;
+                assert!(kwemu == 0 || allowed, "{}", name());
+                overlaps += u64::from(word.overlaps && seen.kind == KIND_SYSCALL);
                 native += u64::from(kwemu == 0 && seen.kind == KIND_SYSCALL);
                 if word.conditional && seen.kind == KIND_SYSCALL {
                     exclusives[usize::from(monitor == (target, size))] += 1;
@@ -1474,7 +1471,8 @@ fn every_memory_form_matches_kwemu() {
         assert_eq!(lab.stats().refused, 0);
         assert!(faults > runs / 10);
         assert!(exclusives.iter().all(|count| *count > runs / 200));
-        assert!(!MEMORY_AND_LINKS || native > runs / 3);
+        assert!(native > runs / 3);
+        assert!(overlaps > 0);
         lab.finish();
     });
 }
@@ -1733,7 +1731,7 @@ fn links_follow_every_change() {
                                 let ran = seen.kind == KIND_SYSCALL && seen.regs[0] == value;
                                 assert!(ran || seen.kind == KIND_FAULT, "{names:?}: {seen:x?}");
                             }
-                            if jit && MEMORY_AND_LINKS && seen.kind == KIND_SYSCALL && round == 2 {
+                            if jit && seen.kind == KIND_SYSCALL && round == 2 {
                                 // 別のページまで、1 度入るだけで進む
                                 assert_eq!(after.entered - before.entered, 1, "{names:?}");
                                 assert_eq!(after.kwemu, before.kwemu);
@@ -1756,9 +1754,9 @@ fn links_follow_every_change() {
                 }
                 all
             });
-            assert!(!MEMORY_AND_LINKS || entered.get() >= 2, "{names:?}");
+            assert!(entered.get() >= 2, "{names:?}");
         }
-        assert!(!MEMORY_AND_LINKS || lab.stats().linked > 500);
+        assert!(lab.stats().linked > 500);
         lab.finish();
     });
 }
@@ -1931,7 +1929,7 @@ fn single_steps_follow_the_current_code() {
         lab.put(lab.regs(0) + 8 * 4, LOW + 8 * 4096 + 1);
         run(LOW);
         let written = lab.word(lab.page(CODE + 2)) as u32 >> 5 & 0xffff;
-        assert!(!MEMORY_AND_LINKS || written == 5);
+        assert!(written == 5);
         assert_eq!(run(TARGET).regs[0], u64::from(written));
         lab.finish();
     });
@@ -2027,7 +2025,7 @@ fn every_store_replaces_translated_code() {
                     });
                 }
             }
-            assert!(!MEMORY_AND_LINKS || lab.stats().linked > 40);
+            assert!(lab.stats().linked > 40);
             lab.finish();
         });
         assert_eq!(exit, Exit::Halt(Halt::Halt));
@@ -2108,7 +2106,7 @@ fn stores_from_unreadable_pages_replace_translated_code() {
                 all
             });
         }
-        assert!(!MEMORY_AND_LINKS || lab.stats().linked > 0);
+        assert!(lab.stats().linked > 0);
         lab.finish();
     });
 }
@@ -2263,7 +2261,19 @@ fn sequences_of_accesses_match_kwemu() {
                                 let rd = registers.data[random.below(8) as usize];
                                 integer_word(random, if rd == 31 { registers.data[9] } else { rd })
                             }
-                            _ => memory_word(random, &registers, true).word,
+                            _ => {
+                                // 番地と値が同じ物も混ぜる。31 は番地では SP になる
+                                let base = registers.bases[random.below(8) as usize];
+                                let other = registers.bases[usize::from(registers.bases[0] == 31)];
+                                let bases = if base == 31 { [31, other] } else { [base; 2] };
+                                let data = [registers.data, &[base]].concat();
+                                let registers = Registers {
+                                    bases: &bases,
+                                    data: &data,
+                                    ..registers
+                                };
+                                memory_word(random, &registers, true).word
+                            }
                         })
                         .chain([SVC])
                         .collect();
@@ -2287,7 +2297,7 @@ fn sequences_of_accesses_match_kwemu() {
         }
         println!("機械語の命令 {native}、{:?}", lab.stats());
         assert_eq!(lab.stats().refused, 0);
-        assert!(!MEMORY_AND_LINKS || native > MEMORY_ROUNDS * 256 * 8);
+        assert!(native > MEMORY_ROUNDS * 256 * 8);
         lab.finish();
     });
 }

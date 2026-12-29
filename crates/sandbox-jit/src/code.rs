@@ -65,12 +65,6 @@ fn pad(code: &mut Vec<u8>) {
     code.extend((code.len()..end).map(|at| FILLER[at % FILLER.len()]));
 }
 
-/// `at` に 4 バイトを書く。範囲の外なら、何もせずに false を返す
-fn put(code: &mut [u8], at: usize, value: u32) -> bool {
-    let place = code.get_mut(at..).and_then(|rest| rest.first_chunk_mut());
-    place.map(|place| *place = value.to_le_bytes()).is_some()
-}
-
 pub struct CodeArea {
     writable: Mapping,
     executable: Mapping,
@@ -198,7 +192,8 @@ impl CodeArea {
         }
         let mut numbered = translation.clone();
         for (slot, link) in (self.links_used..).zip(links) {
-            if !put(&mut numbered.code, link.at, state::link_index(slot as u32)) {
+            let index = state::link_index(slot as u32);
+            if !host::number_link(&mut numbered.code, link.at, index) {
                 return refused(link.at, Reason::LinkRef);
             }
         }
@@ -530,7 +525,7 @@ mod tests {
             code: vec![0xcc; len],
             links: (0..links)
                 .map(|link| LinkRef {
-                    at: 4 * link,
+                    at: 2 * link, // 番号を書けるだけの所が、後ろにある
                     pc: link as u64,
                 })
                 .collect(),
@@ -632,10 +627,13 @@ mod tests {
         }
     }
 
-    /// 1 命令を課金し、`pc` へ進むブロック。連結はまだない (#63)
+    /// 1 命令を課金し、`pc` へ連結で進むブロック
     #[cfg(target_arch = "aarch64")]
     fn linked(pc: u64) -> Translation {
-        host::jump_to(pc)
+        let offset = pc.wrapping_sub(PC) as i64;
+        let link = false;
+        let insn = crate::insn::Insn::Branch { link, offset };
+        crate::host::translate::translate(PC, &[insn], false)
     }
 
     /// 1 命令を課金し、`pc` へ連結で進むブロック
@@ -683,7 +681,7 @@ mod tests {
         }
     }
 
-    /// 検証器を通って置いたブロックが、書いた pc へ進む。x86_64 では、連結の表を通る。
+    /// 検証器を通って置いたブロックが、連結の表を通って、書いた pc へ進む。
     #[test]
     fn a_verified_block_runs() {
         let mut area = CodeArea::new().unwrap();
@@ -692,9 +690,8 @@ mod tests {
         for (number, pc) in [PC + 8, PC + 16].into_iter().enumerate() {
             let block = linked(pc);
             let placed = area.place(PC, &block, false).unwrap();
-            let links = block.links.len() as u32;
-            let first = number as u32 * links;
-            assert_eq!(placed.links, first..first + links);
+            let first = number as u32;
+            assert_eq!(placed.links, first..first + 1);
             // SAFETY: 確かめたブロックで、割り込みのワードは読める
             let left = unsafe { area.run(placed.code, 10) };
             let state = area.state();
@@ -710,7 +707,6 @@ mod tests {
 
     /// 外すのは、控えてある別のページへの連結だけ。控えきれなければ、全てを調べる。
     #[test]
-    #[cfg(target_arch = "x86_64")]
     fn far_links_are_undone() {
         for overflow in [false, true] {
             let mut area = CodeArea::new().unwrap();
@@ -767,9 +763,9 @@ mod tests {
         // 書き込む場所の嘘。範囲の外でも panic しない
         let good = linked(PC + 8);
         let end = good.code.len();
-        let link = good.links.first();
+        let LinkRef { at: link, pc } = good.links[0];
         for at in (0..end + 8).chain([usize::MAX - 4, usize::MAX - 3, usize::MAX]) {
-            if link.is_some_and(|link| at != link.at) {
+            if at != link {
                 let reason = refused(&|t| t.links[0].at = at);
                 assert!(at < end - 3 || reason == Reason::LinkRef, "{at}");
             }
@@ -778,15 +774,13 @@ mod tests {
             }
         }
         // 2 つが重なり、後の番号が前の番号を壊す
-        if let Some(LinkRef { at, pc }) = link.copied() {
-            for distance in 0..4 {
-                refused(&|t| {
-                    t.links.push(LinkRef {
-                        at: at + distance,
-                        pc,
-                    });
+        for distance in 0..8 {
+            refused(&|t| {
+                t.links.push(LinkRef {
+                    at: link + distance,
+                    pc,
                 });
-            }
+            });
         }
         assert_eq!(refused(&|t| t.metered = true), Reason::Shape);
         assert_eq!(refused(&|t| t.insns = 2), Reason::Charge);
@@ -806,8 +800,7 @@ mod tests {
         let mut area = CodeArea::new().unwrap();
         let block = linked(PC + 8);
         let fill: [fn(&mut CodeArea); 2] = [|area| area.fill(ALIGN), |area| area.skip_links(LINKS)];
-        let kinds = if block.links.is_empty() { 1 } else { 2 };
-        for fill in &fill[..kinds] {
+        for fill in fill {
             fill(&mut area);
             let placed = area.place(PC, &block, false);
             assert_eq!(placed, Err(Unplaced::Full));
