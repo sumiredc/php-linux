@@ -3,12 +3,15 @@
 //! 呼び出し元 (PHP) のプロセスの中で動くため、次を守る。
 //!
 //! - プロセス全体で共有する状態を持たない。シグナルの設定も変えない
-//! - panic を外に出さない。公開関数の処理は、全て [`guard`] の中で行う
+//! - panic を外に出さない。公開関数の処理は、全て [`guard`] の中で行う。panic の内容と場所は、Rust の標準の
+//!   処理が、呼び出し元の stderr に書く。原因を調べる手掛かりが他にないため、止めない
 //! - 開く fd には全て close-on-exec を付ける
 //!
 //! `include/` のヘッダーは、このファイルから `cargo run -p sandbox-headers` で生成する。`///` のコメントも
 //! ヘッダーに入る。
 
+#[cfg(test)]
+mod fault;
 mod images;
 mod request;
 mod result;
@@ -17,7 +20,7 @@ mod worker;
 
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::{ptr, slice};
+use std::{mem, ptr, slice};
 
 use result::{Outcome, Status};
 use session::Session;
@@ -47,6 +50,8 @@ pub struct sandbox_result {
 
 impl sandbox_result {
     fn into_raw(outcome: Outcome) -> *mut Self {
+        #[cfg(test)]
+        fault::point("into_raw");
         let mut result = Self {
             meta: outcome.meta(),
             stdout: outcome.stdout,
@@ -58,24 +63,50 @@ impl sandbox_result {
         }
         Box::into_raw(Box::new(result))
     }
+
+    /// panic の代わりの結果。`into_raw` が panic した後にも使うため、決まった物を写すだけにする。
+    fn internal_error() -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            meta: INTERNAL_ERROR.to_bytes_with_nul().to_vec(),
+            stdout: vec![0],
+            stderr: vec![0],
+        }))
+    }
 }
+
+const INTERNAL_ERROR: &CStr = cr#"{"status":"engine_error","exit_code":null,"signal":null,"duration_ms":0,"session_alive":false,"error":{"code":"engine_error","message":".so の内部エラー (panic)"}}"#;
+
+/// 空のバイト列と、終端の NUL
+const EMPTY: &[u8] = &[0];
 
 /// panic を `None` にする。
 fn guard<T>(f: impl FnOnce() -> T) -> Option<T> {
-    catch_unwind(AssertUnwindSafe(f)).ok()
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            // panic の中身の破棄も panic しうる。その中身は、もう破棄しない
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                mem::forget(payload);
+            }
+            None
+        }
+    }
 }
 
-/// 結果を返す処理を動かす。panic は `engine_error` にする。
-fn guard_result(f: impl FnOnce() -> Outcome) -> *mut sandbox_result {
-    guard(|| sandbox_result::into_raw(f()))
-        .unwrap_or_else(|| sandbox_result::into_raw(internal_error()))
+/// 結果を返す公開関数の本体。panic は `engine_error` にする。
+fn guard_result(f: impl FnOnce() -> *mut sandbox_result) -> *mut sandbox_result {
+    guard(f).unwrap_or_else(sandbox_result::internal_error)
 }
 
-/// VM を使う処理を動かす。途中で panic したら、VM との同期が分からないため破棄する。
-fn guard_session(session: &mut Session, f: impl FnOnce(&mut Session) -> Outcome) -> Outcome {
-    guard(|| f(session)).unwrap_or_else(|| {
+/// セッションを使う処理を動かす。途中で panic したら、VM との同期が分からないため破棄する。結果を作るときも
+/// 含める。`session_alive` が `false` の結果を返すのに、VM を残さないため。
+fn guard_session(
+    session: &mut Session,
+    f: impl FnOnce(&mut Session) -> Outcome,
+) -> *mut sandbox_result {
+    guard(|| sandbox_result::into_raw(f(session))).unwrap_or_else(|| {
         session.abandon("前の呼び出しで、.so の内部エラーが起きた");
-        internal_error()
+        sandbox_result::internal_error()
     })
 }
 
@@ -92,21 +123,21 @@ unsafe fn call<T>(
     guard_result(|| {
         // SAFETY: 呼び出し側が保証する
         let Some(sandbox_session(session)) = (unsafe { session.as_mut() }) else {
-            return invalid("session が NULL");
+            return sandbox_result::into_raw(invalid("session が NULL"));
         };
-        match input() {
-            Ok(input) => guard_session(session, |session| f(session, input)),
-            Err(outcome) => outcome.alive(session.is_alive()),
-        }
+        guard_session(session, |session| {
+            #[cfg(test)]
+            fault::point("call");
+            match input() {
+                Ok(input) => f(session, input),
+                Err(outcome) => outcome.alive(session.is_alive()),
+            }
+        })
     })
 }
 
 fn invalid(message: impl Into<String>) -> Outcome {
     Outcome::failure(Status::InvalidRequest, message)
-}
-
-fn internal_error() -> Outcome {
-    Outcome::failure(Status::EngineError, ".so の内部エラー (panic)")
 }
 
 /// 呼び出し元のバイト列。長さが 0 なら、`data` は NULL でもよい。
@@ -155,7 +186,7 @@ pub extern "C" fn sandbox_abi_version() -> u32 {
 /// | `io_timeout_ms` | 整数 | 5000 | `sandbox_write_file` と `sandbox_read_file` 1 回の期限。1 から 86400000 |
 /// | `session_timeout_ms` | 整数 | 600000 | セッション全体の期限。この関数の始まりから数える。1 から 86400000 |
 /// | `idle_timeout_ms` | 整数 | 120000 | 最後の呼び出しの完了から、次の呼び出しまでの期限。1 から 86400000 |
-/// | `jit` | 真偽値 | false | ゲストの計算に JIT を使う。まだ変換する命令がなく、速さは変わらない |
+/// | `jit` | 真偽値 | false | ゲストの計算に JIT を使う。長い計算は数倍から十数倍速くなるが、この関数は遅くなり、メモリも多く使う。検証の途中のため、既定では使わない |
 ///
 /// 未知のフィールドと範囲外の値は、無視せずに `invalid_request` にする。同じ名前のフィールドが複数あれば、
 /// 最後の物を使う。
@@ -208,21 +239,25 @@ pub unsafe extern "C" fn sandbox_open(
 ) -> *mut sandbox_result {
     guard_result(|| {
         if out.is_null() {
-            return invalid("out が NULL");
+            return sandbox_result::into_raw(invalid("out が NULL"));
         }
         // SAFETY: 呼び出し側が保証する
         unsafe { out.write(ptr::null_mut()) };
+        #[cfg(test)]
+        fault::point("open");
         // SAFETY: 同上
         let config = unsafe { bytes(config_json, config_len, "config_json") }
             .and_then(|json| request::open(json).map_err(invalid));
         match config.and_then(|config| Session::open(&config)) {
             Ok((session, outcome)) => {
-                let session = Box::into_raw(Box::new(sandbox_session(session)));
+                let session = Box::new(sandbox_session(session));
+                // ここで panic したら、session を破棄し、*out は NULL のままにする
+                let result = sandbox_result::into_raw(outcome);
                 // SAFETY: 同上
-                unsafe { out.write(session) };
-                outcome
+                unsafe { out.write(Box::into_raw(session)) };
+                result
             }
-            Err(outcome) => outcome,
+            Err(outcome) => sandbox_result::into_raw(outcome),
         }
     })
 }
@@ -378,11 +413,16 @@ pub unsafe extern "C" fn sandbox_read_file(
 pub unsafe extern "C" fn sandbox_close(session: *mut sandbox_session) {
     if !session.is_null() {
         // SAFETY: sandbox_open が作った物で、二重には閉じないことを呼び出し側が保証する
-        guard(|| drop(unsafe { Box::from_raw(session) }));
+        let session = unsafe { Box::from_raw(session) };
+        guard(move || {
+            #[cfg(test)]
+            fault::point("close");
+            drop(session);
+        });
     }
 }
 
-/// `field` が指すバイト列を返す。`result` が NULL なら、空にする。
+/// `field` が指すバイト列を返す。`result` が NULL か、途中で panic したら、空にする。
 ///
 /// # Safety
 ///
@@ -392,13 +432,19 @@ unsafe fn field(
     len: *mut usize,
     field: fn(&sandbox_result) -> &[u8],
 ) -> *const c_char {
-    // SAFETY: 呼び出し側が保証する
-    let bytes = unsafe { result.as_ref() }.map_or(&[0][..], field);
+    let (data, size) = guard(|| {
+        #[cfg(test)]
+        fault::point("field");
+        // SAFETY: 呼び出し側が保証する
+        let bytes = unsafe { result.as_ref() }.map_or(EMPTY, field);
+        (bytes.as_ptr(), bytes.len() - 1) // 終端の NUL を除く
+    })
+    .unwrap_or((EMPTY.as_ptr(), 0));
     if !len.is_null() {
         // SAFETY: 同上
-        unsafe { len.write(bytes.len() - 1) }; // 終端の NUL を除く
+        unsafe { len.write(size) };
     }
-    bytes.as_ptr().cast()
+    data.cast()
 }
 
 /// 結果のメタデータ。UTF-8 の JSON で、長さを `*len` に書く。
@@ -467,42 +513,18 @@ pub unsafe extern "C" fn sandbox_result_stderr(
 pub unsafe extern "C" fn sandbox_result_free(result: *mut sandbox_result) {
     if !result.is_null() {
         // SAFETY: into_raw が作った物で、二重には解放しないことを呼び出し側が保証する
-        guard(|| drop(unsafe { Box::from_raw(result) }));
+        let result = unsafe { Box::from_raw(result) };
+        guard(move || {
+            #[cfg(test)]
+            fault::point("free");
+            drop(result);
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn text(result: *mut sandbox_result) -> String {
-        let mut len = 0;
-        // SAFETY: result は有効で、読み終えてから 1 度だけ解放する
-        unsafe {
-            let data = sandbox_result_meta(result, &mut len);
-            let meta = slice::from_raw_parts(data.cast(), len).to_vec();
-            sandbox_result_free(result);
-            String::from_utf8(meta).unwrap()
-        }
-    }
-
-    #[test]
-    fn a_panic_becomes_an_engine_error() {
-        let meta = text(guard_result(|| panic!("テスト")));
-        assert!(meta.contains(r#""status":"engine_error""#), "{meta}");
-        assert!(meta.contains(r#""session_alive":false"#), "{meta}");
-    }
-
-    #[test]
-    fn a_panic_during_exec_closes_the_session() {
-        let mut session = Session::closed("前の理由");
-        let outcome = guard_session(&mut session, |_| panic!("テスト"));
-        assert!(text(sandbox_result::into_raw(outcome)).contains(r#""status":"engine_error""#));
-        let request = request::exec(br#"{"command": ["a"]}"#).unwrap();
-        let meta = text(sandbox_result::into_raw(session.exec(request, b"")));
-        assert!(meta.contains(r#""status":"session_closed""#), "{meta}");
-        assert!(meta.contains("内部エラー"), "{meta}");
-    }
 
     #[test]
     fn null_arguments_are_harmless() {
