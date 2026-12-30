@@ -1,0 +1,4 @@
+# sanitizer とカバレッジの計測に nightly が要る
+[toolchain]
+channel = "nightly-2026-12-20"
+profile = "minimal"

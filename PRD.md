@@ -632,6 +632,7 @@ php/tests/          PHPUnit
 images/
   fetch.sh          基本イメージの版と SHA-256、取得
   build-python.sh   基本イメージに Python を足した erofs イメージの作成
+fuzz/               ファジングの対象。製品とは別の workspace で、配布しない。PR ごとの CI では、壊れていないかだけを見る
 bench/              Python 入りのイメージの確認と、速度の測定。手元か手動の workflow で動かし、PR ごとの CI には入れない
 ```
 

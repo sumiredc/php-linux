@@ -54,27 +54,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - id: key
-        run: |
-          key=$(kernel/build.sh key)
-          echo "prefix=kernel-${{ runner.arch }}-$key-" | tee -a "$GITHUB_OUTPUT"
-      # キャッシュは上書きできないため、末尾に実行番号を付けて保存し、前方一致で最新の物を使う
-      - id: cache
-        if: github.event_name != 'workflow_dispatch'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: kernel
+        uses: ./.github/actions/kernel
         with:
-          path: kernel/out
-          key: ${{ steps.key.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ${{ steps.key.outputs.prefix }}
-      - run: kernel/build.sh # キャッシュがあれば何もしない
+          rebuild: ${{ github.event_name == 'workflow_dispatch' }}
       - run: rustup toolchain install # 版は rust-toolchain.toml に従う
       - run: ci/kernel.sh
       # PR からは参照だけにする
-      - if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-matched-key == ''
+      - if: github.ref == 'refs/heads/main' && steps.kernel.outputs.built == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: kernel/out
-          key: ${{ steps.key.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ steps.kernel.outputs.cache-key }}
 
   rust:
     needs: changes
