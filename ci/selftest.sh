@@ -58,6 +58,7 @@ check 'ワーカーが使う crate' '["kernel","rust"]' "$(areas_for crates/sand
 check 'JIT の crate' '["kernel","rust"]' "$(areas_for crates/sandbox-jit/src/lib.rs)"
 check '.so の crate' '["kernel","rust"]' "$(areas_for crates/sandbox-ffi/src/lib.rs)"
 check 'ワーカーに関係しない crate ならカーネルは対象外' '["rust"]' "$(areas_for crates/a/src/lib.rs)"
+check 'ファジングの対象' '["rust"]' "$(areas_for fuzz/src/bin/a.rs)"
 check 'PHP だけ' '["kernel","php"]' "$(areas_for php/src/Config.php)"
 check 'composer.lock' '["kernel","php"]' "$(areas_for composer.lock)"
 check 'PHP の検査の設定' '["php"]' "$(areas_for phpstan.neon)"

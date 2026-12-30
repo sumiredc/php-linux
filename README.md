@@ -98,7 +98,7 @@ echo Sandbox::run(['id'])->stdout;
 次の場合は 2 が動かないことがあり、1 が働かなければ 4 まで残る。`close()` を必ず呼び、`idleTimeoutMs` を短くする。
 
 - **1 つの PHP のプロセスが、続けてリクエストやジョブを処理する環境** (Octane、Swoole、RoadRunner、キューのワーカー)。リクエストごとには動かない。
-- **FrankenPHP の worker モード**。`frankenphp_handle_request()` が戻っても動かず、ワーカーのスクリプトが終わるとき (致命的エラーと `exit()` を含む) にまとめて動く。リクエストの処理の中だけで使う変数に入れた `Session` は、処理が終わると閉じる。static 変数などに入れた物は残る。`max_execution_time` を実時間で数えるため、`exec()` の途中で過ぎやすい。そのとき VM は閉じるが、受け取る前の出力のメモリ (最大で `outputLimitBytes` ほど) は、FrankenPHP が終わるまで残る。`timeoutMs` を `max_execution_time` より短くする。FrankenPHP 1.14.3 (PHP 8.3.38) で確認した。worker モードでなければ、リクエストごとに動く。
+- **FrankenPHP の worker モード**。`frankenphp_handle_request()` が戻っても動かず、ワーカーのスクリプトが終わるとき (致命的エラーと `exit()` を含む) にまとめて動く。リクエストの処理の中だけで使う変数に入れた `Session` は、処理が終わると閉じる。static 変数などに入れた物は残る。FrankenPHP 1.14.3 (PHP 8.3.38) で確認した。worker モードでなければ、リクエストごとに動く。
 - **shutdown 関数かデストラクターが、致命的エラー、例外、`exit()` で終わったとき**。PHP が、残りの shutdown 関数やデストラクターを呼ばずに終わることがある。リクエストが正常に終わった後でも起きる。
 - **終わらない再帰による `memory_limit` の超過**。古い PHP (8.3.14 で確認) は、shutdown 関数を呼ぶメモリも使い切る。
 
@@ -154,10 +154,20 @@ ffi.preload=/srv/php-linux/php_linux_sandbox.ffi.h  ; install.sh で置いたヘ
 
 | 設定 | VM を待つ時間 | 過ぎたとき |
 | --- | --- | --- |
-| `max_execution_time` | 数えない (CPU 時間だけを数えるため) | 致命的エラー |
+| `max_execution_time` | 数えない。呼び出しの間は止める (下記) | 致命的エラー |
 | `request_terminate_timeout` | 数える (実時間) | FPM がプロセスを止める。VM も終わるが、例外は受け取れない |
 
 `request_terminate_timeout` は、1 リクエストの `bootTimeoutMs`、`timeoutMs`、`ioTimeoutMs` の合計に数秒を足した値より長くする。Web サーバーの期限 (nginx の `fastcgi_read_timeout` など) も同じ。利用者が接続を切っても、実行中のコマンドは終わるか期限が来るまで続く。
+
+`max_execution_time` は、VM を呼ぶ間だけ `set_time_limit(0)` で止め、終わったら元の値に戻す。
+
+- **戻すたびに、始めから数え直す。** 上限が 30 秒なら、最後の呼び出しから 30 秒になる。全体の時間は `request_terminate_timeout` や、呼び出しごとの `timeoutMs` で制限する。
+- **止められない環境がある。** `disable_functions` に `set_time_limit` か `ini_get` があるときと、プール設定の `php_admin_value[max_execution_time]` で固定したとき。そのまま呼ぶため、途中で過ぎることがある。過ぎると、VM は閉じるが、受け取る前の出力のメモリ (最大で `outputLimitBytes` ほど) はプロセスが終わるまで残る。PHP 8.5 以上では、PHP のプロセスごと SIGSEGV で落ちる。
+  - PHP 8.5 以上で止められないときは、`php.ini` に `fatal_error_backtraces=0` を書く。落ちずに、普通の致命的エラーになる。
+  - NTS (多くの PHP-FPM) は CPU 時間だけを数えるため、VM を待つ時間は入らず、過ぎることは少ない。
+  - ZTS (FrankenPHP など) は実時間で数えるため、過ぎやすい。止められるようにするか、`max_execution_time` を、1 リクエストの呼び出しの期限の合計より長くする。
+  - PHP の作りは `php -i | grep 'Thread Safety'` で分かる (`enabled` なら ZTS)。公式の Docker イメージは、PHP 8.6 では `8.6-cli` と `8.6-fpm` も ZTS で、NTS は `8.6-nts`。
+- **出力を受け取る途中で `memory_limit` を超えると、戻らない。** 残りの shutdown 関数には制限がかからないため、FPM では `request_terminate_timeout` を設定する。
 
 ### ライブラリの場所
 
@@ -180,6 +190,8 @@ ci/php-docker.sh --vm    # PHP から VM を動かすテストだけを動かす
 bench/run.sh             # Python 入りのイメージで、速度を JIT なし、JIT あり、ネイティブで比べる (PR ごとの CI では動かさない)
 bench/run.sh kw-run      # 実行時間のうち、JIT が速くできる部分の割合を測る
 gh workflow run bench.yml   # 上の 2 つを、GitHub の aarch64 のランナーで動かす
+ci/fuzz.sh request_frames 60   # ファジングを 60 秒動かす。対象は ci/fuzz.sh list、結果は ci/fuzz.sh status
+gh workflow run heavy.yml   # 時間のかかる検査を GitHub で動かす。週 1 回、自動でも動く
 
 cargo run -p sandbox-headers   # .so の C ABI を変えたときに、crates/sandbox-ffi/include/ のヘッダーを作り直す
 
@@ -187,7 +199,7 @@ ci/php-docker.sh vendor/bin/pint php   # PHP の整形
 ci/php-docker.sh composer update       # PHP の開発用パッケージの更新
 ```
 
-カーネルのビルドの詳細は [kernel/README.md](kernel/README.md)、イメージは [images/README.md](images/README.md) を参照。
+カーネルのビルドの詳細は [kernel/README.md](kernel/README.md)、イメージは [images/README.md](images/README.md)、ファジングは [fuzz/README.md](fuzz/README.md) を参照。
 
 Rust の版は `rust-toolchain.toml` で固定している。PHP は対応する最も低い版 (8.3) で検査する。
 
