@@ -224,17 +224,19 @@ fn structures_stay_within_the_checked_bytes() {
     };
     assert_eq!(insn.shape, Shape::Whole { q: true });
     let at = load.find(0, encode(&Insn::Structure(insn)));
-    load.refused("読む照合で書く", Reason::GuestAccess, |e| {
-        e.put(
-            at - 1,
-            decoded(&[0x4e08_0c20])[0], // dup v0.2d, x1
-        );
-        e.put(
-            at,
-            Insn::Structure(Structure {
-                load: false,
-                ..insn
-            }),
-        );
-    });
+    let mut store = load.clone();
+    store.put(
+        at - 1,
+        decoded(&[0x4e08_0c20])[0], // dup v0.2d, x1
+    );
+    store.put(
+        at,
+        Insn::Structure(Structure {
+            load: false,
+            ..insn
+        }),
+    );
+    // V レジスタの番地を読む語を `dup` で消したため、後の `str` も同じ理由で断られる。位置も比べる
+    let refusal = store.check().unwrap_err();
+    assert_eq!((refusal.at, refusal.reason), (4 * at, Reason::GuestAccess));
 }

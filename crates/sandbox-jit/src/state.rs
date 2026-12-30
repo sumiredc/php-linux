@@ -85,7 +85,7 @@ pub struct State {
     pub counter: u64,
     /// ゲストの FPCR
     pub fp_control: u64,
-    /// ゲストの FPSR。機械語で起きた分は MXCSR にあり、出た後に実行ループが足す
+    /// ゲストの FPSR。機械語で起きた分は MXCSR (aarch64 では FPSR) にあり、出た後に実行ループが足す
     pub fp_status: u64,
     /// 機械語が動く間の MXCSR ([`crate::x86::stubs::enter`])。下位 4 バイトだけを使う
     pub mxcsr: u64,
