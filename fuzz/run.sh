@@ -90,7 +90,7 @@ while [[ ! $stopped ]]; do
   cpu=$(tail -n 1 /tmp/cpu | awk '{ print int($1 + $2) }')
   executed=$(sed -nE 's/^stat::number_of_executed_units: *([0-9]+)$/\1/p' "$log")
   coverage=$(grep -aoE ' cov: [0-9]+' "$log" | tail -n 1 | grep -oE '[0-9]+' || true)
-# slow-unit- は、遅かっただけの入力で、失敗ではない
+  # slow-unit- は、遅かっただけの入力で、失敗ではない
   input=$(sed -nE 's,^.*Test unit written to .*/((crash|leak|oom|timeout)-[^/]+)$,\1,p' "$log" | tail -n 1)
 
   # 対象が途中で _exit(0) すると終了コードは 0 になるため、libFuzzer が最後まで動いたことも確かめる。
