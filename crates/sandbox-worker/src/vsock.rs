@@ -112,6 +112,9 @@ impl VsockStream {
     /// 接続できたかを調べる。まだなら `WouldBlock` を返す。
     ///
     /// 呼ばなくてもよい。接続できるまで、読み書きも `WouldBlock` を返す。
+    ///
+    /// 接続の完了を待つ間だけ使う。書き込みと同じ待ちの印を使うため、書き込みが `WouldBlock` を返した後に呼ぶと、
+    /// その書き込みを待つ印も消える。
     pub fn finish_connect(&self) -> io::Result<()> {
         self.update(Connection::finish_connect)
     }
