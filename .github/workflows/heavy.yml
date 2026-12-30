@@ -8,7 +8,7 @@ on:
       job:
         description: 動かす検査
         type: choice
-        options: [all, fuzz, php, endurance]
+        options: [all, fuzz, php, frankenphp, endurance]
         default: all
   # 60 日間リポジトリに動きがないと、GitHub が止める
   schedule:
@@ -68,9 +68,9 @@ jobs:
           path: fuzz/out/${{ matrix.target }}/crashes/
           if-no-files-found: ignore
 
-  # php と endurance で使う lib/ を 1 度だけ作る
+  # php と frankenphp のジョブで使う lib/ を 1 度だけ作る
   php-lib:
-    if: github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'php' || inputs.job == 'endurance'
+    if: github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'php' || inputs.job == 'frankenphp' || inputs.job == 'endurance'
     strategy:
       fail-fast: false
       matrix:
@@ -96,7 +96,7 @@ jobs:
   php:
     needs: php-lib
     # 片方の CPU のビルドが失敗しても、もう片方は動かす。失敗した方は、下の復元で失敗する
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'php') }}
+    if: ${{ !cancelled() && needs.php-lib.result != 'skipped' && (github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'php') }}
     strategy:
       fail-fast: false
       matrix:
@@ -119,6 +119,30 @@ jobs:
           key: php-lib-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}
           fail-on-cache-miss: true
       - run: ci/php-docker.sh --php "$VERSION"
+
+  frankenphp:
+    needs: php-lib
+    # !cancelled() は、php と同じ理由
+    if: ${{ !cancelled() && needs.php-lib.result != 'skipped' && (github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'frankenphp') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['8.3', '8.6']
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: lib
+          key: php-lib-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - run: ci/php-docker.sh --frankenphp "$VERSION"
 
   # 1 つの PHP プロセスで VM を使い続ける (php/tests/Endurance/README.md)。1 万回は手元で動かす
   endurance:
