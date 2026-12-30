@@ -86,6 +86,7 @@ jobs:
       - run: images/fetch.sh
       - run: ci/ffi.sh build
       # 公開リポジトリの artifact は誰でも取得でき、バイナリの配布になるため (PRD §2.4)、キャッシュで渡す。
+      # キャッシュを読めるのは、このリポジトリの workflow (fork からの PR を含む) だけ
       # 失敗したジョブだけを再実行しても見つかるように、キーに実行の回数は入れない
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

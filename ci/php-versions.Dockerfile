@@ -12,12 +12,14 @@ FROM php:8.6-nts@sha256:81ac9db135b8c8772ca54b4251176aa5faf94ae212c24a5b9accf928
 FROM php:8.6-fpm@sha256:cc26e15a96c62e9851b836c8f4ebf275092f6c0ae7205b0b768dbb281396b7e7 AS php8.6-zts
 
 FROM php${VERSION}
-# mbstring は、8.6 の公式イメージにはない
+# mbstring は、8.6 の公式イメージにはない。
+# php.ini-production は非推奨の警告を隠すため、テストが起動する PHP と FPM でも見えるように戻す
 RUN apt-get update \
   && apt-get install -y --no-install-recommends libcap2-bin libffi-dev libonig-dev unzip \
   && rm -rf /var/lib/apt/lists/* \
   && docker-php-ext-install -j2 ffi pcntl $(php -m | grep -qx mbstring || echo mbstring) \
-  && cp "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
+  && cp "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini" \
+  && echo 'error_reporting = E_ALL' >"$PHP_INI_DIR/conf.d/zz-tests.ini"
 # ここから下は ci/php-vm.Dockerfile と同じ
 RUN if [ -e /usr/local/sbin/php-fpm ]; then chmod u+s /usr/local/sbin/php-fpm; fi
 RUN cp /usr/bin/perl /usr/local/bin/perl-ptrace \
