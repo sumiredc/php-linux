@@ -807,6 +807,11 @@ impl<'a> Verifier<'a> {
         if old.exhausted != new.exhausted {
             return refuse(from, Reason::BudgetExit);
         }
+        // 課金の直後に、他の道からは入れない。合流で忘れると、足りるかを確かめずに進める
+        let charged = [old.fact, new.fact].map(|fact| matches!(fact, Fact::Charged(_)));
+        if old.fact != new.fact && charged.contains(&true) {
+            return refuse(from, Reason::BudgetTest);
+        }
         let mut merge = Merge {
             pairs: Vec::new(),
             versions: &mut self.versions,

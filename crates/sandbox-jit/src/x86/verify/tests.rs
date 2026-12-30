@@ -676,6 +676,29 @@ fn holes_of_the_model_in_charging() {
     };
     let forever = program(vec![Item::Label(0), charge.clone(), Item::Jump(0)]);
     refused("課金の後に JS がない", &forever, Reason::BudgetTest);
+    // 届かない所からの分岐が、課金の直後に合流する
+    let joined = program(vec![
+        Item::Label(0),
+        charge.clone(),
+        Item::Label(1),
+        Item::Jump(2),
+        Item::Inst(Inst::Breakpoint),
+        Item::Inst(Inst::Test {
+            width: W64,
+            a: Rbx,
+            b: Rbx,
+        }),
+        Item::JumpIf(Cond::Equal, 1),
+        Item::Label(2),
+        Item::Inst(Inst::Load {
+            size: Size::B8,
+            extend: Extend::Zero,
+            dst: ARGUMENT,
+            mem: slot(0),
+        }),
+        Item::Stub(Stub::Dispatch),
+    ]);
+    refused("課金の直後の合流", &joined, Reason::BudgetTest);
     let back = program(vec![
         Item::Label(0),
         charge,
