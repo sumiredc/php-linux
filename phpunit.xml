@@ -9,10 +9,15 @@
         <testsuite name="unit">
             <directory>php/tests</directory>
             <exclude>php/tests/Vm</exclude>
+            <exclude>php/tests/FrankenPhp</exclude>
         </testsuite>
         <!-- 本物の VM を動かす。ci/php-vm.sh で動かす -->
         <testsuite name="vm">
             <directory>php/tests/Vm</directory>
+        </testsuite>
+        <!-- 本物の FrankenPHP から VM を動かす。ci/frankenphp.sh で動かす -->
+        <testsuite name="frankenphp">
+            <directory>php/tests/FrankenPhp</directory>
         </testsuite>
     </testsuites>
 </phpunit>
