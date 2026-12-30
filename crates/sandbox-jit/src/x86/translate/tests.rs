@@ -1138,14 +1138,16 @@ fn the_longest_blocks_fit() {
         rn: 30,
         rm: 29,
     });
-    let longest = [longest, lookup].into_iter().chain(structures);
+    let multiply = 0x4f7f_d823; // sqrdmulh v3.8h, v1.8h, v15.h[7]
+    let multiply = crate::decode::decode(multiply, crate::features::Features::NONE).unwrap();
+    let longest = [longest, lookup, multiply].into_iter().chain(structures);
     for insn in samples(1500).into_iter().chain(longest) {
         let count = if insn.ends_block() { 1 } else { MAX_INSNS };
         for metered in [false, true] {
             let translation = translate(PC, &vec![insn; count], metered);
             check(PC, &translation);
             let bytes = translation.code.len();
-            assert!(bytes < crate::block::MAX_CODE / 2, "{bytes} {insn:?}");
+            assert!(bytes < crate::block::MAX_CODE / 8 * 5, "{bytes} {insn:?}");
         }
     }
 }

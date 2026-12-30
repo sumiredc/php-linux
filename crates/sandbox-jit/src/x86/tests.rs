@@ -1576,6 +1576,28 @@ fn damaged_instructions_are_refused_or_exact() {
     assert!(survived > 10_000, "{survived}");
 }
 
+/// 似た番号の命令を取り違えない。乱数では、3 バイトの opcode にほとんど当たらない。
+#[test]
+fn every_opcode_is_refused_or_exact() {
+    let mut count = 0;
+    for start in [
+        &[0x0f][..],
+        &[0x66, 0x0f],
+        &[0xf2, 0x0f],
+        &[0xf3, 0x0f],
+        &[0x66, 0x0f, 0x38],
+        &[0x66, 0x0f, 0x3a],
+    ] {
+        for opcode in 0..=u8::MAX {
+            for modrm in 0..=u8::MAX {
+                let code = [start, &[opcode, modrm], &[0; 8]].concat();
+                count += usize::from(accepted(&code));
+            }
+        }
+    }
+    assert!(count > 500, "{count}");
+}
+
 #[test]
 fn random_bytes_are_refused_or_exact() {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
