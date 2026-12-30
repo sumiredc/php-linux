@@ -4,7 +4,7 @@ PHP から FFI で使う、Linux サンドボックスのエンジン。開発�
 
 ## 使い方
 
-Linux 5.4 以上 (x86_64 / aarch64、glibc 2.34 以上)、PHP 8.3 以上と ffi 拡張が要る。
+Linux 5.4 以上 (x86_64 / aarch64、glibc 2.34 以上)、PHP 8.3 以上 (NTS / ZTS) と ffi 拡張が要る。8.3〜8.6 でテストしている。
 
 ```sh
 kernel/build.sh && images/fetch.sh && cargo build --release
@@ -187,6 +187,7 @@ kernel/build.sh          # カーネルを取得し、静的ライブラリに�
 images/fetch.sh          # 基本イメージを取得する。ワーカーのテストで使う
 ci/local.sh kernel       # カーネル CI と同じ検査 (ワーカーと、PHP から VM を動かすテストを含む) を Docker の中で動かす
 ci/php-docker.sh --vm    # PHP から VM を動かすテストだけを動かす。先に ci/local.sh kernel で lib/ を作っておく
+ci/php-docker.sh --php 8.6-zts   # PHP の版 (8.3〜8.6) と nts / zts を選んで動かす。lib/ は上と同じ
 bench/run.sh             # Python 入りのイメージで、速度を JIT なし、JIT あり、ネイティブで比べる (PR ごとの CI では動かさない)
 bench/run.sh kw-run      # 実行時間のうち、JIT が速くできる部分の割合を測る
 gh workflow run bench.yml   # 上の 2 つを、GitHub の aarch64 のランナーで動かす
@@ -202,7 +203,7 @@ ci/php-docker.sh composer update       # PHP の開発用パッケージの更�
 
 カーネルのビルドの詳細は [kernel/README.md](kernel/README.md)、イメージは [images/README.md](images/README.md)、ファジングは [fuzz/README.md](fuzz/README.md)、連続実行の検査は [php/tests/Endurance/README.md](php/tests/Endurance/README.md) を参照。
 
-Rust の版は `rust-toolchain.toml` で固定している。PHP は対応する最も低い版 (8.3) で検査する。
+Rust の版は `rust-toolchain.toml` で固定している。PR ごとの CI では、PHP は対応する最も低い版 (8.3) で検査する。8.3〜8.6 の NTS と ZTS、8.5 (NTS) と 8.6 (ZTS) の PHP-FPM は、`heavy.yml` の `php` で検査する。版とイメージは `ci/php-versions.Dockerfile` に置く。
 
 `.so` とワーカーは Linux 5.4 以上で動く。`images/fetch.sh` と `cargo build --release` の後に `./install.sh <ディレクトリ>` を実行すると、`.so`、ワーカー、基本イメージ、イメージの設定、`.so` の絶対パスを埋め込んだ FFI 用ヘッダーを置く。PHP の FFI の制約により、置く場所のパスには、空白と `"` を除く、表示できる ASCII だけを使える。
 

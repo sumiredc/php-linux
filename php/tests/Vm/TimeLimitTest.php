@@ -7,6 +7,7 @@ namespace PhpLinux\Tests\Vm;
 use PhpLinux\Tests\ChildPhp;
 use PhpLinux\Tests\Fpm;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Group;
 
 /**
  * `.so` の呼び出し中に、`max_execution_time` が過ぎないこと。
@@ -127,7 +128,38 @@ final class TimeLimitTest extends VmTestCase
      * @param array<string, string> $admin
      */
     #[DataProvider('fixedLimits')]
+    #[Group('fpm')]
     public function testFpmPoolCanFixTheLimit(array $admin): void
+    {
+        self::assertSame('no 40 ok 40', self::fpm(['max_execution_time' => '40'], $admin, <<<'PHP'
+            echo function_exists('set_time_limit') && set_time_limit(50) ? 'yes ' : 'no ', ini_get('max_execution_time'), ' ';
+            echo trim(PhpLinux\Sandbox::run(['echo', 'ok'], timeoutMs: 60_000)->stdout), ' ', ini_get('max_execution_time');
+            PHP));
+    }
+
+    /**
+     * README の「止められない環境」の避け方。実時間で数える ZTS では過ぎるが、PHP ごと落ちずに VM も閉じる。
+     */
+    #[Group('fpm')]
+    public function testFixedLimitExpiresAsAnOrdinaryFatalError(): void
+    {
+        $response = self::fpm(['fatal_error_backtraces' => '0'], ['max_execution_time' => '2'], <<<'PHP'
+            echo PhpLinux\Sandbox::open()->exec(['sh', '-c', 'sleep 4; echo ok'], timeoutMs: 60_000)->stdout;
+            PHP);
+        if (PHP_ZTS) {
+            self::assertStringContainsString('Maximum execution time of 2 seconds exceeded', $response);
+        } else {
+            self::assertSame("ok\n", $response);
+        }
+    }
+
+    /**
+     * プロセスが 1 つの FPM で動かし、ワーカーが残らないことを確かめる。
+     *
+     * @param array<string, string> $ini
+     * @param array<string, string> $admin
+     */
+    private static function fpm(array $ini, array $admin, string $code): string
     {
         $dir = sys_get_temp_dir() . '/php-linux-limit-' . bin2hex(random_bytes(8));
         mkdir($dir);
@@ -137,15 +169,14 @@ final class TimeLimitTest extends VmTestCase
             'ffi.preload' => "{$root}/lib/php_linux_sandbox.ffi.h",
             'opcache.preload' => "{$root}/php/preload.php",
             'opcache.preload_user' => 'www-data',
-            'max_execution_time' => '40',
             'display_errors' => '1',
+            ...$ini,
         ], 1, $admin);
         try {
-            self::assertSame('no 40 ok 40', $fpm->response($fpm->send(<<<'PHP'
-                echo function_exists('set_time_limit') && set_time_limit(50) ? 'yes ' : 'no ', ini_get('max_execution_time'), ' ';
-                echo trim(PhpLinux\Sandbox::run(['echo', 'ok'], timeoutMs: 60_000)->stdout), ' ', ini_get('max_execution_time');
-                PHP)));
+            $response = $fpm->response($fpm->send($code));
             self::assertSame([], $fpm->workers());
+
+            return $response;
         } finally {
             $fpm->stop(); // $dir も消す
         }
