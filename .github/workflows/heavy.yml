@@ -8,7 +8,7 @@ on:
       job:
         description: 動かす検査
         type: choice
-        options: [all, fuzz, php, frankenphp, endurance]
+        options: [all, fuzz, php, frankenphp, endurance, memory]
         default: all
   # 60 日間リポジトリに動きがないと、GitHub が止める
   schedule:
@@ -174,3 +174,15 @@ jobs:
           name: endurance-${{ runner.arch }}
           path: php/tests/Endurance/out/
           if-no-files-found: ignore
+
+  # .so のメモリ検査 (ci/memory/README.md)
+  memory:
+    if: github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/kernel
+      - run: ci/memory.sh

@@ -1,0 +1,9 @@
+--- a/crates/sandbox-ffi/src/lib.rs
++++ b/crates/sandbox-ffi/src/lib.rs
+@@ -520,5 +520,5 @@
+             #[cfg(test)]
+             fault::point("free");
+-            drop(result);
++            std::mem::forget(result);
+         });
+     }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PhpLinux\Tests\Vm;
 
+use PhpLinux\Config;
 use PhpLinux\Exception\FileException;
 use PhpLinux\Exception\InvalidArgumentException;
 use PhpLinux\Exception\SessionClosedException;
@@ -31,7 +32,8 @@ final class FileTest extends VmTestCase
 
     public function testFailuresKeepTheSession(): void
     {
-        $session = Sandbox::open();
+        // 100 MiB を送るため、Valgrind の下では既定の期限を超えることがある
+        $session = Sandbox::open(new Config(ioTimeoutMs: 60_000));
         $session->writeFile('/work/f', '12345');
         foreach ([
             'not_found' => fn() => $session->readFile('/work/missing'),
