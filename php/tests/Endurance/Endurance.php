@@ -22,6 +22,7 @@ final class Endurance
         try {
             $target = new Target(str_starts_with($case, 'fpm'));
             self::repeat($target, $case, $count, $log);
+            $log->assertSourcesUnchanged();
             $failure = '';
         } catch (\Throwable $e) {
             $failure = $e->getMessage();
@@ -42,7 +43,7 @@ final class Endurance
         $fds = $target->request('probe');
         $threads = Memory::of($target->pid)->threads;
         $contents = Container::contents();
-        $usedKb = [];
+        $usedKb = $virtualKb = [];
         $started = hrtime(true);
         for ($i = 0; $i < $count; $i++) {
             $scenario = Scenario::at($i);
@@ -58,6 +59,7 @@ final class Endurance
             $probe = $target->request('probe');
             $memory = Memory::of($target->pid);
             $usedKb[] = $memory->usedKb();
+            $virtualKb[] = $memory->virtual;
             $log->add($i, $scenario, $ms, $memory, (int) array_sum((array) json_decode($probe, true)));
 
             // PHP のプロセスが入れ替わったときも、ここで分かる
@@ -74,19 +76,22 @@ final class Endurance
             }
             $done = $i + 1;
             if ($done % Scenario::CYCLE === 0 || $done === $count) {
-                $growth = Growth::of($usedKb, $count);
-                if ($growth !== null && $growth->maxKb > Growth::LIMIT_KB) {
-                    throw new \RuntimeException("{$where} までに、PHP のメモリが {$growth->maxKb} KiB 増えた (上限 " . Growth::LIMIT_KB . ' KiB)');
+                foreach (['メモリ' => $usedKb, 'アドレス空間 (VmSize)' => $virtualKb] as $name => $values) {
+                    $growth = Growth::of($values, $count);
+                    if ($growth !== null && $growth->maxKb > Growth::LIMIT_KB) {
+                        throw new \RuntimeException("{$where} までに、PHP の{$name}が {$growth->maxKb} KiB 増えた (上限 " . Growth::LIMIT_KB . ' KiB)');
+                    }
                 }
             }
             if ($done % 100 === 0 || $done === $count) {
                 printf(
-                    "%s: %d / %d 回、%d 秒、メモリ %d KiB\n",
+                    "%s: %d / %d 回、%d 秒、メモリ %d KiB、VmSize %d KiB\n",
                     $case,
                     $done,
                     $count,
                     intdiv(hrtime(true) - $started, 1_000_000_000),
                     $memory->usedKb(),
+                    $memory->virtual,
                 );
             }
         }

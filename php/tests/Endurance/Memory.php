@@ -14,6 +14,7 @@ final readonly class Memory
         public int $shmem,
         public int $file,
         public int $swap,
+        public int $virtual,
         public int $threads,
     ) {}
 
@@ -24,11 +25,11 @@ final readonly class Memory
             ? (int) $m[1]
             : throw new \RuntimeException("PHP のプロセス {$pid} が終わっている");
 
-        return new self($value('RssAnon'), $value('RssShmem'), $value('RssFile'), $value('VmSwap'), $value('Threads'));
+        return new self($value('RssAnon'), $value('RssShmem'), $value('RssFile'), $value('VmSwap'), $value('VmSize'), $value('Threads'));
     }
 
     /**
-     * 漏れの判定に使う量。理由は README.md にある。
+     * 漏れの判定に使う量。ファイルの写しの漏れはここに出ないため、`$virtual` と合わせて見る。理由は README.md にある。
      */
     public function usedKb(): int
     {

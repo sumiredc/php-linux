@@ -143,8 +143,8 @@ jobs:
       - run: ci/endurance.sh --lib 1000
       - if: always()
         run: ci/endurance.sh status | tee -a "$GITHUB_STEP_SUMMARY"
-      # 測った値だけで、バイナリは含まない
-      - if: failure()
+      # 測った値だけで、バイナリは含まない。時間切れは cancelled になる
+      - if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: endurance-${{ runner.arch }}

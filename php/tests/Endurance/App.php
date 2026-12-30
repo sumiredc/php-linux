@@ -6,6 +6,7 @@ namespace PhpLinux\Tests\Endurance;
 
 use PhpLinux\Config;
 use PhpLinux\Exception\CommandStartException;
+use PhpLinux\Exception\EngineException;
 use PhpLinux\Exception\FileException;
 use PhpLinux\Exception\InvalidArgumentException;
 use PhpLinux\Exception\OutputLimitException;
@@ -71,6 +72,7 @@ final class App
         if ($scenario === Scenario::OpenFails) {
             self::expect(InvalidArgumentException::class, static fn() => Sandbox::open(new Config(image: 'missing', jit: $jit)));
             self::expect(TimeoutException::class, static fn() => Sandbox::open(new Config(bootTimeoutMs: 1, jit: $jit)));
+            self::spawnFails($jit);
         }
         if ($scenario === Scenario::IdleTimeout) {
             self::idle($jit);
@@ -174,6 +176,39 @@ final class App
         self::expect(FileException::class, static fn() => $session->writeFile('/etc/passwd', 'a'));
         self::expect(InvalidArgumentException::class, static fn() => $session->exec([]));
         self::check($session->exec(['echo', 'ok'], timeoutMs: self::LONG_MS)->stdout === "ok\n", '失敗の後に使えない');
+    }
+
+    /**
+     * fd の上限を 1 つずつ上げながら開く。ワーカーの起動の、いくつかの段階で失敗する。
+     */
+    private static function spawnFails(bool $jit): void
+    {
+        class_exists(EngineException::class); // 上限を下げると、ファイルを読めない
+        $limits = posix_getrlimit() ?: throw new \RuntimeException('fd の上限が分からない');
+        for ($free = 0; is_link("/proc/self/fd/{$free}"); $free++);
+        $failures = '';
+        for ($limit = $free + 1; $limit < $free + 20; $limit++) {
+            $config = new Config(bootTimeoutMs: self::LONG_MS, jit: $jit);
+            posix_setrlimit(POSIX_RLIMIT_NOFILE, $limit, self::rlimit($limits['hard openfiles']));
+            try {
+                Sandbox::open($config)->close();
+                break;
+            } catch (EngineException $e) {
+                $failures .= $e->getMessage();
+            } finally {
+                posix_setrlimit(POSIX_RLIMIT_NOFILE, self::rlimit($limits['soft openfiles']), self::rlimit($limits['hard openfiles']));
+            }
+        }
+        // イメージの fd でも失敗するかは、PHP が開いている fd の番号による
+        self::check(
+            str_contains($failures, 'pidfd を使えない') && str_contains($failures, '通信路を作れない') && $limit < $free + 20,
+            "fd の上限での失敗が違う: {$failures}",
+        );
+    }
+
+    private static function rlimit(int|string $value): int
+    {
+        return $value === 'unlimited' ? POSIX_RLIMIT_INFINITY : (int) $value;
     }
 
     private static function idle(bool $jit): void

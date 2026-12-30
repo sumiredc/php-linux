@@ -14,6 +14,9 @@ final class Target
 {
     private const string SCRIPT = __DIR__ . '/serve.php';
 
+    /** `Fpm` と同じ */
+    private const int TIMEOUT_S = 120;
+
     public readonly int $pid;
     private readonly ?Fpm $fpm;
 
@@ -58,6 +61,14 @@ final class Target
             return $this->fpm->response($this->fpm->sendTo(self::SCRIPT, $request));
         }
         fwrite($this->pipes[0], "{$request}\n");
+        $read = [$this->pipes[1]];
+        $write = $except = null;
+        if (stream_select($read, $write, $except, self::TIMEOUT_S) !== 1) {
+            if ($this->cli !== null) {
+                proc_terminate($this->cli, 9); // stop() が、終わるのを待ち続けないように
+            }
+            throw new \RuntimeException('PHP のプロセスが ' . self::TIMEOUT_S . ' 秒たっても応答しない');
+        }
         $response = json_decode((string) fgets($this->pipes[1]));
 
         return is_string($response) ? $response : throw new \RuntimeException('PHP のプロセスが途中で終わった。理由は標準エラーにある');
