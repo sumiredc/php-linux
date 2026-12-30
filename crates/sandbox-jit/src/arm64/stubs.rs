@@ -9,13 +9,13 @@
 //! | --- | --- |
 //! | [`STATE`] (X25) | 基準 ([`crate::state::BASE`])。書かない |
 //! | [`BUDGET`] (X26) | 命令数の残り (符号付き)。入るときは 0 以上 |
-//! | [`registers::home`] のレジスタ | 同じ番号のゲストのレジスタ |
+//! | [`registers::home`] のレジスタ | ゲストのレジスタ |
 //! | NZCV | ゲストの NZCV |
 //! | [`SCRATCH`] (X16、X17、X24、X27) | 作業用。ブロックの始まりでは不定と見なす |
 //! | V0〜V7 | 1 命令の間だけの作業用。ブロックの始まりでは不定と見なす ([`super::registers::VECTORS`]) |
 //! | FPCR | ゲストの値。機械語は書かない |
 //! | FPSR | 入ってから起きた例外と飽和 |
-//! | X18、X28、X29、SP | 触らない (共通コードは、戻り番地だけを SP から読み書きする) |
+//! | X18、SP | 触らない (共通コードは、戻り番地だけを SP から読み書きする) |
 //!
 //! ホストのレジスタにあるゲストの値は、入るときに [`crate::state::State`] から読み、[`Stub::Exit`] で書く。どこで戻っても
 //! [`Stub::Exit`] を通るため、実行ループが見るときの `State` は、いつも正しい。
@@ -40,7 +40,7 @@
 use std::mem::offset_of;
 
 use super::asm::{Assembler, aimed, link_words, shifted};
-use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE};
+use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE, home};
 use super::*;
 use crate::block::{ExitReason, Stub, StubRef, Translation};
 use crate::insn::{
@@ -72,27 +72,28 @@ impl Common {
 }
 
 /// 組で読み書きする、[`registers::home`] のレジスタ
-const PAIRS: [(u8, u8); 11] = [
-    (0, 1),
-    (2, 3),
-    (4, 5),
-    (6, 7),
-    (8, 9),
-    (10, 11),
-    (12, 13),
-    (14, 15),
-    (19, 20),
-    (21, 22),
-    // 隣の欄は、ホストのレジスタに置かない X24 なので、1 つずつ読み書きする
-    (23, 30),
+const PAIRS: [(Reg, Reg); 12] = [
+    (Reg::X(0), Reg::X(1)),
+    (Reg::X(2), Reg::X(3)),
+    (Reg::X(4), Reg::X(5)),
+    (Reg::X(6), Reg::X(7)),
+    (Reg::X(8), Reg::X(9)),
+    (Reg::X(10), Reg::X(11)),
+    (Reg::X(12), Reg::X(13)),
+    (Reg::X(14), Reg::X(15)),
+    (Reg::X(19), Reg::X(20)),
+    (Reg::X(21), Reg::X(22)),
+    (Reg::X(29), Reg::X(30)),
+    // 欄が離れているので、1 つずつ読み書きする
+    (Reg::X(23), Reg::Sp),
 ];
 
 impl Assembler {
     /// ゲストのレジスタを、状態との間で全て移す。
     fn move_guest(&mut self, op: AccessOp) {
         for (first, second) in PAIRS {
-            let (first, second) = (Reg::X(first), Reg::X(second));
             let [at, next] = [first, second].map(|reg| state::register(reg).expect("XZR ではない"));
+            let [first, second] = [first, second].map(|reg| home(reg).expect("置く所がある"));
             if next == at + 8 {
                 let pair = DataRegisters::GeneralPair(first, second);
                 self.access(op, 3, pair, STATE, at);
@@ -348,8 +349,8 @@ pub fn number_link(code: &mut [u8], at: usize, index: u32) -> bool {
 ///
 /// 機械語が使う汎用レジスタを全て消すのは、Rust が残した値 (書き込み用の写しの番地など) を機械語に渡さないため。
 /// ゲストのレジスタは入口で読み込むが、CPU が分岐を予測して先にブロックを動かしても、Rust の値をゲストの値として
-/// 使わせない。X17 には、入口の番地だけが残り、入口が消す。X18 と X29 と V レジスタは消さないが、検証器は、X18 と X29
-/// を使う命令も、ブロックの中で書く前の V レジスタを読む命令も通さない。
+/// 使わせない。X17 には、入口の番地だけが残り、入口が消す。X18 と V レジスタは消さないが、検証器は、X18 を使う
+/// 命令も、ブロックの中で書く前の V レジスタを読む命令も通さない。
 ///
 /// # Safety
 ///
@@ -408,6 +409,7 @@ pub unsafe extern "C" fn enter(entry: u64, block: u64, base: u64, budget: i64) -
         "mov x24, xzr",
         "mov x27, xzr",
         "mov x28, xzr",
+        "mov x29, xzr",
         "blr x17",
         // X25 は、機械語が書かない
         "mrs x6, fpsr",

@@ -17,7 +17,7 @@
 //! - ホストにない拡張の命令は通さない。
 //! - 他のメモリは、[`crate::state`] の表で許した欄と、割り込みのワードだけを触る。
 //! - ホストの番地と残りは、ゲストのレジスタ、フラグ、分岐の条件に入らない。
-//! - X18、X25 (状態)、X28、X29、SP を書かず、X25 の他は読みもしない。残りは、課金と払い戻しだけで変わる。
+//! - X18、X25 (状態)、SP を書かず、X25 の他は読みもしない。残りは、課金と払い戻しだけで変わる。
 //! - 先頭で必ず課金し、足りなければ何もせずに戻る。どの繰り返しも先頭を通り、割り込みを確かめ、1 回につき 1 以上減る。
 //!   他のブロックへも、同じページの前方の他は、割り込みを確かめてから進む。
 //! - 無条件の分岐の直後は [`SPECULATION_BARRIER`] で、投機実行がそのまま先へ進んでも止まる。
@@ -38,7 +38,7 @@
 //!   メモリだけを指し、書けるページは読める。機械語が動く間は変えない
 //! - [`state::INTERRUPT_WORD`] は、読める 4 バイトを指す。[`state::VECTOR_REGISTERS`] は、ゲストの V0〜V31 だけの
 //!   512 バイトを指す。[`state::COUNTER`] に番地を入れない
-//! - ブロックに入るとき、[`STATE`] と [`BUDGET`] を置き、[`home`] のレジスタと NZCV にゲストの値を置く
+//! - ブロックに入るとき、[`STATE`] と [`BUDGET`] を置き、[`home`] と NZCV にゲストの値を置く
 //! - 入るときの残りは 0 以上。負の数から引くと、あふれて正になり、残りがあると見なされうる
 //!
 //! # 仕組み
@@ -63,7 +63,7 @@
 use std::mem::{offset_of, size_of};
 use std::ops::Range;
 
-use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE, home};
+use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE, holds_guest, home};
 use super::*;
 use crate::block::{ExitReason, MAX_CODE, MAX_INSNS, Stub, Translation};
 use crate::decode::decode;
@@ -287,7 +287,7 @@ impl Guest {
 /// ある語の直前の状態
 #[derive(Clone, Copy, Debug)]
 struct State {
-    /// X0〜X30。[`home`] のレジスタは、いつも [`Value::Guest`]
+    /// X0〜X30。[`holds_guest`] のレジスタは、いつも [`Value::Guest`]
     registers: [Value; 31],
     /// 全体を書いた、ホストの V レジスタ
     vectors: vector::Written,
@@ -306,7 +306,7 @@ struct State {
 /// `reg` の欄。触ってはならないレジスタなら Err
 fn place_of(reg: Reg) -> Checked<usize> {
     match reg {
-        Reg::X(number) if home(reg) || SCRATCH.contains(&reg) => Ok(number.into()),
+        Reg::X(number) if holds_guest(reg) || SCRATCH.contains(&reg) => Ok(number.into()),
         _ => Err(Reason::ReservedRegister),
     }
 }
@@ -539,7 +539,7 @@ impl<'a> Verifier<'a> {
     fn entry(&mut self) -> State {
         let mut registers = [Value::Unknown; 31];
         for (number, value) in registers.iter_mut().enumerate() {
-            if home(Reg::X(number as u8)) {
+            if holds_guest(Reg::X(number as u8)) {
                 *value = Value::Guest(self.fresh());
             }
         }
@@ -976,7 +976,7 @@ impl<'a> Verifier<'a> {
             || is(state::FP_CONTROL)
             || is(state::FP_STATUS)
             || is(state::SECOND_HITS)
-            || slots.any(|reg| !home(reg) && state::register(reg).is_some_and(is));
+            || slots.any(|reg| home(reg).is_none() && state::register(reg).is_some_and(is));
         if !load {
             return if guest {
                 state.guest(rt).map(|_| ())

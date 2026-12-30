@@ -186,9 +186,8 @@ fn guest_registers_go_in_and_out() {
         let tpidr = state::THREAD_POINTER;
         block.asm.store(SCRATCH[2], STATE, tpidr);
         if change {
-            for number in 0..31 {
-                let reg = Reg::X(number);
-                if registers::home(reg) {
+            for reg in (0..31).map(Reg::X).chain([Reg::Sp]) {
+                if let Some(reg) = registers::home(reg) {
                     block.asm.add_sub(false, reg, reg, one);
                 }
             }
@@ -204,7 +203,8 @@ fn guest_registers_go_in_and_out() {
         assert_eq!(state.thread_pointer, 0x9000_0000);
         assert_eq!(state.flags, if change { 0 } else { 0x9000_0000 });
         for (index, value) in state.registers.iter().enumerate() {
-            let changed = change && index < 31 && registers::home(Reg::X(index as u8));
+            let reg = [Reg::X(index as u8), Reg::Sp][index / 31];
+            let changed = change && registers::home(reg).is_some();
             assert_eq!(*value, guest(index) + u64::from(changed), "X{index}");
         }
     }
@@ -226,7 +226,7 @@ fn the_callers_values_do_not_reach_a_block() {
             "stp x27, x28, [sp, #80]",
             "mov x4, #0x5ec2",
             "mov x16, x4", "mov x17, x4", "mov x24, x4", "mov x25, x4",
-            "mov x26, x4", "mov x27, x4", "mov x28, x4",
+            "mov x26, x4", "mov x27, x4", "mov x28, x4", "mov x29, x4",
             "bl {enter}",
             "ldp x27, x28, [sp, #80]",
             "ldp x25, x26, [sp, #64]",
@@ -242,7 +242,7 @@ fn the_callers_values_do_not_reach_a_block() {
     let mut machine = Machine::new();
     let mut block = Block::default();
     // X16 はブロックの番地。X25 と X26 は決まった値
-    let seen = [16, 17, 24, 25, 26, 27, 28];
+    let seen = [16, 17, 24, 25, 26, 27];
     for (index, reg) in seen.into_iter().enumerate() {
         block.asm.store(Reg::X(reg), STATE, 128 + 8 * index as i32);
     }
@@ -259,7 +259,7 @@ fn the_callers_values_do_not_reach_a_block() {
     // 欄は reserved の中
     let start = (state::BASE + 128 - offset_of!(State, reserved)) / 8;
     let state = machine.area.state();
-    let expected = [code, 0, 0, base, BUDGET_GIVEN as u64, 0, 0];
+    let expected = [code, 0, 0, base, BUDGET_GIVEN as u64, 0];
     assert_eq!(state.reserved[start..start + seen.len()], expected);
     state.reserved.fill(0);
 }
@@ -268,8 +268,8 @@ fn the_callers_values_do_not_reach_a_block() {
 #[test]
 fn registers_are_cleared_right_before_the_call() {
     // SAFETY: enter は、これより長い
-    let code = unsafe { std::slice::from_raw_parts((enter as *const u32).add(20), 25) };
-    let cleared = (0..16).chain(19..25).chain(27..29);
+    let code = unsafe { std::slice::from_raw_parts((enter as *const u32).add(20), 26) };
+    let cleared = (0..16).chain(19..25).chain(27..30);
     // MOV Xn, XZR と BLR X17
     let expected: Vec<_> = cleared
         .map(|n| 0xaa1f_03e0 | n)
@@ -325,7 +325,9 @@ fn the_callers_registers_are_preserved() {
     }
     let mut machine = Machine::new();
     let mut block = Block::default();
-    let used = (0..31).map(Reg::X).filter(|reg| registers::home(*reg));
+    let used = (0..31)
+        .map(Reg::X)
+        .filter(|reg| registers::holds_guest(*reg));
     for reg in used.chain(SCRATCH) {
         block.asm.set(reg, 0xdead_beef_dead_beef);
     }

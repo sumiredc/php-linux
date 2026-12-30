@@ -262,7 +262,7 @@ impl Builder {
             let value = self.held(VALUE, reg);
             return self.asm.indexed(op, size, value, (PAGE, OFFSET), 0);
         }
-        let result = if stays(reg) { reg } else { VALUE };
+        let result = placed(reg).unwrap_or(VALUE);
         self.asm.indexed(op, size, result, (PAGE, OFFSET), 0);
         self.write(reg, result);
     }
@@ -276,13 +276,13 @@ impl Builder {
         }
         // 2 つとも同じレジスタへ読む LDP は、ホストでは結果が決まらない (排他の組だけがここに来る)
         if first == second {
-            let result = if stays(second) { second } else { VALUE };
+            let result = placed(second).unwrap_or(VALUE);
             let data = DataRegisters::General(result);
             self.asm.access(op, size, data, PAGE, 1 << size);
             return self.write(second, result);
         }
-        let [first_result, second_result] = [(first, VALUE), (second, OFFSET)]
-            .map(|(reg, scratch)| if stays(reg) { reg } else { scratch });
+        let [first_result, second_result] =
+            [(first, VALUE), (second, OFFSET)].map(|(reg, scratch)| placed(reg).unwrap_or(scratch));
         let pair = DataRegisters::GeneralPair(first_result, second_result);
         self.asm.access(op, size, pair, PAGE, 0);
         self.write(first, first_result);

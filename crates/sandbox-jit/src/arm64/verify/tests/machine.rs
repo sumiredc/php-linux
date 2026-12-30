@@ -122,8 +122,8 @@ impl Run<'_> {
         match reg {
             Reg::X(26) => machine.left = value.0 as i64,
             Reg::Zr => {}
-            Reg::X(number) if home(reg) || SCRATCH.contains(&reg) => {
-                if home(reg) && value.1 != Mark::Guest && !self.speculative {
+            Reg::X(number) if holds_guest(reg) || SCRATCH.contains(&reg) => {
+                if holds_guest(reg) && value.1 != Mark::Guest && !self.speculative {
                     return Err(format!("{reg:?} にホストの値"));
                 }
                 machine.registers[usize::from(number)] = value;
@@ -677,7 +677,7 @@ fn guest_slot(offset: i64) -> Option<usize> {
         } else {
             Reg::X(*index as u8)
         };
-        !home(reg) && state::register(reg).is_some_and(is)
+        home(reg).is_none() && state::register(reg).is_some_and(is)
     })
 }
 
@@ -699,7 +699,7 @@ fn judge(translation: &Translation, inputs: usize, rng: &mut Rng) -> bool {
         };
         let registers = std::array::from_fn(|at| {
             // 作業用のレジスタには、前のブロックのホストの番地が残っている
-            if home(Reg::X(at as u8)) {
+            if holds_guest(Reg::X(at as u8)) {
                 (input.registers[at], Mark::Guest)
             } else {
                 (0x5e00_0000_0000 + at as u64, Mark::Host)

@@ -238,7 +238,7 @@ fn changes_of_the_model_are_refused() {
         Reason::ReservedRegister,
         { add_sub(false, X0, STATE, 1) },
     );
-    for reg in [18, 28, 29].map(Reg::X).into_iter().chain([STATE]) {
+    for reg in [Reg::X(18), STATE] {
         refused(
             "使わないレジスタに書く",
             Reason::ReservedRegister,
@@ -730,11 +730,11 @@ fn host_values_stay_out_of_the_guest() {
         rt,
         register: SystemRegister::Flags,
     };
-    let sp = state::register(Reg::Sp).unwrap();
+    let slot = state::register(Reg::X(18)).unwrap();
 
     accepted(
         "状態のレジスタを読み書きする",
-        &[load(first, sp), store(first, sp)],
+        &[load(first, slot), store(first, slot)],
     );
     accepted(
         "TPIDR",
@@ -756,7 +756,7 @@ fn host_values_stay_out_of_the_guest() {
         for (place, insn) in [
             ("レジスタへ", copy(X0, first)),
             ("計算へ", add_sub(false, X0, first, 1)),
-            ("状態へ", store(first, sp)),
+            ("状態へ", store(first, slot)),
             ("TPIDR へ", store(first, state::THREAD_POINTER)),
             ("フラグへ", flags(first)),
             (
@@ -852,12 +852,12 @@ fn host_values_stay_out_of_the_guest() {
     refused(
         "残りを保存する",
         Reason::ReservedRegister,
-        &[store(BUDGET, sp)],
+        &[store(BUDGET, slot)],
     );
     refused(
         "状態の番地を保存する",
         Reason::ReservedRegister,
-        &[store(STATE, sp)],
+        &[store(STATE, slot)],
     );
 
     // 合流では、両方の経路で成り立つことだけが残る
@@ -1024,7 +1024,7 @@ fn every_register_field_is_checked() {
         assert_eq!(check(homes), Ok(()), "{:?}", form(homes));
         let compares = matches!(form(homes), Data::CompareIf { .. });
         for field in usize::from(compares)..count {
-            let mut wrong = [18, 25, 26, 28, 29].map(Reg::X).to_vec();
+            let mut wrong = [18, 25, 26].map(Reg::X).to_vec();
             if field > 0 || keeps_rd {
                 wrong.push(first);
             }
@@ -1124,7 +1124,7 @@ fn only_the_listed_fields_are_accessed() {
     for offset in -256..=255 {
         let slot = (offset + 256) / 8;
         let aligned = offset % 8 == 0;
-        let homed = matches!(slot, 0..=15 | 19..=23 | 30);
+        let homed = matches!(slot, 0..=15 | 19..=23 | 29..=31);
         let others = [
             state::THREAD_POINTER,
             state::MONITOR_ADDRESS,
@@ -1150,7 +1150,7 @@ fn only_the_listed_fields_are_accessed() {
             refused("一部だけ", access(AccessOp::Load, size, X3, STATE, offset));
         }
     }
-    let sp = state::register(Reg::Sp).unwrap();
+    let slot = state::register(Reg::X(18)).unwrap();
     for op in [AccessOp::Load, AccessOp::Store] {
         for size in 0..4 {
             base.refused(
@@ -1164,7 +1164,7 @@ fn only_the_listed_fields_are_accessed() {
         let pair = DataRegisters::GeneralPair(X3, X1);
         let address = AddressMode::Offset {
             base: STATE,
-            offset: (sp - 8).into(),
+            offset: (slot - 8).into(),
         };
         refused(
             "組",
@@ -1325,7 +1325,7 @@ fn assert_forbidden_registers_are_unused(translation: &Translation) {
         let compares = word & 0x1fe0_0000 == 0x1a40_0000;
         let loads = word >> 22 & 0x3ff == 0b11_1110_0001;
         if is_data && !compares || loads {
-            assert!(![18, 25, 28, 29].contains(&written), "{word:#x}");
+            assert!(![18, 25].contains(&written), "{word:#x}");
         }
     }
 }

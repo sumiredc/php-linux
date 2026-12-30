@@ -1,12 +1,12 @@
 //! ホストのレジスタの割り当て。変換器、共通コード、検証器がここだけを見る。
 //!
-//! 割り当ては go-linux の `internal/translate/state.go` と同じ (`LICENSE-go-linux`)。
+//! 割り当ては go-linux の `internal/translate/state.go` を元にする (`LICENSE-go-linux`)。手本が Go のために空ける X28 と
+//! X29 は、よく使うゲストの SP と X29 に使う。
 //!
 //! ゲストのレジスタの多くは、同じ番号のホストのレジスタに置く ([`home`])。他は [`crate::state::State`] に置き、
 //! 使う命令ごとに作業用のレジスタを通す。ゲストの NZCV は、ホストの NZCV に置く。
 //!
-//! X18、X28、X29、SP は、機械語では読み書きしない。X18 は OS のために空けてある環境があり、X29 と SP は Rust のフレームを
-//! 指す。
+//! X18 と SP は、機械語では読み書きしない。X18 は OS のために空けてある環境があり、SP は Rust のフレームを指す。
 
 use crate::insn::Reg;
 
@@ -28,9 +28,21 @@ pub const REASON: Reg = SCRATCH[0];
 /// 共通コードに渡す pc か番地 ([`crate::block::Stub`])
 pub const ARGUMENT: Reg = SCRATCH[1];
 
-/// ゲストのレジスタ `guest` を置く、同じ番号のホストのレジスタがあるか。
+/// ゲストの SP を置くホストのレジスタ。他の [`home`] は、同じ番号になる
+const STACK: Reg = Reg::X(28);
+
+/// ゲストのレジスタ `guest` を置くホストのレジスタ。なければ None で、状態の欄に置く。
 ///
 /// 機械語が動く間は、ホストのレジスタにある方だけが正しい。状態の欄には、共通コードが戻るときに書く。
-pub const fn home(guest: Reg) -> bool {
-    matches!(guest, Reg::X(0..=15 | 19..=23 | 30))
+pub const fn home(guest: Reg) -> Option<Reg> {
+    match guest {
+        Reg::X(0..=15 | 19..=23 | 29..=30) => Some(guest),
+        Reg::Sp => Some(STACK),
+        _ => None,
+    }
+}
+
+/// ホストのレジスタ `host` が、いつもゲストの値を持つか ([`home`] の逆)
+pub const fn holds_guest(host: Reg) -> bool {
+    matches!(host, Reg::X(0..=15 | 19..=23 | 28..=30))
 }

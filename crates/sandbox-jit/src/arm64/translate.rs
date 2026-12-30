@@ -327,8 +327,8 @@ impl Builder {
 
     /// `guest` の値を持つホストのレジスタ。状態にあれば、`scratch` に読む
     fn held(&mut self, scratch: Reg, guest: Reg) -> Reg {
-        if stays(guest) {
-            return guest;
+        if let Some(host) = placed(guest) {
+            return host;
         }
         self.asm.load(scratch, STATE, slot(guest));
         scratch
@@ -336,20 +336,20 @@ impl Builder {
 
     /// `guest` に書く値を作るホストのレジスタ。作った後に [`Builder::write`] を呼ぶ
     fn result(&self, guest: Reg) -> Reg {
-        if stays(guest) { guest } else { SCRATCH[0] }
+        placed(guest).unwrap_or(SCRATCH[0])
     }
 
     fn write(&mut self, guest: Reg, result: Reg) {
         // 番号が同じでも、作業用のレジスタはゲストの X16 などではない
-        if !stays(guest) {
+        if placed(guest).is_none() {
             self.asm.store(result, STATE, slot(guest));
         }
     }
 
     /// `guest` を、ホストのレジスタ `value` の値にする。
     fn put(&mut self, guest: Reg, value: Reg) {
-        if home(guest) {
-            self.asm.copy(guest, value);
+        if let Some(host) = home(guest) {
+            self.asm.copy(host, value);
         } else {
             self.write(guest, value);
         }
@@ -365,8 +365,8 @@ impl Builder {
         // 読むレジスタは、書き込み先と重なることがある。ホストの命令も、書く前に全て読む
         let mut loaded: [Option<(Reg, Reg)>; 3] = [None; 3];
         let mut read = |asm: &mut Assembler, guest: Reg| {
-            if stays(guest) {
-                return guest;
+            if let Some(host) = placed(guest) {
+                return host;
             }
             for (place, scratch) in loaded.iter_mut().zip(SCRATCH) {
                 match *place {
@@ -509,9 +509,12 @@ impl Builder {
     }
 }
 
-/// ホストの命令でも、同じ番号のまま使えるか
-fn stays(guest: Reg) -> bool {
-    guest == Reg::Zr || home(guest)
+/// ホストの命令で、`guest` の代わりにそのまま使うレジスタ
+fn placed(guest: Reg) -> Option<Reg> {
+    if guest == Reg::Zr {
+        return Some(guest);
+    }
+    home(guest)
 }
 
 fn slot(guest: Reg) -> i32 {

@@ -345,10 +345,9 @@ fn instructions_keep_their_words() {
     let load = |rt, guest: i32| 0xf840_0320 | ((guest * 8 - 256) as u32 & 0x1ff) << 12 | rt;
     let store = |rt, guest: i32| load(rt, guest) & !(1 << 22);
     // add sp, sp, #16
-    let expected = [load(16, 31), 0x9100_4210, store(16, 31)];
-    assert_eq!(body(0x9100_43ff), expected);
+    assert_eq!(body(0x9100_43ff), [0x9100_439c]);
     // madd x29, x28, x27, x28
-    let expected = [load(16, 28), load(17, 27), 0x9b11_4210, store(16, 29)];
+    let expected = [load(16, 28), load(17, 27), 0x9b11_421d];
     assert_eq!(body(0x9b1b_739d), expected);
     // 作業用のレジスタと同じ番号でも、状態に書く。add x16, x16, x17
     let expected = [load(16, 16), load(17, 17), 0x8b11_0210, store(16, 16)];
