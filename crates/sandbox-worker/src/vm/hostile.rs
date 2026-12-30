@@ -187,6 +187,7 @@ impl Vm {
             kernel: Kernel::new(),
             host: Box::new(host),
             runtime: Runtime::new().unwrap(),
+            stacks: Stacks::new(max_tasks, TASK_STACK).unwrap(),
             max_tasks,
         };
         #[cfg(feature = "fuzzing")]

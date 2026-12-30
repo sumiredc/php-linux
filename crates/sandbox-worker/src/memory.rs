@@ -166,6 +166,10 @@ host_functions! {
         else {
             return Ok(u32::MAX.into());
         };
+        // ワーカーでは、始めに上限まで確保するため、ここより先は通らない。seccomp の後は、増やせない
+        if delta_pages == 0 {
+            return Ok(old_pages);
+        }
         // SAFETY: max_pages は予約の中に収まる。size は常に予約の先頭からの長さ
         let result = unsafe {
             mapping::allow(

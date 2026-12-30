@@ -5,8 +5,8 @@
 //!
 //! # 使わない物
 //!
-//! - `RLIMIT_AS`: アドレス空間が上限に近いと、カーネルは `mprotect` での `RLIMIT_DATA` の検査を省く。
-//!   実際のメモリは DATA で足りるため、下げない。引き継いだ値はそのままにする。
+//! - `RLIMIT_AS`: 数えるのは今ある割り当てだけで、ページテーブルの量は抑えられない。実際のメモリは DATA で
+//!   足りるため、下げない。引き継いだ値はそのままにする。
 //! - `PR_SET_PDEATHSIG`: 親プロセスではなく、起動した*スレッド*が終わると届く。ZTS や FrankenPHP では、
 //!   セッションが残っていてもスレッドが入れ替わりうる。PHP の終了は、通信路の切断で分かる。
 //! - `RLIMIT_MEMLOCK`、`RLIMIT_MSGQUEUE` など: 使わない機能なので、量を絞らず、seccomp で呼び出しごと
@@ -57,6 +57,17 @@ pub(super) fn detach(keep: RawFd) -> io::Result<()> {
     env::set_current_dir("/").map_err(failed("/ に移れない"))
 }
 
+/// malloc の領域を、全てのスレッドで 1 つにする。スレッドを作る前に呼ぶ。
+///
+/// glibc は、スレッドごとの領域を `mprotect` で広げる。seccomp の後は使えない。
+pub(super) fn share_heap() -> io::Result<()> {
+    // SAFETY: 他のスレッドはまだいない
+    if unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) } == 1 {
+        return Ok(());
+    }
+    Err(io::Error::other("malloc の領域を 1 つにできない"))
+}
+
 /// 標準入出力を `/dev/null` にする。端末やログを、起動した側から引き継がない。
 ///
 /// 以後は、異常終了の場所も stderr に出ない。
@@ -93,6 +104,9 @@ pub(crate) fn limit_resources(memory: &MemoryBudget, session: Duration) -> io::R
         ("DATA", libc::RLIMIT_DATA, memory.data()),
         // メインスレッドのスタックは DATA に入らない。これ以上は伸ばせなくする
         ("STACK", libc::RLIMIT_STACK, 0),
+        // 溜めたシグナルは、同じユーザーの全てのプロセスで数える。使い切って、他のワーカーのタイマーを
+        // 作れなくすることを防ぐ。kill_after の分は、作ったときに確保済み
+        ("SIGPENDING", libc::RLIMIT_SIGPENDING, 0),
         // 予備。先に kill_after が止める
         ("CPU", libc::RLIMIT_CPU, cpu_seconds(session)),
     ];
@@ -325,8 +339,8 @@ mod tests {
         };
         let inherited = limits(libc::RLIMIT_AS);
         limit_resources(&budget, Duration::from_millis(2500)).unwrap();
-        // 下げると、DATA の検査を省かれる
         assert_eq!(limits(libc::RLIMIT_AS), inherited);
+        assert_eq!(limits(libc::RLIMIT_SIGPENDING), (0, 0));
         assert_eq!(limits(libc::RLIMIT_STACK), (0, 0));
         // カーネルの中の番号は、プロセスごとに 0 から数える
         let mut left: [i64; 4] = [0; 4]; // 間隔と、残りの秒とナノ秒
@@ -370,7 +384,11 @@ mod tests {
         if !alone("worker::isolation::tests::a_sleeping_worker_is_killed") {
             return;
         }
-        let prepare = || kill_after(Duration::from_millis(300)).unwrap();
+        let prepare = || {
+            kill_after(Duration::from_millis(300)).unwrap();
+            // limit_resources と同じ順。タイマーの分は、先に確保してある
+            limit(libc::RLIMIT_SIGPENDING, 0).unwrap();
+        };
         let start = Instant::now();
         let status = confined(prepare, |()| {
             // SAFETY: mask は sigfillset が初期化する

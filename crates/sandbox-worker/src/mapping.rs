@@ -35,6 +35,15 @@ impl Mapping {
         unsafe { allow(self.base.as_ptr().add(offset), len) }
     }
 
+    /// 全体の中身を捨て、メモリを返す。読み書きできる所は、次に触れると 0 になる。
+    pub(crate) fn clear(&self) {
+        // SAFETY: reserve で得た範囲そのもの。中身を使う者がいないことは、Drop と同じく呼び出し側が保つ
+        let result =
+            unsafe { libc::madvise(self.base.as_ptr().cast(), self.len, libc::MADV_DONTNEED) };
+        // 失敗するのは mlock した所だけ。残ったまま使い回さない
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    }
+
     pub(crate) fn base(&self) -> NonNull<u8> {
         self.base
     }

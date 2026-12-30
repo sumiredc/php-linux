@@ -15,7 +15,7 @@ use crate::host_functions;
 use crate::jit::{self, Jit, JitSettings};
 use crate::memory::{Memory, RawMemory, WASM_PAGE_SIZE};
 use crate::table::RawFuncRefTable;
-use crate::task::{Stack, Step, Suspender, Task};
+use crate::task::{Stack, Stacks, Step, Suspender, Task};
 use crate::trap::{Runtime, Trap};
 use crate::wasi::{EXIT_PANIC, Wasi};
 
@@ -36,7 +36,7 @@ pub(crate) fn max_processes(memory_mb: u32) -> usize {
     (memory_mb as usize * 2).min(512)
 }
 
-/// カーネルのタスクの数の上限。ゲストの root は [`max_processes`] を外せるため、スタックを作る所でも数える。
+/// カーネルのタスクの数の上限。ゲストの root は [`max_processes`] を外せるため、スタックを使う所でも数える。
 ///
 /// 余分は、カーネル自身のスレッドと、セッションサービスなどの分。起動した直後で 34。
 pub(crate) fn max_tasks(memory_mb: u32) -> usize {
@@ -89,6 +89,8 @@ pub struct Vm {
     // Kernel と Task が指すため、場所を変えない
     host: Box<Host>,
     runtime: Runtime,
+    /// `max_tasks` 個のタスクの分
+    stacks: Stacks,
     max_tasks: usize,
 }
 
@@ -156,17 +158,19 @@ impl Vm {
         );
         host.image = config.image;
         host.jit = config.jit.map(Jit::new).transpose()?;
+        let max_tasks = max_tasks(config.memory_mb);
         Ok(Self {
             kernel: Kernel::new(),
             host: Box::new(host),
             runtime: Runtime::new()?,
-            max_tasks: max_tasks(config.memory_mb),
+            stacks: Stacks::new(max_tasks, TASK_STACK)?,
+            max_tasks,
         })
     }
 
     /// カーネルを起動し、止まるまで動かす。
     ///
-    /// エラーになるのは、タスクのスタックを確保できないとき。
+    /// エラーになるのは、タスクのスタックが足りないとき。上限の数だけあるため、起きない。
     pub fn run(self) -> io::Result<Exit> {
         self.run_from(w2c_kernel_0x5Fstart)
     }
@@ -215,7 +219,7 @@ impl Vm {
                 Step::Done => return Ok(Exit::Violation("タスクの入口の関数が戻った")),
                 Step::Trap(trap) => return Ok(Exit::Trap(trap)),
             };
-            // 終わったタスクのスタックは、次のスタックを確保する前に返す
+            // 終わったタスクのスタックは、次のスタックを取り出す前に返す
             if switch.previous_is_dead {
                 drop(current);
             } else {
@@ -240,7 +244,10 @@ impl Vm {
 
     fn task(&self, entry: impl FnOnce() + 'static) -> io::Result<Task<Event>> {
         let host = &raw const *self.host;
-        let stack = Stack::new(TASK_STACK)?;
+        let stack = self
+            .stacks
+            .take()
+            .ok_or_else(|| io::Error::other("タスクのスタックが足りない"))?;
         // SAFETY: entry が呼ぶ C から戻ってくる関数は、全て host_functions! で定義していて、
         // 中断するとき (Host::suspend) にロックも借用も持たない。host は self が持つ
         Ok(unsafe {
@@ -560,7 +567,7 @@ pub(crate) mod tests {
         assert_eq!(run(itself), Exit::Halt(Halt::Halt));
     }
 
-    /// カーネルが数を守らなくても、スタックは上限の数までしか作らない。
+    /// カーネルが数を守らなくても、スタックは上限の数までしか使わない。
     #[test]
     fn the_number_of_tasks_is_bounded() {
         let mut vm = vm();
