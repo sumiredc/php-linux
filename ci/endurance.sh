@@ -35,6 +35,7 @@ fi
 # exec で、このスクリプトへのシグナルをコンテナに届ける
 # shellcheck disable=SC2016
 exec ci/php-docker.sh --vm sh -ec '
-  composer install --quiet --no-interaction
+  # 状況を見るだけのときに、実行中の検査が使う vendor/ を触らない
+  [ "$1" = status ] && [ -f vendor/autoload.php ] || composer install --quiet --no-interaction
   exec php php/tests/Endurance/run.php "$@"
 ' sh "${arguments[@]}"

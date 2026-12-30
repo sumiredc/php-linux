@@ -8,7 +8,7 @@ on:
       job:
         description: 動かす検査
         type: choice
-        options: [all, fuzz]
+        options: [all, fuzz, endurance]
         default: all
   # 60 日間リポジトリに動きがないと、GitHub が止める
   schedule:
@@ -66,4 +66,32 @@ jobs:
         with:
           name: crashes-${{ matrix.target }}-${{ runner.arch }}
           path: fuzz/out/${{ matrix.target }}/crashes/
+          if-no-files-found: ignore
+
+  # 1 つの PHP プロセスで VM を使い続ける (php/tests/Endurance/README.md)。1 万回は手元で動かす
+  endurance:
+    if: github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'endurance'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120 # カーネルのキャッシュがないときのビルドを含む
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/kernel
+      - run: rustup toolchain install # 版は rust-toolchain.toml に従う
+      - run: images/fetch.sh
+      - run: ci/ffi.sh build
+      - run: ci/endurance.sh --lib 1000
+      - if: always()
+        run: ci/endurance.sh status | tee -a "$GITHUB_STEP_SUMMARY"
+      # 測った値だけで、バイナリは含まない
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: endurance-${{ runner.arch }}
+          path: php/tests/Endurance/out/
           if-no-files-found: ignore
