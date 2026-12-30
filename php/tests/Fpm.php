@@ -15,9 +15,14 @@ final class Fpm
     /**
      * @param string $dir FPM の実行ユーザーも読み書きできるディレクトリ
      * @param array<string, string> $ini
+     * @param array<string, string> $admin プール設定の `php_admin_value`
      */
-    public function __construct(private readonly string $dir, array $ini, int $children)
+    public function __construct(private readonly string $dir, array $ini, int $children, array $admin = [])
     {
+        $pool = '';
+        foreach ($admin as $name => $value) {
+            $pool .= "php_admin_value[{$name}] = {$value}\n";
+        }
         file_put_contents("{$dir}/fpm.conf", <<<INI
             [global]
             [www]
@@ -27,6 +32,7 @@ final class Fpm
             listen.mode = 0666
             pm = static
             pm.max_children = {$children}
+            {$pool}
             INI);
         // Ubuntu の php.ini (本番用の設定) に足す
         $command = ['php-fpm8.3', '-F', '-O', '-y', "{$dir}/fpm.conf"];

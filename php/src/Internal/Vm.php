@@ -54,7 +54,7 @@ final class Vm
         $ffi = self::library();
         $json = self::encode($request, sessionAlive: false);
 
-        return self::withoutSignalHandlers(static function () use ($ffi, $json): self {
+        return self::uninterrupted(static function () use ($ffi, $json): self {
             // 開いた直後に致命的エラーが起きても閉じるように、持ち主を先に作る
             $vm = new self($ffi);
             $out = FFI::addr($vm->session());
@@ -110,7 +110,7 @@ final class Vm
      */
     private function call(#[\SensitiveParameter] \Closure $call): Outcome
     {
-        return self::withoutSignalHandlers(function () use ($call): Outcome {
+        return self::uninterrupted(function () use ($call): Outcome {
             $outcome = $this->take($call);
             $this->alive = $outcome->sessionAlive;
 
@@ -171,31 +171,69 @@ final class Vm
     }
 
     /**
-     * 非同期のシグナルハンドラー (`pcntl_async_signals`) を、`$call` が終わるまで待たせる。
+     * 非同期のシグナルハンドラー (`pcntl_async_signals`) を `$call` が終わるまで待たせ、`max_execution_time` も止める。
      *
-     * ハンドラーは `.so` の関数が戻った直後にも動く。そこで例外が投げられると、戻り値のポインタを変数に
-     * 入れる前に失い、解放できなくなる。
+     * どちらも、`.so` の関数が戻った直後に割り込む。そこで例外やエラーになると、戻り値のポインタを変数に入れる前に
+     * 失い、解放できなくなる。PHP 8.5 以上では、PHP ごと SIGSEGV で落ちる。
      *
      * @template T
      * @param \Closure(): T $call
      * @return T
      */
-    public static function withoutSignalHandlers(#[\SensitiveParameter] \Closure $call): mixed
+    public static function uninterrupted(#[\SensitiveParameter] \Closure $call): mixed
     {
         if (!function_exists('pcntl_async_signals') || !pcntl_async_signals()) {
-            return $call();
+            return self::withoutTimeLimit($call);
         }
         pcntl_async_signals(false);
         // try の中で return すると、finally の終わりでハンドラーが例外を投げたときに、戻り値が破棄されずに
         // 失われる。VM なら、閉じられずに残る
         try {
-            $value = $call();
+            $value = self::withoutTimeLimit($call);
         } finally {
             pcntl_async_signals(true);
             pcntl_signal_dispatch();
         }
 
         return $value;
+    }
+
+    /**
+     * 終わったら元の値に戻し、始めから数え直す。入れ子なら外側に任せる。止められない環境 (`disable_functions` や
+     * `php_admin_value`) では、そのまま呼ぶ。
+     *
+     * ハンドラーの例外が割り込むと戻せないため、`uninterrupted()` だけから使う。
+     *
+     * @template T
+     * @param \Closure(): T $call
+     * @return T
+     */
+    private static function withoutTimeLimit(#[\SensitiveParameter] \Closure $call): mixed
+    {
+        $limit = function_exists('set_time_limit') && function_exists('ini_get')
+            ? (int) ini_get('max_execution_time')
+            : 0;
+        if ($limit <= 0) {
+            return $call();
+        }
+        // 時間切れの後の shutdown 関数には、PHP は制限をかけない。戻すと、かけてしまう
+        $restore = !self::timedOut();
+        set_time_limit(0);
+        try {
+            return $call();
+        } finally {
+            if ($restore) {
+                set_time_limit($limit);
+            }
+        }
+    }
+
+    private static function timedOut(): bool
+    {
+        $error = function_exists('error_get_last') ? error_get_last() : null;
+
+        return $error !== null && $error['type'] === E_ERROR
+            && str_starts_with($error['message'], 'Maximum execution time');
     }
 
     private static function library(): FFI

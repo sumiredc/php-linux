@@ -49,14 +49,19 @@ final class Handle
 
     public function close(): void
     {
-        $this->freeResult();
-        if ($this->session !== null && !FFI::isNull($this->session)) {
-            // 関数から戻った直後には、シグナルハンドラーの例外や max_execution_time のエラーが割り込む。手放してから
-            // 閉じるまでの間に、他の関数を呼ばない
-            [$session, $this->session] = [$this->session, null];
-            $this->ffi->sandbox_close($session);
+        if (!isset(self::$open[spl_object_id($this)])) {
+            return;
         }
-        unset(self::$open[spl_object_id($this)]);
+        Vm::uninterrupted(function (): void {
+            $this->freeResult();
+            if ($this->session !== null && !FFI::isNull($this->session)) {
+                // 止められない環境では、関数から戻った直後に max_execution_time のエラーが割り込む。手放してから
+                // 閉じるまでの間に、他の関数を呼ばない
+                [$session, $this->session] = [$this->session, null];
+                $this->ffi->sandbox_close($session);
+            }
+            unset(self::$open[spl_object_id($this)]);
+        });
     }
 
     /**
@@ -79,8 +84,8 @@ final class Handle
     {
         // 1 つのプロセスが続けてリクエストを処理する環境では、次に開くときに登録し直す
         self::$registered = false;
-        // ハンドラーの例外で、残りを閉じずに終わらせない
-        Vm::withoutSignalHandlers(static function (): void {
+        // ハンドラーの例外や時間切れで、残りを閉じずに終わらせない
+        Vm::uninterrupted(static function (): void {
             foreach (self::$open as $handle) {
                 $handle->close();
             }
