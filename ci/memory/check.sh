@@ -64,12 +64,15 @@ memcheck() {
 # PCRE の JIT が作るコードは、確保した範囲の外まで 16 バイトずつ読み、誤りとされるため、止める
 export PHP_INI_SCAN_DIR=:/src/ci/memory/php
 
+# 使うテスト。FPM は、テストのために setuid を付けてあり、Valgrind では動かせない
+suite=(--testsuite vm --exclude-group fpm)
+
 # PHP 独自のメモリ管理を使わず、PHP の文字列 1 つごとの範囲も検査する
-phpunit() { USE_ZEND_ALLOC=0 memcheck php vendor/bin/phpunit --testsuite vm --do-not-cache-result "$@"; }
+phpunit() { USE_ZEND_ALLOC=0 memcheck php vendor/bin/phpunit "${suite[@]}" --do-not-cache-result "$@"; }
 
 valgrind_tests() {
   local plan regex count
-  plan=$(vendor/bin/phpunit --testsuite vm --list-tests | php ci/memory/plan.php ci/memory/valgrind-excluded.txt)
+  plan=$(vendor/bin/phpunit "${suite[@]}" --list-tests | php ci/memory/plan.php ci/memory/valgrind-excluded.txt)
   { read -r count && read -r regex; } <<<"$plan"
   # 出力は、進み具合が見えるように、そのまま流す
   phpunit --exclude-filter "$regex" | tee /tmp/phpunit
@@ -83,8 +86,9 @@ ending() { # 名前 出力に含まれる文 php の引数...
   local name=$1 expected=$2 status=0
   shift 2
   echo "--- PHP の終わり方: $name"
-  memcheck php -d display_errors=1 -d log_errors=0 "$@" ci/memory/endings.php "$name" >/tmp/ending || status=$?
-  cat /tmp/ending
+  memcheck php -d display_errors=1 -d log_errors=0 "$@" ci/memory/endings.php "$name" \
+    >/tmp/ending 2>/tmp/ending-report || status=$?
+  cat /tmp/ending /tmp/ending-report
   grep -qF -- "$expected" /tmp/ending || fail "想定した終わり方をしなかった: $name"
   return "$status"
 }
@@ -105,15 +109,14 @@ valgrind_endings() {
 
   # 避けられない漏れ。受け取る前の結果 1 つだけで、VM と他の物は残らない (README.md)
   if ending time-limit-in-call 'Maximum execution time' \
-    -d disable_functions=set_time_limit -d max_execution_time=100 2>/tmp/lost; then
+    -d disable_functions=set_time_limit -d max_execution_time=100; then
     fail '漏れが見つからない。直ったのなら、README.md とこの検査を直す'
   fi
-  cat /tmp/lost
   # 結果の本体 1 つと、メタデータ、stdout、stderr の 3 つ
-  if ! grep -qE 'definitely lost: [0-9,]+ bytes in 1 blocks' /tmp/lost ||
-    ! grep -qE 'indirectly lost: [0-9,]+ bytes in 3 blocks' /tmp/lost ||
-    ! grep -q 'ERROR SUMMARY: 4 errors' /tmp/lost ||
-    (($(grep -c ': sandbox_exec ' /tmp/lost) != 4)); then
+  if ! grep -qE 'definitely lost: [0-9,]+ bytes in 1 blocks' /tmp/ending-report ||
+    ! grep -qE 'indirectly lost: [0-9,]+ bytes in 3 blocks' /tmp/ending-report ||
+    ! grep -q 'ERROR SUMMARY: 4 errors' /tmp/ending-report ||
+    (($(grep -c ': sandbox_exec ' /tmp/ending-report) != 4)); then
     fail '想定と違う漏れがある'
   fi
 }

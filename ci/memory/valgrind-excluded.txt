@@ -1,8 +1,12 @@
 # Valgrind の下では動かさない PHP のテスト。理由ごとに並べる。名前は phpunit --list-tests の表示から
 # PhpLinux\Tests\Vm\ を除いた物。ASan の検査からは、何も除いていない。
+# PHP-FPM を使うテストは、ここに書かず、fpm グループごと除く (check.sh)。リクエストの終わり方は endings.php で、
+# 漏れは FpmTest 自身が RSS で確かめる。
 
 # SIGKILL が要る。Valgrind 3.22 は pidfd_send_signal に対応せず、切断しても終わらない偽のワーカーが残る。
-# 同じ応答は、ASan の下で crates/sandbox-ffi/tests/abi.rs が確かめる
+# PHP の最大 RSS が 100 MB までという確認にも、Valgrind 自身が使う分で失敗する。
+# 同じ種類の応答は、ASan の下で crates/sandbox-ffi/tests/abi.rs と、crates/sandbox-proto/tests/protocol.rs
+# (深い JSON、UTF-8 ではない文言、型の違い) が確かめる
 BrokenWorkerTest::testPhpSurvives"このプロトコルではない"
 BrokenWorkerTest::testPhpSurvives"未知の種類"
 BrokenWorkerTest::testPhpSurvives"長さの偽り"
@@ -13,28 +17,9 @@ BrokenWorkerTest::testPhpSurvives"型の違い"
 BrokenWorkerTest::testPhpSurvives"順序の違い"
 BrokenWorkerTest::testPhpSurvives"終わらない出力"
 BrokenWorkerTest::testPhpSurvives"終わらない空の出力"
-TimeLimitTest::testLimitDoesNotExpireDuringExec
 
-# PHP-FPM を使う。テストのために setuid を付けてあり、Valgrind は動かせない。リクエストの終わり方は endings.php で、
-# 漏れは FpmTest 自身が RSS で確かめる
-FpmTest::testBinaryDataSurvives
-FpmTest::testOrdinaryScriptsCannotUseFfi
-FpmTest::testSimultaneousRequestsAreSeparate
-FpmTest::testReusedProcessStartsClean
-FpmTest::testEveryEndingClosesTheVm"閉じ忘れ"
-FpmTest::testEveryEndingClosesTheVm"exit"
-FpmTest::testEveryEndingClosesTheVm"例外"
-FpmTest::testEveryEndingClosesTheVm"大きな確保での memory_limit"
-FpmTest::testEveryEndingClosesTheVm"小さな確保での memory_limit"
-FpmTest::testEveryEndingClosesTheVm"再帰での memory_limit"
-FpmTest::testEveryEndingClosesTheVm"max_execution_time"
-FpmTest::testEveryEndingClosesTheVm"先に登録した shutdown 関数の exit"
-FpmTest::testFatalErrorsLeakNoResults
-FpmTest::testLeaksAndReplacedProcessesAreFound
-FpmTest::testNothingIsLeftOnTheDisk
-FpmTest::testKilledProcessLeavesNothing
-TimeLimitTest::testFpmPoolCanFixTheLimit"php_admin_value で固定"
-TimeLimitTest::testFpmPoolCanFixTheLimit"set_time_limit を使えない"
+# これも SIGKILL が要る。加えて、時間切れの致命的エラーの後に、PHP が自分のメモリを片付けずに終わる
+TimeLimitTest::testLimitDoesNotExpireDuringExec
 
 # PHP がシグナルで終わる。SIGKILL では検査の結果が出ず、SIGINT では PHP が自分のメモリを片付けずに終わる
 IsolationTest::testCtrlCReachesOnlyPhp
