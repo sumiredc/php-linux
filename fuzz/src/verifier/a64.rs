@@ -5,7 +5,7 @@
 
 use sandbox_jit::fuzzing::verifier::{Stub, Translation, home};
 
-use super::world::{End, Outcome, Tag, Visible, World, blend, mask};
+use super::world::{End, Outcome, Tag, Visible, World, blend, mask, mix};
 
 /// 共通コードに渡す理由と、番地か番号
 const REASON: usize = 16;
@@ -1226,6 +1226,13 @@ impl<'a> Machine<'a> {
             Kind::Vector(form) => {
                 let shape = refine(word, form).ok_or("使われない符号")?;
                 self.cpu.vector(word, shape);
+                // 代わりの値は、ほぼ 0 にならない。照合の結果を書き換えた形も見つけるため、ときどき 0 にする。
+                // 状態ごとに変わり、2 台では同じになる
+                let value = self.cpu.get(rd);
+                let noise = self.world.noise.0;
+                if shape.form == Vector::ToGeneral && mix(noise, value).is_multiple_of(4) {
+                    self.cpu.set(rd, 0);
+                }
             }
             Kind::ReadFlags => self.cpu.set(rd, u64::from(self.cpu.flags) << 28),
             Kind::ReadStatus => self.cpu.set(rd, self.cpu.status),
