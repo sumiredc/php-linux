@@ -289,7 +289,7 @@ fn rare_ends_are_left_to_kwemu() {
         stats.kwemu
     });
     let left = kwemu.iter().take_while(|count| **count == 2).count();
-    assert_eq!(left, usize::from(METERED_AFTER));
+    assert_eq!(left, usize::from(METERED_FROM - 1));
     assert!(kwemu[left..].iter().all(|count| *count == 0), "{kwemu:?}");
 }
 
