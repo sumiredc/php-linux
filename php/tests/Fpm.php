@@ -34,8 +34,8 @@ final class Fpm
             pm.max_children = {$children}
             {$pool}
             INI);
-        // Ubuntu の php.ini (本番用の設定) に足す
-        $command = ['php-fpm8.3', '-F', '-O', '-y', "{$dir}/fpm.conf"];
+        // イメージの php.ini (本番用の設定) に足す。Ubuntu では、実行ファイルの名前に版が付く
+        $command = [getenv('SANDBOX_FPM') ?: 'php-fpm', '-F', '-O', '-y', "{$dir}/fpm.conf"];
         foreach ($ini as $name => $value) {
             array_push($command, '-d', "{$name}={$value}");
         }
