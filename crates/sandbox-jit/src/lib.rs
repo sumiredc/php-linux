@@ -99,6 +99,13 @@ impl Default for Settings {
     }
 }
 
+/// ホストの命令に任せる拡張。あっても、動きが kwemu と違う物は入らない。テストが、期待する値を決めるのに使う
+#[cfg(target_arch = "aarch64")]
+#[doc(hidden)]
+pub fn host_extensions() -> Features {
+    host::extensions()
+}
+
 /// VM を作ってからの合計
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {

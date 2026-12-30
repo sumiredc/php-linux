@@ -18,6 +18,9 @@ final class FpmTest extends TestCase
 {
     private const int CHILDREN = 2;
 
+    /** 3 MB の結果を 5 回残したときの増加より、十分に小さい */
+    private const int LEAK_KB = 8192;
+
     private static string $dir;
     private static Fpm $fpm;
 
@@ -36,7 +39,10 @@ final class FpmTest extends TestCase
         return $dir;
     }
 
-    private static function start(string $dir, int $children): Fpm
+    /**
+     * @param string $preload preload で動かすコードに足す物
+     */
+    private static function start(string $dir, int $children, string $preload = ''): Fpm
     {
         $root = ChildPhp::root();
         // Composer のオートローダーを使い、このパッケージの一部を先に読み込む、アプリの preload
@@ -45,6 +51,7 @@ final class FpmTest extends TestCase
             require '{$root}/vendor/autoload.php';
             class_exists(PhpLinux\Exception\FileException::class);
             require '{$root}/php/preload.php';
+            {$preload}
             PHP);
 
         return new Fpm($dir, [
@@ -197,28 +204,97 @@ final class FpmTest extends TestCase
      */
     public function testFatalErrorsLeakNoResults(): void
     {
-        // プロセスごとに、始めの数回は漏れがなくても増える。1 つだけにして、どれが受けるかで結果を変えない
         $fpm = self::start(self::directory(), 1);
         try {
-            $fail = static function () use ($fpm): void {
+            $growth = self::growthKb($fpm, static function () use ($fpm): void {
                 $response = $fpm->response($fpm->send(<<<'PHP'
                     ini_set('memory_limit', '4M');
                     PhpLinux\Sandbox::run(['head', '-c', '3000000', '/dev/zero'], timeoutMs: 60_000);
                     PHP));
                 self::assertStringContainsString('Allowed memory size', $response);
                 self::assertSame([], $fpm->workers());
-            };
-            for ($i = 0; $i < 3; $i++) {
-                $fail();
-            }
-            $before = $fpm->rssKb();
-            for ($i = 0; $i < 5; $i++) {
-                $fail();
-            }
-            self::assertLessThan(8192, $fpm->rssKb() - $before, 'RSS (KiB) が増えた');
+            });
+            self::assertLessThan(self::LEAK_KB, $growth, 'RSS (KiB) が増えた');
         } finally {
             $fpm->stop();
         }
+    }
+
+    /**
+     * `$request` を繰り返す間の、FPM のプロセスの RSS の増加。
+     *
+     * `$fpm` のプロセスは 1 つだけにして、どれが受けるかで結果を変えない。
+     *
+     * @param \Closure(int): void $request 何回目かを受け取る
+     */
+    private static function growthKb(Fpm $fpm, \Closure $request): int
+    {
+        $children = $fpm->processes();
+        self::assertCount(1, $children);
+        // 始めの数回は、漏れがなくても増える
+        for ($i = 0; $i < 3; $i++) {
+            $request($i);
+        }
+        $before = $fpm->rssKb($children[0]);
+        for (; $i < 8; $i++) {
+            $request($i);
+        }
+
+        return $fpm->rssKb($children[0]) - $before;
+    }
+
+    /**
+     * 漏れの測り方そのものの確認。
+     */
+    public function testLeaksAndReplacedProcessesAreFound(): void
+    {
+        // FFI は、preload したコードだけが使える
+        $fpm = self::start(self::directory(), 1, <<<'PHP'
+            function leak(int $bytes): void
+            {
+                $libc = FFI::cdef('void *malloc(size_t size); void *memset(void *to, int value, size_t size);');
+                $libc->memset($libc->malloc($bytes), 1, $bytes);
+            }
+            PHP);
+        try {
+            $request = static fn(string $code): string => $fpm->response($fpm->send($code));
+            $leak = static function () use ($request): void {
+                self::assertSame('leaked', $request('leak(3_000_000); echo "leaked";'));
+            };
+            self::assertGreaterThan(self::LEAK_KB, self::growthKb($fpm, $leak));
+
+            // 漏らすプロセスが途中で終わり、代わりのプロセスが続きを受ける
+            $this->expectException(\RuntimeException::class);
+            $this->expectExceptionMessage('が終わっている');
+            self::growthKb($fpm, static function (int $i) use ($request, $leak): void {
+                $leak();
+                if ($i === 5) {
+                    self::assertSame('last', $request('echo "last"; fastcgi_finish_request(); posix_kill(getmypid(), 9);'));
+                }
+            });
+        } finally {
+            $fpm->stop();
+        }
+    }
+
+    public function testNothingIsLeftOnTheDisk(): void
+    {
+        $dir = self::directory();
+        $fpm = self::start($dir, 1);
+        // www-data のファイルも消す
+        self::assertSame('1', $fpm->response($fpm->send('echo file_put_contents(__DIR__ . "/f", "a");')));
+        self::assertFileExists("{$dir}/f");
+        $fpm->stop();
+        self::assertDirectoryDoesNotExist($dir);
+
+        $dir = self::directory();
+        try {
+            self::start($dir, 1, 'throw new Exception();');
+            self::fail('起動できた');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('PHP-FPM が起動しない', $e->getMessage());
+        }
+        self::assertDirectoryDoesNotExist($dir);
     }
 
     /**

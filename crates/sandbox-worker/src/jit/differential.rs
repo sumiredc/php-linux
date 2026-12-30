@@ -32,6 +32,8 @@ use random_words::{
 thread_local! {
     /// このスレッドで次に起動する、JIT を使う VM で動かす物
     pub(super) static TEST: Cell<Option<fn(&Lab)>> = const { Cell::new(None) };
+    /// その VM の [`JitSettings::absent`]
+    static ABSENT: Cell<JitFeatures> = const { Cell::new(JitFeatures::NONE) };
 }
 
 pub(super) struct Lab<'a> {
@@ -42,6 +44,7 @@ pub(super) struct Lab<'a> {
     base: u64,
     phys: u64,
     irq: u64,
+    absent: JitFeatures,
 }
 
 const SCRATCH: u64 = 32 * 4096;
@@ -118,6 +121,7 @@ impl<'a> Lab<'a> {
             base: host.memory.size() - SCRATCH,
             phys: 0,
             irq: host.irq_word().unwrap(),
+            absent: ABSENT.get(),
         };
         lab.phys = lab.word(cpu + PHYS_BASE);
         assert!(cpu + CPU_SIZE <= lab.base);
@@ -238,6 +242,14 @@ impl<'a> Lab<'a> {
         self.host.memory.write_u32(at, size).unwrap();
     }
 
+    /// ゲストで有効な `word` を、変換するホストか
+    fn translates(&self, word: u32) -> bool {
+        let Some(extension) = extension(word) else {
+            return true;
+        };
+        !self.absent.contains(extension) && host_runs(extension)
+    }
+
     fn stats(&self) -> JitStats {
         self.host.jit.as_ref().unwrap().jit.stats()
     }
@@ -287,6 +299,7 @@ fn boot_with(settings: JitSettings, options: &str, test: fn(&Lab)) -> Exit {
         jit: Some(settings),
     };
     TEST.set(Some(test));
+    ABSENT.set(settings.absent);
     let vm = Vm::new(config, Handle::new().unwrap()).unwrap();
     vm.run().unwrap()
 }
@@ -554,9 +567,13 @@ fn disabled_extensions_are_illegal() {
         0xce23_0886, // bcax v6.16b, v4.16b, v3.16b, v2.16b
         0xc85f_7c86, // ldxr x6, [x4]
     ];
-    for (options, enabled) in [("", true), (" kw.isa=armv8", false)] {
+    for (options, enabled, settings) in [
+        ("", true, JitSettings::FIRST_RUN),
+        ("", true, OTHER_FJCVTZS),
+        (" kw.isa=armv8", false, JitSettings::FIRST_RUN),
+    ] {
         ENABLED.set(enabled);
-        let exit = boot_with(JitSettings::FIRST_RUN, options, |lab| {
+        let exit = boot_with(settings, options, |lab| {
             for (index, word) in WORDS.into_iter().enumerate() {
                 let translated = lab.compare(&format!("{word:#x}"), |lab, jit| {
                     lab.map(0, 8, lab.entry(DATA, RW));
@@ -574,20 +591,7 @@ fn disabled_extensions_are_illegal() {
                 let kind = lab.word(lab.cpu + EVENT_KIND) as u32;
                 assert_eq!(kind, if runs { KIND_SYSCALL } else { ILLEGAL }, "{word:#x}");
                 // 前の NOP と後の SVC は、いつも変換する
-                let translates = match word {
-                    // ホストにも、同じ拡張が要る物
-                    #[cfg(target_arch = "aarch64")]
-                    _ => host_runs(word),
-                    #[cfg(target_arch = "x86_64")]
-                    0x4e28_6886 => is_x86_feature_detected!("aes"),
-                    #[cfg(target_arch = "x86_64")]
-                    0x4ee3_e086 => is_x86_feature_detected!("pclmulqdq"),
-                    #[cfg(target_arch = "x86_64")]
-                    0x5e28_2886 => is_x86_feature_detected!("sha"),
-                    #[cfg(target_arch = "x86_64")]
-                    _ => true,
-                };
-                let expected = match (runs, translates) {
+                let expected = match (runs, lab.translates(word)) {
                     (true, true) => 9,
                     (true, false) => 6,
                     (false, _) => 3,
@@ -600,38 +604,69 @@ fn disabled_extensions_are_illegal() {
     }
 }
 
-/// aarch64 のホストが、拡張の要る `word` を持つか
+/// FEAT_JSCVT はあるが、FZ での動きが kwemu と違う CPU と同じ設定。製品は、その CPU では FJCVTZS だけを kwemu に任せる
+const OTHER_FJCVTZS: JitSettings = JitSettings {
+    absent: JitFeatures::JSCVT,
+    ..JitSettings::FIRST_RUN
+};
+
+/// `word` に要る、なくてもよい拡張。LSE は、ホストになくても変換するため含めない
+fn extension(word: u32) -> Option<JitFeatures> {
+    const EXTENSIONS: [(u32, u32, JitFeatures); 11] = [
+        (0x7fe0_e000, 0x1ac0_4000, JitFeatures::CRC32),
+        (0xffff_fc00, 0x1e7e_0000, JitFeatures::JSCVT),
+        // SDOT と UDOT。要素を指定する形も
+        (0x9fe0_fc00, 0x0e80_9400, JitFeatures::DOTPROD),
+        (0x9fc0_f400, 0x0f80_e000, JitFeatures::DOTPROD),
+        (0xffff_cc00, 0x4e28_4800, JitFeatures::AES),
+        (0xbfe0_fc00, 0x0ee0_e000, JitFeatures::PMULL),
+        (0xffe0_cc00, 0x5e00_0000, JitFeatures::SHA1),
+        (0xffe0_8c00, 0x5e00_0000, JitFeatures::SHA2),
+        (0xffff_ec00, 0x5e28_0800, JitFeatures::SHA1),
+        (0xffff_fc00, 0x5e28_2800, JitFeatures::SHA2),
+        (0xff00_0000, 0xce00_0000, JitFeatures::SHA3), // SHA512 も
+    ];
+    let found = EXTENSIONS
+        .iter()
+        .find(|(mask, bits, _)| word & mask == *bits);
+    found.map(|(_, _, extension)| *extension)
+}
+
+/// ホストが、その拡張の命令を機械語で動かすか
 #[cfg(target_arch = "aarch64")]
-fn host_runs(word: u32) -> bool {
+fn host_runs(extension: JitFeatures) -> bool {
     use std::arch::is_aarch64_feature_detected as has;
-    match word {
-        0x9ac3_4c41 | 0x1ac3_5041 => has!("crc"),
-        // FZ での動きが違う CPU は、kwemu に任せる。このテストは、そこまでは見分けない
-        0x1e7e_0086 => has!("jsconv"),
-        0x4e83_9486 | 0x2fa3_e086 => has!("dotprod"),
-        0x4e28_6886 => has!("aes"),
-        0x4ee3_e086 => has!("pmull"),
-        0x5e03_1086 | 0x5e28_2886 => has!("sha2"),
-        0xce63_8486 | 0xce23_0886 => has!("sha3"),
+    match extension {
+        // あるかだけでは決まらない。製品の判定が正しいことは、fjcvtzs_is_used_only_if_it_matches_kwemu で確かめる
+        JitFeatures::JSCVT => host_extensions().contains(extension),
+        JitFeatures::CRC32 => has!("crc"),
+        JitFeatures::DOTPROD => has!("dotprod"),
+        JitFeatures::AES => has!("aes"),
+        JitFeatures::PMULL => has!("pmull"),
+        JitFeatures::SHA1 | JitFeatures::SHA2 => has!("sha2"),
+        JitFeatures::SHA3 => has!("sha3"),
+        _ => unreachable!("{extension:?}"),
+    }
+}
+
+/// [`disabled_extensions_are_illegal`] の語のうち、その拡張の物を、ホストが機械語で動かすか
+#[cfg(target_arch = "x86_64")]
+fn host_runs(extension: JitFeatures) -> bool {
+    match extension {
+        JitFeatures::AES => is_x86_feature_detected!("aes"),
+        JitFeatures::PMULL => is_x86_feature_detected!("pclmulqdq"),
+        JitFeatures::SHA2 => is_x86_feature_detected!("sha"),
         _ => true,
     }
 }
 
-/// 1 つの形の拡張もないのと同じなら 0 回、あれば全てを、機械語だけで動かす。aarch64 のホストは、どの値でも同じ命令を使う
+/// 拡張のある形は、全ての回を機械語だけで動かし、ない形は 1 回も動かさない。aarch64 のホストは、どの値でも同じ命令を使う
 #[cfg(target_arch = "aarch64")]
-fn assert_all_native(counts: BTreeMap<usize, (u32, u32)>) {
-    use std::arch::is_aarch64_feature_detected as has;
-    let complete = has!("aes")
-        && has!("pmull")
-        && has!("sha2")
-        && has!("sha3")
-        && has!("dotprod")
-        && has!("jsconv");
+fn assert_all_native(lab: &Lab, forms: &[random_words::Form], counts: BTreeMap<usize, (u32, u32)>) {
     for (form, (tried, whole)) in counts {
-        assert!(
-            whole == tried || !complete && whole == 0,
-            "{form}: {tried} 回のうち {whole} 回"
-        );
+        let bits = forms[form].bits();
+        let expected = if lab.translates(bits) { tried } else { 0 };
+        assert_eq!(whole, expected, "{bits:#x}: {tried} 回");
     }
 }
 
@@ -985,36 +1020,129 @@ const WORDS: u64 = if cfg!(debug_assertions) { 4 } else { 60 };
 /// 普通の値では、機械語だけで動く。
 #[test]
 fn every_float_form_matches_kwemu() {
+    check(every_float_form);
+}
+
+/// FJCVTZS だけを kwemu に任せるホストでも、値は同じで、他の形は機械語で動く。
+#[test]
+fn every_float_form_matches_kwemu_without_the_host_fjcvtzs() {
+    let exit = boot(OTHER_FJCVTZS, every_float_form);
+    assert_eq!(exit, Exit::Halt(Halt::Halt));
+}
+
+fn every_float_form(lab: &Lab) {
+    lab.reset();
+    let random = &mut Random(0x57);
+    let counts = run_forms(lab, random, float_rounds(), any_float_word, float_registers);
+    let stats = lab.stats();
+    println!("{stats:?}、形ごと {counts:?}");
+    assert_eq!(stats.refused, 0);
+    assert_eq!(counts.len(), FLOATS.len());
+    #[cfg(target_arch = "aarch64")]
+    assert_all_native(lab, FLOATS, counts);
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("sse4.1")
+        && is_x86_feature_detected!("avx")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c")
+    {
+        // 特別な値を多く混ぜても、どの形も多くは機械語だけで終わる
+        for (form, (tried, whole)) in counts {
+            if !lab.translates(FLOATS[form].bits()) {
+                assert_eq!(whole, 0, "{form}");
+                continue;
+            }
+            // 倍精度から半精度へは、単精度で表せる値しか変換しないため、約 7%
+            let least = if form == random_words::DOUBLE_TO_HALF {
+                2
+            } else {
+                25
+            };
+            assert!(
+                whole * 100 > tried * least,
+                "{form}: {tried} 回のうち {whole} 回"
+            );
+        }
+    }
+    lab.finish();
+}
+
+/// 製品が FJCVTZS をホストに任せるのは、FEAT_JSCVT があり、kwemu と同じ結果になる CPU だけで、その CPU では必ず任せる。
+///
+/// 他のテストは、製品の判定に合わせて期待する値を変えるため、判定の間違いはここでしか見つからない。製品が調べる 1 つの
+/// 値だけでなく、いろいろな値で、本物の kwemu と比べる。
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn fjcvtzs_is_used_only_if_it_matches_kwemu() {
+    const FLUSH: u32 = 1 << 24;
+    const STATUS: u32 = 0x0800_009f;
     check(|lab| {
         lab.reset();
-        let random = &mut Random(0x57);
-        let counts = run_forms(lab, random, float_rounds(), any_float_word, float_registers);
-        let stats = lab.stats();
-        println!("{stats:?}、形ごと {counts:?}");
-        assert_eq!(stats.refused, 0);
-        assert_eq!(counts.len(), FLOATS.len());
-        #[cfg(target_arch = "aarch64")]
-        assert_all_native(counts);
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("sse4.1")
-            && is_x86_feature_detected!("avx")
-            && is_x86_feature_detected!("fma")
-            && is_x86_feature_detected!("f16c")
-        {
-            // 特別な値を多く混ぜても、どの形も多くは機械語だけで終わる
-            for (form, (tried, whole)) in counts {
-                // 倍精度から半精度へは、単精度で表せる値しか変換しないため、約 7%
-                let least = if form == random_words::DOUBLE_TO_HALF {
-                    2
-                } else {
-                    25
-                };
-                assert!(
-                    whole * 100 > tried * least,
-                    "{form}: {tried} 回のうち {whole} 回"
+        lab.code(0, 0, &[0x1e7e_0086, SVC]); // fjcvtzs w6, d4
+        lab.flush();
+        let random = &mut Random(0x93);
+        let mut differ = Vec::new();
+        for number in 0..2000 {
+            // 始めの 4 つは、FZ で 0 になる値
+            let value = match number {
+                0..4 => [1, 1 << 63 | 1, (1 << 52) - 1, 1 << 51][number],
+                _ => float_value(random),
+            };
+            for control in [FLUSH, 0, float_control(random) | FLUSH] {
+                let mut regs = random_registers(random, LOW);
+                let at = VECTORS as usize + 16 * 4;
+                regs[at..at + 8].copy_from_slice(&value.to_le_bytes());
+                for (at, value) in [(FPCR, control), (FPSR, 0)] {
+                    regs[at as usize..at as usize + 4].copy_from_slice(&value.to_le_bytes());
+                }
+                lab.host.memory.write(lab.regs(0), &regs).unwrap();
+                assert_eq!(lab.run(false, 0, 100).kind, KIND_SYSCALL);
+                let half = |at| lab.host.memory.read_u32(lab.regs(0) + at).unwrap();
+                let kwemu = (
+                    lab.word(lab.regs(0) + 8 * 6),
+                    half(NZCV),
+                    half(FPSR) & STATUS,
                 );
+                if !std::arch::is_aarch64_feature_detected!("jsconv") {
+                    continue;
+                }
+                let (result, flags, status): (u64, u64, u64);
+                // SAFETY: FJCVTZS はこの CPU にある。FPCR と FPSR は元に戻す
+                unsafe {
+                    std::arch::asm!(
+                        "mrs {old_control}, fpcr",
+                        "mrs {old_status}, fpsr",
+                        "msr fpcr, {control}",
+                        "msr fpsr, xzr",
+                        ".inst 0x1e7e0086",
+                        "mrs {flags}, nzcv",
+                        "mrs {status}, fpsr",
+                        "msr fpcr, {old_control}",
+                        "msr fpsr, {old_status}",
+                        old_control = out(reg) _,
+                        old_status = out(reg) _,
+                        control = in(reg) u64::from(control),
+                        flags = out(reg) flags,
+                        status = out(reg) status,
+                        out("x6") result,
+                        in("d4") f64::from_bits(value),
+                        options(nomem, nostack),
+                    );
+                }
+                let host = (result, flags as u32, status as u32 & STATUS);
+                if host != kwemu {
+                    differ.push((value, control, kwemu, host));
+                }
             }
         }
+        let matches = std::arch::is_aarch64_feature_detected!("jsconv") && differ.is_empty();
+        println!("FJCVTZS が kwemu と同じ: {matches}、違い {}", differ.len());
+        assert_eq!(
+            host_extensions().contains(JitFeatures::JSCVT),
+            matches,
+            "{:x?}",
+            differ.first()
+        );
         lab.finish();
     });
 }
@@ -1033,7 +1161,7 @@ fn every_vector_form_matches_kwemu() {
         assert_eq!(stats.refused, 0);
         assert_eq!(counts.len(), random_words::VECTORS.len());
         #[cfg(target_arch = "aarch64")]
-        assert_all_native(counts);
+        assert_all_native(lab, random_words::VECTORS, counts);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("ssse3") {
             for (form, (tried, whole)) in counts {
@@ -1058,7 +1186,7 @@ fn every_vector_arithmetic_form_matches_kwemu() {
         assert_eq!(stats.refused, 0);
         assert_eq!(counts.len(), random_words::ARITHMETIC.len());
         #[cfg(target_arch = "aarch64")]
-        assert_all_native(counts);
+        assert_all_native(lab, &random_words::ARITHMETIC, counts);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("ssse3") && is_x86_feature_detected!("sse4.1") {
             for (form, (tried, whole)) in counts {
@@ -1083,7 +1211,7 @@ fn every_float_vector_form_matches_kwemu() {
         assert_eq!(stats.refused, 0);
         assert_eq!(counts.len(), FLOAT_VECTORS.len());
         #[cfg(target_arch = "aarch64")]
-        assert_all_native(counts);
+        assert_all_native(lab, &FLOAT_VECTORS, counts);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("sse4.1")
             && is_x86_feature_detected!("avx")
@@ -1114,7 +1242,7 @@ fn every_crypto_form_matches_kwemu() {
         assert_eq!(stats.refused, 0);
         assert_eq!(counts.len(), CRYPTO.len());
         #[cfg(target_arch = "aarch64")]
-        assert_all_native(counts);
+        assert_all_native(lab, CRYPTO, counts);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("aes")
             && is_x86_feature_detected!("pclmulqdq")

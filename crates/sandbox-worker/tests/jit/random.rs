@@ -1069,6 +1069,11 @@ fn with_vectors(
 }
 
 impl Form {
+    /// どの組み合わせでも変わらないビット
+    pub fn bits(&self) -> u32 {
+        self.bits
+    }
+
     /// 書き込み先の 31 (XZR か SP) は使わない。SP を壊すと、記録できない
     fn word(&self, random: &mut Random, rd: u32) -> u32 {
         self.fill(random, |random, field| match field {

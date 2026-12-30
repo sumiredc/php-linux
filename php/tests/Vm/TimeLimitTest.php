@@ -178,11 +178,7 @@ final class TimeLimitTest extends VmTestCase
 
             return $response;
         } finally {
-            $fpm->stop();
-            foreach (glob("{$dir}/*") ?: [] as $file) {
-                unlink($file);
-            }
-            rmdir($dir);
+            $fpm->stop(); // $dir も消す
         }
     }
 }
