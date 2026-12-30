@@ -2,7 +2,7 @@
 //!
 //! 復号は、対象と同じ iced-x86 か、語の区切りだけを使う。結果がどんなバイト列になってもよい。
 
-use iced_x86::{Decoder, DecoderOptions, OpKind};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
 use sandbox_jit::fuzzing::verifier::{LinkRef, Site, Stub, StubRef, Translation, link_index};
 use sandbox_jit::fuzzing::{Cpu, Rng};
 
@@ -245,6 +245,83 @@ impl Program {
         }
     }
 
+    /// x86_64 の届かない所から、どこかへの分岐を足す。合流で、確かめたことを忘れないかを見る
+    fn add_dead_branch(&mut self, rng: &mut Rng) {
+        let stops = self.items.iter().enumerate();
+        let stops = stops.filter(|(_, item)| item.bytes == [0xcc]);
+        let stops: Vec<_> = stops.map(|(at, _)| at).collect();
+        if stops.is_empty() {
+            return;
+        }
+        let at = rng.pick(&stops) + 1;
+        // 半分は、課金のある先頭の近くへ
+        let count = self.items.len();
+        let near = if rng.below(2) == 0 {
+            count.min(4)
+        } else {
+            count
+        };
+        let id = self.items[rng.below(near)].id;
+        let item = |bytes, target| Item {
+            id: 0,
+            bytes,
+            target,
+            stub: None,
+            site: None,
+            link: None,
+        };
+        self.insert(at, item(vec![0xcc], None));
+        let jump = vec![0xe9, 0, 0, 0, 0];
+        self.insert(at, item(jump, Some(Target { id, skew: 0 })));
+    }
+
+    /// 次の命令へ進まないか
+    fn leaves(&self, item: &Item) -> bool {
+        match self.cpu {
+            Cpu::X86_64 => {
+                let raw = Decoder::new(64, &item.bytes, DecoderOptions::NONE).decode();
+                matches!(
+                    raw.flow_control(),
+                    FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
+                )
+            }
+            // B と BR
+            Cpu::Aarch64 => word_of(&item.bytes)
+                .is_some_and(|word| word >> 26 == 0b00_0101 || word & 0xffff_fc1f == 0xd61f_0000),
+        }
+    }
+
+    /// 先頭から届かない命令を消す。届かない命令を断る検証器でも、大きく欠けたブロックが通る
+    fn prune(&mut self) {
+        let count = self.items.len();
+        // 分岐の直後の、投機実行を止める命令は残す
+        let stops = match self.cpu {
+            Cpu::X86_64 => 1,
+            Cpu::Aarch64 => 2,
+        };
+        let mut kept = vec![false; count];
+        let mut seen = vec![false; count];
+        let mut waiting = vec![0];
+        while let Some(at) = waiting.pop() {
+            if at >= count || seen[at] {
+                continue;
+            }
+            seen[at] = true;
+            kept[at] = true;
+            let item = &self.items[at];
+            if self.leaves(item) {
+                kept[at..count.min(at + 1 + stops)].fill(true);
+            } else {
+                waiting.push(at + 1);
+            }
+            if let Some(target) = item.target {
+                waiting.extend(self.items.iter().position(|item| item.id == target.id));
+            }
+        }
+        let mut kept = kept.into_iter();
+        self.items.retain(|_| kept.next() == Some(true));
+    }
+
     /// 1 か所を変える。`donor` は、命令を借りる別のブロック
     pub fn change(&mut self, donor: Option<&Self>, rng: &mut Rng) {
         let count = self.items.len();
@@ -252,7 +329,12 @@ impl Program {
             return;
         }
         let at = rng.below(count);
-        match rng.below(20) {
+        match rng.below(23) {
+            20 | 21 => {
+                self.remove(at);
+                self.prune();
+            }
+            22 if self.cpu == Cpu::X86_64 => self.add_dead_branch(rng),
             0 | 1 => self.remove(at),
             2 => {
                 let item = self.items[at].clone();

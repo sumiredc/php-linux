@@ -113,7 +113,7 @@ ci/local.sh run "export ALL_WORDS=1; $in_fuzz no_bit"
 検証器か解釈器の許す命令を変えたときは、レジスタの欄の他の形を広く試し、解釈器が全てを知っていることを確かめる (約 1 分)。普段のテストは、その一部と、逆に解釈器だけが知る命令が残っていないことを見る。
 
 ```sh
-ci/local.sh run "$in_fuzz -- --ignored --nocapture every_allowed"
+ci/local.sh run "$in_fuzz -- --ignored --nocapture verifier"
 ```
 
 `VERIFY_ROUNDS=20` のように、`verifier` のテストの回数を増やせる。

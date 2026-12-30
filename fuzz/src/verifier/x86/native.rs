@@ -226,7 +226,14 @@ impl Checker {
         let dst = written_number(inst);
         for at in (0..16).filter(|at| ![RSP, RBP].contains(at)) {
             if inst.meaning != Meaning::ToGeneral || at != dst {
-                assert_eq!(native.general[at], first.general[at], "{at} {}", context());
+                // 0 の 32 ビットの BSR は、CPU により、上位の 32 ビットを残すか 0 にする
+                let either = inst.meaning == Meaning::HighestBit
+                    && inst.raw.op0_register().size() == 4
+                    && first.flags.zf
+                    && at == dst;
+                let compared = if either { 0xffff_ffff } else { u64::MAX };
+                let [got, expected] = [&native, &first].map(|cpu| cpu.general[at] & compared);
+                assert_eq!(got, expected, "{at} {}", context());
             }
         }
         for at in 0..16 {

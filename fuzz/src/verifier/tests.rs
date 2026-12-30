@@ -333,3 +333,44 @@ fn every_allowed_form_is_known() {
     }
     println!("{tried} 個のうち {accepted} 個が通った");
 }
+
+/// [`every_allowed_form_is_known`] の届かない、照合した番地での読み書き。変換器の作った語の、番地とデータのレジスタだけを
+/// 保って、他の全てを試す
+#[test]
+#[ignore = "時間がかかる。検証器か解釈器の、許す命令を変えたときに動かす"]
+fn every_form_on_a_checked_address_is_known() {
+    let cpu = Cpu::Aarch64;
+    // LDR X1, [X0]、STR X1, [X0]、LD1 {V0.16B}, [X0]
+    for guest in [0xf940_0001, 0xf900_0001, 0x4c40_7000] {
+        let translation = translate(cpu, 0, 0x40_0000, &[guest], false, 0).unwrap();
+        let mut input = Input {
+            pc: 0x40_0000,
+            translation,
+            ..Input::default()
+        };
+        assert!(input.passes(cpu));
+        let code = input.translation.code.clone();
+        let mut accepted = 0;
+        for (at, word) in (0..).step_by(4).zip(code.as_chunks::<4>().0) {
+            let word = u32::from_le_bytes(*word);
+            // 読み書きで、番地が状態の基準 (X25) でも SP でもない物
+            let is_access = word >> 27 & 1 == 1 && word >> 25 & 1 == 0;
+            if !is_access || [25, 31].contains(&(word >> 5 & 31)) {
+                continue;
+            }
+            for form in 0..1 << 22 {
+                let changed: u32 = form << 10 | word & 0x3ff;
+                input.translation.code[at..at + 4].copy_from_slice(&changed.to_le_bytes());
+                if input.passes(cpu) {
+                    accepted += 1;
+                    if let Err(reason) = Decoded::new(cpu, &input.translation, 0) {
+                        panic!("{reason}");
+                    }
+                }
+            }
+            input.translation.code.copy_from_slice(&code);
+        }
+        println!("{guest:#010x}: {accepted} 個が通った");
+        assert!(accepted > 0);
+    }
+}

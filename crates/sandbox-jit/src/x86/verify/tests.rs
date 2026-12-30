@@ -1315,6 +1315,12 @@ fn our_own_holes_in_charging() {
     b.next();
     b.dispatch();
     refused("順でない課金", &b.finish(), Reason::Charge);
+    // 途中の命令の課金を飛ばす
+    let mut b = Block::new(3, true);
+    b.insn = 1;
+    b.next();
+    b.dispatch();
+    refused("課金のない命令", &b.finish(), Reason::Charge);
 }
 
 #[test]
