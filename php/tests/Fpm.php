@@ -13,7 +13,7 @@ final class Fpm
     private $process;
 
     /**
-     * @param string $dir FPM の実行ユーザーも読み書きできるディレクトリ
+     * @param string $dir FPM の実行ユーザーも読み書きできるディレクトリ。起動に失敗したときと `stop()` で、中身ごと消す
      * @param array<string, string> $ini
      * @param array<string, string> $admin プール設定の `php_admin_value`
      */
@@ -42,6 +42,7 @@ final class Fpm
         $log = fopen($this->log(), 'w');
         $process = $log === false ? false : proc_open($command, [1 => $log, 2 => $log], $pipes);
         if ($process === false) {
+            $this->removeDirectory();
             throw new \RuntimeException('PHP-FPM を起動できない');
         }
         $this->process = $process;
@@ -54,11 +55,27 @@ final class Fpm
             }
             usleep(10_000);
         }
-        $this->stop();
-        throw new \RuntimeException('PHP-FPM が起動しない: ' . file_get_contents($this->log()));
+        $this->terminate();
+        $log = file_get_contents($this->log());
+        $this->removeDirectory();
+        throw new \RuntimeException("PHP-FPM が起動しない: {$log}");
     }
 
     public function stop(): void
+    {
+        $this->terminate();
+        $this->removeDirectory();
+    }
+
+    private function removeDirectory(): void
+    {
+        foreach (array_diff((array) scandir($this->dir), ['.', '..']) as $name) {
+            unlink("{$this->dir}/{$name}");
+        }
+        rmdir($this->dir);
+    }
+
+    private function terminate(): void
     {
         proc_terminate($this->process);
         proc_close($this->process);
@@ -75,21 +92,28 @@ final class Fpm
     }
 
     /**
-     * リクエストを処理するプロセスの RSS の合計。
+     * リクエストを処理するプロセス `$child` の RSS。
+     *
+     * 終わっていれば例外にする。FPM が代わりを起動するため、今あるプロセスを測ると、それまでの増加が消えて見える。
      */
-    public function rssKb(): int
+    public function rssKb(int $child): int
     {
-        return array_sum(array_map(static function (int $pid): int {
-            $status = (string) file_get_contents("/proc/{$pid}/status");
+        $status = in_array($child, $this->processes(), true) ? @file_get_contents("/proc/{$child}/status") : false;
+        // 回収を待つプロセスには、VmRSS がない
+        if (preg_match('/^VmRSS:\s+(\d+) kB$/m', (string) $status, $m) !== 1) {
+            throw new \RuntimeException("PHP-FPM の子プロセス {$child} が終わっている");
+        }
 
-            return preg_match('/^VmRSS:\s+(\d+) kB$/m', $status, $m) === 1 ? (int) $m[1] : 0;
-        }, $this->processes()));
+        return (int) $m[1];
     }
 
     /**
+     * リクエストを処理するプロセス。
+     *
+     * @phpstan-impure
      * @return list<int>
      */
-    private function processes(): array
+    public function processes(): array
     {
         return self::children(proc_get_status($this->process)['pid']);
     }
