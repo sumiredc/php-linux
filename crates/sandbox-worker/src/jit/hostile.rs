@@ -368,7 +368,10 @@ impl Player<'_> {
             // SAFETY: 同上
             8 => unsafe { w2c_kernel_kw_flush_tlb_all(self.kernel) },
             9 => {
-                let cpu = input.pick(&[self.cpu, self.cpu, SIZE, u64::MAX, 1 << 32]);
+                // kwemu は `kw_cpu` の中の鎖をたどる。`kw_cpu` でない所を指すと、終わりがなく、時間切れになることがある
+                // (`entry` と同じで欠陥ではない)。上の 32 ビットだけを壊し、メモリの中では本物を指す
+                let high = |bits: u64| bits << 32 | self.cpu;
+                let cpu = input.pick(&[self.cpu, self.cpu, SIZE, high(u32::MAX.into()), high(1)]);
                 let (start, end) = (self.value(), self.value());
                 // SAFETY: 同上
                 unsafe { w2c_kernel_kw_flush_tlb_range(self.kernel, cpu, start, end) };
