@@ -1381,6 +1381,8 @@ fn flags_are_stored_only_when_needed() {
     const CCMP: u32 = 0xfa41_0840; // ccmp x2, #1, #0, eq
     const ADCS: u32 = 0xba02_0064; // adcs x4, x3, x2
     const CBZ: u32 = 0xb400_0100; // cbz x0, .+32
+    const FADD: u32 = 0x4e23_d441; // fadd v1.4s, v2.4s, v3.4s
+    const FNEG: u32 = 0x6ea0_f823; // fneg v3.4s, v1.4s
     const RET: u32 = 0xd65f_03c0;
     for (words, stores) in [
         (&[CMP, RET][..], 1),
@@ -1392,6 +1394,9 @@ fn flags_are_stored_only_when_needed() {
         (&[CMP, ADCS, RET], 1),
         (&[CMP, CBZ, CMP, RET], 2),
         (&[CMP, BEQ, CMP, RET], 2),
+        // 途中で kwemu に任せうる物の前では、状態になければならない
+        (&[CMP, FADD, CMP, RET], 2),
+        (&[CMP, FNEG, CMP, RET], 1),
         // 飛び越した先では、どちらから来ても状態にある
         (&[CMP, BEQ_NEXT, MOV, CSEL, RET], 2),
         (&[ADD, RET], 0),
