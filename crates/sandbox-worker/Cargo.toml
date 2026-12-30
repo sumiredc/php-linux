@@ -12,6 +12,10 @@ publish.workspace = true
 name = "php-linux-worker"
 path = "src/main.rs"
 
+[features]
+# fuzz/ だけが使う。乗っ取られたカーネルを演じる入口を公開する
+fuzzing = []
+
 [dependencies]
 # 既定の機能は使わない。スタックは自前で確保し、task の中の panic は巻き戻さずに abort させる
 corosensei = { version = "0.3.4", default-features = false }

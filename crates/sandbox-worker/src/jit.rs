@@ -268,6 +268,8 @@ host_functions! {
 
 #[cfg(all(test, kernel_linked))]
 mod differential;
+#[cfg(any(all(test, kernel_linked), feature = "fuzzing"))]
+pub(crate) mod hostile;
 
 #[cfg(all(test, kernel_linked))]
 mod tests {

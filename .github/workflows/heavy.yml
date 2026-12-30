@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       targets: ${{ steps.list.outputs.targets }}
+      kernel: ${{ steps.list.outputs.kernel }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,7 +41,8 @@ jobs:
       - id: list
         run: |
           targets=$(ci/fuzz.sh list | jq -Rnc '[inputs]')
-          echo "targets=$targets" | tee -a "$GITHUB_OUTPUT"
+          kernel=$(ci/fuzz.sh list kernel | jq -Rnc '[inputs]')
+          printf 'targets=%s\nkernel=%s\n' "$targets" "$kernel" | tee -a "$GITHUB_OUTPUT"
 
   fuzz:
     needs: fuzz-targets
@@ -50,13 +52,16 @@ jobs:
         target: ${{ fromJSON(needs.fuzz-targets.outputs.targets) }}
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20 # 動かす 5 分の他は、イメージと対象のビルド
+    # 動かす 5 分の他は、イメージと対象のビルド。カーネルは、キャッシュがなければビルドからになる
+    timeout-minutes: ${{ contains(fromJSON(needs.fuzz-targets.outputs.kernel), matrix.target) && 50 || 20 }}
     env:
       TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - if: contains(fromJSON(needs.fuzz-targets.outputs.kernel), matrix.target)
+        uses: ./.github/actions/kernel
       - run: ci/fuzz.sh "$TARGET" 300
       - if: always()
         run: ci/fuzz.sh status | tee -a "$GITHUB_STEP_SUMMARY"

@@ -9,8 +9,11 @@
 //! ファイルは mmap せずに読む。動作中に切り詰められても、SIGBUS ではなくゲストの読み取りエラーに
 //! なる。中身は写し用のバッファを通し、イメージの大きさに比例するメモリは使わない。
 
+#[cfg(any(test, feature = "fuzzing"))]
+#[cfg_attr(not(kernel_linked), allow(dead_code))]
+pub(crate) mod sample;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
 use std::fmt;
 use std::fs::File;

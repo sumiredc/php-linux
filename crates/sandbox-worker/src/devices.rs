@@ -38,7 +38,7 @@ macro_rules! probes_without_a_device {
         )*}
 
         /// 名前と関数。`vm/hostile.rs` で使う
-        #[cfg(all(test, kernel_linked))]
+        #[cfg(any(all(test, kernel_linked), feature = "fuzzing"))]
         pub(crate) const PROBES: &[(&str, *const ())] =
             &[$((stringify!($name), $name as *const ())),*];
     };
@@ -70,7 +70,7 @@ macro_rules! absent_functions {
             }
         )*}
 
-        #[cfg(all(test, kernel_linked))]
+        #[cfg(any(all(test, kernel_linked), feature = "fuzzing"))]
         pub(crate) const ABSENT: &[(&str, *const ())] =
             &[$((stringify!($name), $name as *const ())),*];
     };

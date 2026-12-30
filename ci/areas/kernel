@@ -1,4 +1,5 @@
 ^kernel/
+^fuzz/seeds/(host_calls|host_jit|vsock)/
 ^crates/sandbox-(worker|proto|ffi|jit)/
 ^images/
 ^install\.sh$
