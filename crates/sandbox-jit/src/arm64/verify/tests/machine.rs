@@ -4,8 +4,9 @@
 //! 側も少しだけ進み、触る番地だけを確かめる。
 
 use super::super::super::translate::tests::random_insn;
+use super::super::super::translate::uses;
 use super::*;
-use crate::insn::LogicOp;
+use crate::insn::{LogicOp, Shape, Structure};
 use crate::state::link_index;
 
 const BASE: u64 = 0x5500_0000_0000;
@@ -88,6 +89,8 @@ impl Input {
 #[derive(Clone)]
 struct Machine {
     registers: [Cell; 31],
+    /// V レジスタの印。V8 から後は、呼び出し側の物
+    vectors: [Mark; 32],
     /// 残り
     left: i64,
     at: usize,
@@ -368,6 +371,9 @@ impl Run<'_> {
         };
         let address = self.read(machine, base).0.wrapping_add(offset);
         let bytes = 1 << access.size;
+        if let DataRegisters::Vector(_) | DataRegisters::VectorPair(..) = access.data {
+            return self.access_vectors(machine, access, address, bytes);
+        }
         let registers = match access.data {
             DataRegisters::General(first) => [Some(first), None],
             DataRegisters::GeneralPair(first, second) => [Some(first), Some(second)],
@@ -385,6 +391,79 @@ impl Run<'_> {
         }
         for (reg, value) in loaded.into_iter().flatten() {
             self.write(machine, reg, value)?;
+        }
+        Ok(())
+    }
+
+    fn access_vectors(
+        &mut self,
+        machine: &mut Machine,
+        access: Access,
+        address: u64,
+        bytes: u64,
+    ) -> Outcome {
+        let registers = match access.data {
+            DataRegisters::Vector(first) => vec![first],
+            DataRegisters::VectorPair(first, second) => vec![first, second],
+            other => return Err(format!("{other:?}")),
+        };
+        for (at, register) in (0..).zip(registers) {
+            let address = address.wrapping_add(at * bytes);
+            let register = usize::from(register);
+            if access.op == AccessOp::Store {
+                self.store(address, bytes, (0, machine.vectors[register]))?;
+            } else {
+                self.reach(address, bytes, false)?;
+                self.write_vector(machine, register, Mark::Guest)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_vector(&self, machine: &mut Machine, register: usize, mark: Mark) -> Outcome {
+        if register >= 8 {
+            return Err(format!("V{register} に書く"));
+        }
+        machine.vectors[register] = mark;
+        Ok(())
+    }
+
+    /// V レジスタの計算。結果の印は、使った物の印の一番悪い物
+    fn compute(&mut self, machine: &mut Machine, insn: &Insn) -> Outcome {
+        let (vectors, general, result, general_result) = uses(insn);
+        let vectors = vectors.iter().map(|at| machine.vectors[usize::from(*at)]);
+        let general = general.map(|reg| self.read(machine, reg).1);
+        let mark = vectors.chain(general).max().unwrap_or(Mark::Guest);
+        if let Some(rd) = result {
+            self.write_vector(machine, rd.into(), mark)?;
+        }
+        if let Some(rd) = general_result {
+            let value = self.random.next();
+            self.write(machine, rd, (value, mark))?;
+        }
+        if result.is_none() && general_result.is_none() && mark != Mark::Guest && !self.speculative
+        {
+            return Err("フラグにホストの値".to_owned());
+        }
+        Ok(())
+    }
+
+    fn structure(&mut self, machine: &mut Machine, structure: Structure) -> Outcome {
+        if structure.advance.is_some() {
+            return Err("書き戻す".to_owned());
+        }
+        let address = self.read(machine, structure.base).0;
+        self.reach(address, structure.bytes().into(), !structure.load)?;
+        for number in 0..structure.count {
+            let register = usize::from(structure.register(number));
+            let old = machine.vectors[register];
+            if structure.load {
+                let one = matches!(structure.shape, Shape::One { .. });
+                let mark = if one { old } else { Mark::Guest };
+                self.write_vector(machine, register, mark)?;
+            } else if old != Mark::Guest && !self.speculative {
+                return Err(format!("V{register} のホストの値を書く"));
+            }
         }
         Ok(())
     }
@@ -544,6 +623,12 @@ impl Run<'_> {
                 Insn::Access(access) => self
                     .access(&mut machine, access)
                     .map_err(|text| format!("{at}: {text}"))?,
+                Insn::Structure(structure) => self
+                    .structure(&mut machine, structure)
+                    .map_err(|text| format!("{at}: {text}"))?,
+                Insn::Float(_) | Insn::Vector(_) | Insn::FloatVector(_) | Insn::Crypto(_) => self
+                    .compute(&mut machine, &insn)
+                    .map_err(|text| format!("{at}: {text}"))?,
                 Insn::Address { rd, offset, .. } => {
                     let address = CODE.wrapping_add_signed(4 * at as i64 + offset);
                     self.write(&mut machine, rd, (address, Mark::Host))?;
@@ -579,6 +664,8 @@ fn guest_slot(offset: i64) -> Option<usize> {
         state::THREAD_POINTER,
         state::MONITOR_ADDRESS,
         state::MONITOR_SIZE,
+        state::FP_CONTROL,
+        state::FP_STATUS,
     ];
     if others.into_iter().any(is) {
         return Some(31);
@@ -619,6 +706,8 @@ fn judge(translation: &Translation, inputs: usize, rng: &mut Rng) -> bool {
         });
         let machine = Machine {
             registers,
+            // Rust か、前のブロックの残した値
+            vectors: [Mark::Host; 32],
             left: GIVEN,
             at: 0,
         };

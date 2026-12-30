@@ -124,7 +124,13 @@ impl Runner {
                 let at = (state.exit_pc - placed.code) as usize;
                 assert!(translation.sites.iter().any(|site| site.at == at), "{at}");
             }
-            Some(ExitReason::Interrupt | ExitReason::Lookup | ExitReason::Syscall) => {}
+            Some(
+                ExitReason::Interrupt
+                | ExitReason::Lookup
+                | ExitReason::Syscall
+                | ExitReason::Control
+                | ExitReason::Status,
+            ) => {}
             other => panic!("{other:?}"),
         }
         assert_eq!(state.interrupt_word, interrupt);
@@ -151,6 +157,8 @@ impl Runner {
             state.thread_pointer,
             state.monitor_address,
             state.monitor_size,
+            state.fp_control,
+            state.fp_status,
         ];
         let words = [&self.vectors, &self.pages].map(|bytes| bytes.as_chunks::<8>().0);
         let words = words.into_iter().flatten();
@@ -192,7 +200,11 @@ fn host_addresses_do_not_reach_the_guest() {
             .map(|_| {
                 let [d, n, m] = [(); 3].map(|()| rng.below(31) as u32);
                 let base = n << 5 | d;
-                match rng.below(14) {
+                match rng.below(18) {
+                    14 => 0x4e08_0c00 | base,                // dup vd.2d, xn
+                    15 => 0x4e08_3c00 | base,                // mov xd, vn.d[0]
+                    16 => 0x4c40_7000 | base,                // ld1 {vd.16b}, [xn]
+                    17 => 0x4e20_1c00 | m << 16 | base,      // and vd.16b, vn.16b, vm.16b
                     8 => 0xf940_0000 | base,                 // ldr xd, [xn]
                     9 => 0xf900_0000 | base,                 // str xd, [xn]
                     10 => 0xa940_7c00 | base,                // ldp xd, xzr, [xn]

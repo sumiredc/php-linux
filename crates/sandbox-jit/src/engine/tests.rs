@@ -391,16 +391,17 @@ fn a_full_code_area_starts_over() {
     assert!(machine.engine.area.next() - empty < 1024);
 }
 
-/// ホストに CRC32 の命令がなければ、その命令だけを kwemu に任せる。LSE は、ホストになくても変換する。
+/// ホストに CRC32 などの命令がなければ、その命令だけを kwemu に任せる。LSE は、ホストになくても変換する。
 #[test]
 fn missing_host_extensions_are_left_to_kwemu() {
     use crate::arm64::usable_with;
     const CRC32X: u32 = 0x9ac3_4c41; // crc32x w1, w2, x3
     let guest = Features::from_bits(u64::MAX);
-    assert_eq!(usable_with(guest, Features::CRC32), guest);
+    assert_eq!(usable_with(guest, guest), guest);
     let without = guest.without(Features::CRC32);
-    assert_eq!(usable_with(guest, Features::NONE), without);
-    assert!(without.contains(Features::LSE) && !without.contains(Features::CRC32));
+    assert_eq!(usable_with(guest, without), without);
+    assert!(usable_with(guest, Features::NONE).contains(Features::LSE));
+    assert!(!usable_with(guest, Features::NONE).contains(Features::AES));
     let mut machine = Machine::new(1, Limits::DEFAULT);
     machine.engine.features = without;
     machine.code(0, &[NOP, CRC32X, NOP, SVC]);

@@ -15,6 +15,7 @@ mod machine;
 mod memory;
 #[cfg(target_arch = "aarch64")]
 mod run;
+mod vector;
 
 const PC: u64 = 0x40_1000;
 const NOP: u32 = 0xd503_201f;
@@ -390,6 +391,30 @@ fn exits_pass_what_the_run_loop_expects() {
             e.put(at - 1, address(at - 1, 0));
         },
     );
+}
+
+/// FPCR と FPSR に書いた後も、SVC と同じ形で戻る。値は、ゲストの物だけを欄に入れる。
+#[test]
+fn float_control_is_written_through_the_state() {
+    // msr fpcr, x0; msr fpsr, x0
+    for (word, at) in [
+        (0xd51b_4400, state::FP_CONTROL),
+        (0xd51b_4420, state::FP_STATUS),
+    ] {
+        for metered in [false, true] {
+            let base = Edit::of(&[NOP, word], metered);
+            let write = base.find(0, encode(&store(SCRATCH[0], at)));
+            base.refused("番地を書く", Reason::HostValue, |e| {
+                e.put(write - 1, load(SCRATCH[0], state::VECTOR_REGISTERS));
+            });
+            base.refused("ホストの欄に書く", Reason::Access, |e| {
+                e.put(write, store(SCRATCH[0], state::FP_HOST));
+            });
+            base.refused("ホストの欄を読む", Reason::Access, |e| {
+                e.put(write, load(SCRATCH[0], state::FP_HOST));
+            });
+        }
+    }
 }
 
 /// 手本の `TestVerifyMeteredBlocks`
@@ -1104,6 +1129,8 @@ fn only_the_listed_fields_are_accessed() {
             state::THREAD_POINTER,
             state::MONITOR_ADDRESS,
             state::MONITOR_SIZE,
+            state::FP_CONTROL,
+            state::FP_STATUS,
         ];
         let guest = aligned && (slot < 32 && !homed || others.contains(&offset));
         let mut edit = base.clone();
@@ -1182,12 +1209,14 @@ fn other_words_are_refused() {
         (0xc85f_7c20, Reason::Undecodable),      // ldxr x0, [x1]
         (0x9400_0001, Reason::Barrier),          // bl .+4
         (0xd65f_03c0, Reason::Barrier),          // ret
-        (0x1e62_2820, Reason::Undecodable),      // fadd d0, d1, d2
-        (0x9e66_0020, Reason::Undecodable),      // fmov x0, d1
-        (0x9e67_0020, Reason::Undecodable),      // fmov d0, x1
-        (0x9e78_0020, Reason::Undecodable),      // fcvtzs x0, d1
-        (0x1e62_2020, Reason::Undecodable),      // fcmp d1, d2
-        (0x4ea1_1c20, Reason::Undecodable),      // mov v0.16b, v1.16b
+        (0x1e6e_1000, Reason::Undecodable),      // fmov d0, #1.0
+        (0x4f00_e420, Reason::Undecodable),      // movi v0.16b, #1
+        (0x4f00_1420, Reason::Undecodable),      // orr v0.4s, #1
+        (0x4ee1_c820, Reason::Undecodable),      // frecpe など、kwemu に任せる物の符号
+        (0x4ea1_d820, Reason::Undecodable),      // frecpe v0.4s, v1.4s
+        (0x7e61_6820, Reason::Undecodable),      // fcvtxn s0, d1
+        (0x1ee2_2820, Reason::Undecodable),      // fadd h0, h1, h2
+        (0x6e82_8420, Reason::Undecodable),      // sqrdmlah v0.4s, v1.4s, v2.4s
         (0x3dc0_0320, Reason::Access),           // ldr q0, [x25]
         (0xf840_8721, Reason::Access),           // ldr x1, [x25], #8
         (0xc8df_ff21, Reason::Access),           // ldar x1, [x25]
@@ -1203,7 +1232,7 @@ fn other_words_are_refused() {
     assert_eq!(refusal.reason, Reason::Undecodable);
     let mut edit = base.clone();
     edit.words[at] = 0x9ac3_4c20; // crc32x w0, w1, x3
-    assert_eq!(edit.check().is_ok(), extensions() != Features::NONE);
+    assert_eq!(edit.check().is_ok(), extensions().contains(Features::CRC32));
     // FPCR と FPSR に書く命令も、止めてあっても通さない
     for word in [0xd51b_4400, 0xd51b_4420] {
         base.refused(&format!("{word:#x}"), Reason::Undecodable, |e| {

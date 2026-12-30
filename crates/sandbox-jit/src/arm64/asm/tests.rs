@@ -1,14 +1,15 @@
 //! 解読 ([`crate::decode`]) は、アセンブラの出力と kwemu に照らしてある。それと逆の変換になることを確かめる。
 
-use super::super::translate::tests::{EXTENSIONS, Rng, random_word};
+use super::super::translate::tests::{Rng, features, random_word};
 use super::*;
 use crate::decode::decode;
+use crate::insn::{ElementSource, Float, Vector};
 
 const X1: Reg = Reg::X(1);
 const X2: Reg = Reg::X(2);
 
 fn decoded(word: u32) -> Option<Insn> {
-    decode(word, EXTENSIONS)
+    decode(word, features())
 }
 
 #[test]
@@ -29,7 +30,8 @@ fn every_instruction_reads_back() {
             Insn::Address { page, .. } => !page,
             Insn::Branch { link, .. } | Insn::BranchRegister { link, .. } => !link,
             Insn::Access(access) => writes_as_is(access),
-            _ => false,
+            Insn::Structure(structure) => structure.advance.is_none(),
+            insn => is_native(&insn),
         };
         if encodable {
             let again = encode(&insn);
@@ -50,16 +52,71 @@ fn writes_as_is(access: Access) -> bool {
     };
     let address = match access.address {
         AddressMode::Offset { .. } => true,
-        AddressMode::Indexed { extend, .. } => {
-            extend == whole && matches!(access.data, DataRegisters::General(_))
-        }
+        AddressMode::Indexed { extend, .. } => extend == whole,
         _ => false,
     };
-    let general = matches!(
-        access.data,
-        DataRegisters::General(_) | DataRegisters::GeneralPair(..)
+    address && !access.aligned
+}
+
+/// 汎用レジスタで値を作る、V レジスタの計算か
+pub(in crate::arm64) fn is_made_of_constants(insn: &Insn) -> bool {
+    matches!(
+        insn,
+        Insn::Float(Float::Constant { .. })
+            | Insn::Vector(Vector::Constant { .. } | Vector::ChangeBits { .. })
+    )
+}
+
+/// ホストの同じ命令にする、V レジスタの計算か
+pub(in crate::arm64) fn is_native(insn: &Insn) -> bool {
+    let computes = matches!(
+        insn,
+        Insn::Float(_) | Insn::Vector(_) | Insn::FloatVector(_) | Insn::Crypto(_)
     );
-    general && address && !access.aligned
+    computes && !is_made_of_constants(insn)
+}
+
+/// V レジスタを使う符号は、解読して符号化すると、同じ語に戻る。つまり、解読は、どのビットも読み飛ばしていない。
+/// 例外は、CPU も無視すると決まっている、INS (要素) の imm4 の下位と、DUP (汎用レジスタ) の imm5 の上位だけ。
+/// `ALL_WORDS` を付けると、全ての語で確かめる
+#[test]
+fn vector_words_are_canonical() {
+    let mut count = [0_u32; 5];
+    let mut check = |word: u32| {
+        let insn = decoded(word);
+        let kind = match &insn {
+            Some(Insn::Float(_)) => 0,
+            Some(Insn::Vector(_)) => 1,
+            Some(Insn::FloatVector(_)) => 2,
+            Some(Insn::Crypto(_)) => 3,
+            Some(Insn::Structure(structure)) if structure.advance.is_none() => 4,
+            _ => return,
+        };
+        let insn = insn.unwrap();
+        if kind == 4 || is_native(&insn) {
+            let ignored = match insn {
+                Insn::Vector(Vector::Insert {
+                    to,
+                    from: ElementSource::Element(_),
+                }) => ((1 << to.size) - 1) << 11,
+                Insn::Vector(Vector::Duplicate {
+                    size,
+                    from: ElementSource::General(_),
+                    ..
+                }) => (0x1e << size & 0x1f) << 16,
+                _ => 0,
+            };
+            assert_eq!(encode(&insn), word & !ignored, "{word:#010x} {insn:?}");
+            count[kind] += 1;
+        }
+    };
+    if std::env::var_os("ALL_WORDS").is_some() {
+        (0..=u32::MAX).for_each(&mut check);
+    } else {
+        let mut rng = Rng(0x64);
+        (0..600_000).for_each(|_| check(random_word(&mut rng)));
+    }
+    assert!(count.iter().all(|count| *count > 500), "{count:?}");
 }
 
 /// 0 と全て 1 の他は、周期と 1 の数と回す量の全ての組。
@@ -166,6 +223,12 @@ fn accesses_read_back() {
             (3, pair, offset(-512)),
             (3, pair, offset(504)),
             (3, general, indexed),
+            (0, DataRegisters::Vector(3), offset(4095)),
+            (4, DataRegisters::Vector(3), offset(496)),
+            (4, DataRegisters::Vector(3), offset(-256)),
+            (3, DataRegisters::Vector(3), indexed),
+            (4, DataRegisters::VectorPair(3, 4), offset(-1024)),
+            (2, DataRegisters::VectorPair(3, 4), offset(252)),
         ] {
             let insn = Insn::Access(Access {
                 op,
@@ -197,7 +260,14 @@ fn accesses_read_back() {
         access(AccessOp::Load, 2, general, indexed),
         access(AccessOp::LoadSigned32, 2, general, offset(0)),
         access(AccessOp::LoadSigned64, 3, general, offset(0)),
-        access(AccessOp::Load, 3, DataRegisters::Vector(1), offset(0)),
+        access(AccessOp::Load, 5, DataRegisters::Vector(1), offset(0)),
+        access(AccessOp::Load, 4, DataRegisters::Vector(1), offset(264)),
+        access(
+            AccessOp::Load,
+            1,
+            DataRegisters::VectorPair(1, 2),
+            offset(0),
+        ),
         access(
             AccessOp::Load,
             3,

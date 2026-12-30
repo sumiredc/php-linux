@@ -1,7 +1,7 @@
 //! 機械語が使うメモリの配置。
 //!
-//! go-linux の `internal/translate/state.go` を手本にした (`LICENSE-go-linux`)。ベクトルの
-//! 演算に使う欄、aarch64 だけが使う欄はまだなく、[`State::reserved`] の場所に足す。ただし、手本の aarch64 用のページの
+//! go-linux の `internal/translate/state.go` を手本にした (`LICENSE-go-linux`)。欄を足すときは、
+//! [`State::reserved`] の場所を使う。ただし、手本の aarch64 用のページの
 //! キャッシュは基準の手前に並ぶため、使うなら [`State`] の先頭に足し、[`BASE`] もその分だけ変える。
 //!
 //! 機械語は、[`State`] の先頭から [`BASE`] バイト先を指す基準のレジスタを 1 つ、実行中ずっと持つ。
@@ -12,6 +12,7 @@
 //! | [`register`] | X0〜X30 と SP | 読み書き。ゲストの値だけを書く |
 //! | [`THREAD_POINTER`]、[`FLAGS`]、[`MONITOR_ADDRESS`]、[`MONITOR_SIZE`]、[`FP_CONTROL`]、[`FP_STATUS`] | ゲストの状態 | 同上 |
 //! | [`MXCSR`] | 入るときに読み込む値と、出たときの値 | 読むのと、今の値を STMXCSR で書くだけ |
+//! | [`FP_HOST`] | 入るときに読み込む値と、出たときの値 | 触らない ([`crate::arm64::stubs::enter`] が使う) |
 //! | [`INTERRUPT_WORD`]、[`COUNTER`]、[`VECTOR_REGISTERS`] | 実行ループが入る前に置く値 | 読むだけ |
 //! | [`EXIT_REASON`]、[`EXIT_PC`]、[`LINK_SLOT`]、[`LINKED_COUNT`] | 共通コードと実行ループの受け渡し | 触らない |
 //! | [`TLB`] | 番地の変換 | 読むだけ |
@@ -87,7 +88,10 @@ pub struct State {
     pub fp_status: u64,
     /// 機械語が動く間の MXCSR ([`crate::x86::stubs::enter`])。下位 4 バイトだけを使う
     pub mxcsr: u64,
-    pub reserved: [u64; 18],
+    /// aarch64 だけが使う。入るときは、ホストの FPCR に入れる値。出たときは、機械語で起きた分の FPSR
+    /// ([`crate::arm64::stubs::enter`])
+    pub fp_host: u64,
+    pub reserved: [u64; 17],
 
     /// [`tlb_set`] で引く
     pub tlb: [[TlbEntry; TLB_WAYS]; TLB_SETS],
@@ -173,6 +177,7 @@ pub const COUNTER: i32 = at(offset_of!(State, counter));
 pub const FP_CONTROL: i32 = at(offset_of!(State, fp_control));
 pub const FP_STATUS: i32 = at(offset_of!(State, fp_status));
 pub const MXCSR: i32 = at(offset_of!(State, mxcsr));
+pub const FP_HOST: i32 = at(offset_of!(State, fp_host));
 pub const TLB: i32 = at(offset_of!(State, tlb));
 pub const JUMP_CACHE: i32 = at(offset_of!(State, jump_cache));
 pub const LINKED: i32 = at(offset_of!(State, linked));
@@ -325,6 +330,7 @@ mod tests {
             FP_CONTROL,
             FP_STATUS,
             MXCSR,
+            FP_HOST,
         ];
         for (index, offset) in fields.into_iter().enumerate() {
             assert_eq!(offset, 8 * index as i32);

@@ -1,7 +1,7 @@
 //! 全てのブロックで使う共通コード ([`Stub`]) と、Rust からの出入口、機械語を書いた後の同期。
 //!
 //! go-linux の `internal/translate` の `stubs_unix_arm64.go`、`enter_arm64.s`、`arena_unix_arm64.go` を手本にした
-//! (`LICENSE-go-linux`)。浮動小数点に使う物はまだない (#64)。
+//! (`LICENSE-go-linux`)。
 //!
 //! # 機械語の決まり
 //!
@@ -12,6 +12,9 @@
 //! | [`registers::home`] のレジスタ | 同じ番号のゲストのレジスタ |
 //! | NZCV | ゲストの NZCV |
 //! | [`SCRATCH`] (X16、X17、X24、X27) | 作業用。ブロックの始まりでは不定と見なす |
+//! | V0〜V7 | 1 命令の間だけの作業用。ブロックの始まりでは不定と見なす ([`super::registers::VECTORS`]) |
+//! | FPCR | ゲストの値。機械語は書かない |
+//! | FPSR | 入ってから起きた例外と飽和 |
 //! | X18、X28、X29、SP | 触らない (共通コードは、戻り番地だけを SP から読み書きする) |
 //!
 //! ホストのレジスタにあるゲストの値は、入るときに [`crate::state::State`] から読み、[`Stub::Exit`] で書く。どこで戻っても
@@ -24,8 +27,11 @@
 //!
 //! [`enter`] で入り、[`Stub::Exit`] の RET だけで戻る。
 //!
-//! - 呼び出し規約が保存を求めるレジスタは、[`enter`] が全て守る。V レジスタと FPCR、FPSR には触らない。
-//! - スタックは [`enter`] の 112 バイトだけを使う。
+//! - 呼び出し規約が保存を求めるレジスタは、[`enter`] が全て守る。V8〜V15 には触らない。
+//! - ホストの FPCR と FPSR も [`enter`] が守る。機械語が動く間だけ、[`state::FP_HOST`] の値を FPCR に入れ、FPSR を 0 に
+//!   する。出たときの FPSR は、同じ欄に書く。機械語から戻る道はどれも [`enter`] に戻るため、残ることはない。FPCR への
+//!   書き込みは遅い CPU があるため、値が同じなら書かない。
+//! - スタックは [`enter`] の 128 バイトだけを使う。
 //! - 機械語から関数は呼ばない。kwemu もタスクの切り替えも、戻った後に Rust から行う。そのため、タスクが中断や
 //!   trap で捨てられるときに、スタックに機械語のフレームが残っていることはない。
 //! - 機械語の中のアクセス違反と例外は、変換器か検証器の不具合で、ゲストの正しい動作では起きない。ワーカーは
@@ -342,8 +348,8 @@ pub fn number_link(code: &mut [u8], at: usize, index: u32) -> bool {
 ///
 /// 機械語が使う汎用レジスタを全て消すのは、Rust が残した値 (書き込み用の写しの番地など) を機械語に渡さないため。
 /// ゲストのレジスタは入口で読み込むが、CPU が分岐を予測して先にブロックを動かしても、Rust の値をゲストの値として
-/// 使わせない。X17 には、入口の番地だけが残り、入口が消す。X18 と X29 と V レジスタは消さないが、検証器は、どれを
-/// 使う命令も通さない。
+/// 使わせない。X17 には、入口の番地だけが残り、入口が消す。X18 と X29 と V レジスタは消さないが、検証器は、X18 と X29
+/// を使う命令も、ブロックの中で書く前の V レジスタを読む命令も通さない。
 ///
 /// # Safety
 ///
@@ -355,13 +361,25 @@ pub fn number_link(code: &mut [u8], at: usize, index: u32) -> bool {
 pub unsafe extern "C" fn enter(entry: u64, block: u64, base: u64, budget: i64) -> i64 {
     std::arch::naked_asm!(
         // [SP] は、入口が戻り番地を置く所
-        "sub sp, sp, #112",
+        "sub sp, sp, #128",
         "stp x29, x30, [sp, #16]",
         "stp x19, x20, [sp, #32]",
         "stp x21, x22, [sp, #48]",
         "stp x23, x24, [sp, #64]",
         "stp x25, x26, [sp, #80]",
         "stp x27, x28, [sp, #96]",
+        // ホストの FPCR と FPSR
+        "mrs x4, fpcr",
+        "mrs x5, fpsr",
+        "stp x4, x5, [sp, #112]",
+        "ldr x6, [x2, #{fp_host}]",
+        "cmp x4, x6",
+        "b.eq 2f",
+        "msr fpcr, x6",
+        "2:",
+        "cbz x5, 3f",
+        "msr fpsr, xzr",
+        "3:",
         "mov x17, x0",
         "mov x16, x1",
         "mov x25, x2",
@@ -391,6 +409,19 @@ pub unsafe extern "C" fn enter(entry: u64, block: u64, base: u64, budget: i64) -
         "mov x27, xzr",
         "mov x28, xzr",
         "blr x17",
+        // X25 は、機械語が書かない
+        "mrs x6, fpsr",
+        "ldr x7, [x25, #{fp_host}]",
+        "str x6, [x25, #{fp_host}]",
+        "ldp x4, x5, [sp, #112]",
+        "cmp x4, x7",
+        "b.eq 4f",
+        "msr fpcr, x4",
+        "4:",
+        "cmp x5, x6",
+        "b.eq 5f",
+        "msr fpsr, x5",
+        "5:",
         "mov x0, x26",
         "ldp x27, x28, [sp, #96]",
         "ldp x25, x26, [sp, #80]",
@@ -398,8 +429,9 @@ pub unsafe extern "C" fn enter(entry: u64, block: u64, base: u64, budget: i64) -
         "ldp x21, x22, [sp, #48]",
         "ldp x19, x20, [sp, #32]",
         "ldp x29, x30, [sp, #16]",
-        "add sp, sp, #112",
+        "add sp, sp, #128",
         "ret",
+        fp_host = const state::FP_HOST,
     )
 }
 
@@ -424,18 +456,28 @@ pub unsafe extern "C" fn enter(entry: u64, block: u64, base: u64, budget: i64) -
 /// どちらも、`len` バイトを読めること。
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn publish(writable: *const u8, executable: *const u8, len: usize) {
-    use std::arch::asm;
     let cache: u64;
     // SAFETY: 読むだけ
-    unsafe { asm!("mrs {}, ctr_el0", out(reg) cache, options(nomem, nostack, preserves_flags)) };
-    let lines = |start: *const u8, log2_words: u64| {
-        let line = 4_usize << (log2_words & 0xf);
-        let start = start as usize;
-        (start & !(line - 1)..start + len).step_by(line)
+    unsafe {
+        std::arch::asm!("mrs {}, ctr_el0", out(reg) cache, options(nomem, nostack, preserves_flags))
     };
+    #[cfg(test)]
+    let cache = cache & !tests::IGNORED_COHERENCE.get();
+    // SAFETY: この関数と同じ
+    unsafe { publish_with(cache, writable, executable, len) };
+}
+
+/// `CTR_EL0` が `cache` の CPU としての [`publish`]。IDC と DIC を 0 にしても、余分な保守をするだけで正しい。
+///
+/// # Safety
+///
+/// [`publish`] と同じ。行の大きさは、この CPU の物であること。
+#[cfg(target_arch = "aarch64")]
+unsafe fn publish_with(cache: u64, writable: *const u8, executable: *const u8, len: usize) {
+    use std::arch::asm;
     let (data_is_coherent, instructions_are) = (cache >> 28 & 1 == 1, cache >> 29 & 1 == 1);
     if !data_is_coherent {
-        for at in lines(writable, cache >> 16) {
+        for at in lines(writable, len, cache >> 16) {
             // SAFETY: 読める行の、値を変えない保守
             unsafe { asm!("dc cvau, {}", in(reg) at, options(nostack, preserves_flags)) };
         }
@@ -443,13 +485,21 @@ pub unsafe fn publish(writable: *const u8, executable: *const u8, len: usize) {
     // SAFETY: 待つだけ
     unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
     if !instructions_are {
-        for at in lines(executable, cache) {
+        for at in lines(executable, len, cache) {
             // SAFETY: 読める行の、値を変えない保守
             unsafe { asm!("ic ivau, {}", in(reg) at, options(nostack, preserves_flags)) };
         }
     }
     // SAFETY: 待つだけ
     unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
+}
+
+/// `start` から `len` バイトに掛かる、キャッシュの行の番地。`log2_words` の下位 4 ビットは、`CTR_EL0` の行の大きさ
+#[cfg(target_arch = "aarch64")]
+fn lines(start: *const u8, len: usize, log2_words: u64) -> impl Iterator<Item = usize> {
+    let line = 4_usize << (log2_words & 0xf);
+    let start = start as usize;
+    (start & !(line - 1)..start + len).step_by(line)
 }
 
 /// [`publish`] の前に、このスレッドの CPU が先に読み込んだ古い命令を捨てる。書いた後、機械語に入る前に、動かすスレッドで呼ぶ。

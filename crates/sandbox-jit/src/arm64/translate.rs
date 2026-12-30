@@ -2,22 +2,23 @@
 //!
 //! go-linux の `internal/translate/translate.go` を手本にした (`LICENSE-go-linux`)。
 //!
-//! 命令を足すときは、[`supports`] と [`Builder::insn`] に加える。ブロックの始まりと終わり、命令数の課金、側出口は
+//! 命令を足すときは、[`Builder::insn`] に加える。ブロックの始まりと終わり、命令数の課金、側出口は
 //! [`Builder`] が受け持ち、命令ごとの処理は、[`Builder::side_exit`] などを呼ぶだけでよい。
 //!
 //! 整数の命令は、レジスタだけを [`registers`] の割り当てに読み替えて、同じ命令にする。ゲストの NZCV はホストの NZCV に
 //! 置いたままなので、他の処理は、フラグを変えない命令だけを使う。
 //!
-//! メモリの読み書きは [`memory`]、排他アクセスとアトミックは [`atomic`] にある。
+//! メモリの読み書きは [`memory`]、排他アクセスとアトミックは [`atomic`]、浮動小数点とベクトルは [`vector`] にある。
 
 use std::collections::VecDeque;
 
 use super::asm::{Assembler, shifted};
-use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE, home};
+use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE, VECTORS, home};
 use super::*;
 use crate::block::{ExitReason, LinkRef, MAX_INSNS, Site, Stub, StubRef, Translation};
 use crate::insn::{
-    AccessOp, BitfieldOp, Condition, Data, Operand, Shift, SystemRegister, SystemValue,
+    AccessOp, BitfieldOp, Condition, Data, FPCR_MASK, FPSR_MASK, Operand, Shift, SystemRegister,
+    SystemValue,
 };
 use crate::state::{self, State};
 
@@ -25,6 +26,10 @@ mod atomic;
 mod memory;
 #[cfg(test)]
 pub mod tests;
+#[cfg(test)]
+pub(super) use vector::uses;
+
+mod vector;
 
 /// ホストのフラグに使う NZCV のビット
 const NZCV: u32 = 0xf000_0000;
@@ -38,49 +43,28 @@ pub fn unpack_flags(flags: u64) -> u32 {
     flags as u32 & NZCV
 }
 
-/// 浮動小数点を足すとき (#64) に、CPU の機能を調べる
-pub fn detect_processor() {}
+/// CPU の拡張を、システムコールを絞る前に調べて覚える
+pub fn detect_processor() {
+    extensions();
+}
 
-/// 浮動小数点は変換しないため、FPCR を使わない
-pub fn set_rounding(_: &mut State) {}
+/// 機械語に入る前に、ゲストの FPCR を、ホストの FPCR に入れる値にする。
+///
+/// kw_regs の値は、カーネルが sigreturn などで何でも書ける。例外で止まるビットなど、kwemu の見ない物は外す
+pub fn set_rounding(state: &mut State) {
+    state.fp_host = state.fp_control & u64::from(FPCR_MASK);
+}
 
-/// 浮動小数点は変換しないため、例外は起きない
-pub fn collect_float_flags(_: &mut State) {}
+/// 機械語から出た後に、起きた例外と飽和を FPSR に足す
+pub fn collect_float_flags(state: &mut State) {
+    state.fp_status |= state.fp_host & u64::from(FPSR_MASK);
+}
 
-/// この命令を変換できるか。できなければ、kwemu に任せる
-pub fn supports(insn: &Insn) -> bool {
-    match insn {
-        // CRC32 は、ホストにもあるときだけ、ゲストの拡張に残る ([`extensions`])
-        Insn::Data(_)
-        | Insn::Address { .. }
-        | Insn::Branch { .. }
-        | Insn::BranchIf { .. }
-        | Insn::CompareBranch { .. }
-        | Insn::TestBranch { .. }
-        | Insn::BranchRegister { .. }
-        | Insn::Syscall
-        | Insn::Nop
-        | Insn::Access(_)
-        | Insn::ZeroBlock { .. }
-        | Insn::Exclusive { .. }
-        | Insn::ClearExclusive
-        | Insn::Atomic { .. }
-        | Insn::CompareSwap { .. } => true,
-        // FPCR と FPSR は、浮動小数点の演算と一緒に足す (#64)
-        Insn::ReadSystem { value, .. } => !matches!(
-            value,
-            SystemValue::Register(SystemRegister::Fpcr | SystemRegister::Fpsr)
-        ),
-        Insn::WriteSystem { register, .. } => {
-            !matches!(register, SystemRegister::Fpcr | SystemRegister::Fpsr)
-        }
-        // #64 で足す
-        Insn::Float(_)
-        | Insn::Vector(_)
-        | Insn::FloatVector(_)
-        | Insn::Crypto(_)
-        | Insn::Structure(_) => false,
-    }
+/// この命令を変換できるか。できなければ、kwemu に任せる。
+///
+/// ホストにない拡張の命令は、ここに来る前に外れている ([`usable`])
+pub fn supports(_: &Insn) -> bool {
+    true
 }
 
 /// `pc` から続く命令を変換する。`metered` なら、1 命令ごとに課金する。
@@ -191,13 +175,10 @@ impl Builder {
         match *insn {
             Insn::Nop => {}
             Insn::Data(data) => self.data(data),
-            Insn::Float(_)
-            | Insn::Vector(_)
-            | Insn::FloatVector(_)
-            | Insn::Crypto(_)
-            | Insn::Structure(_) => {
-                panic!("変換できない命令: {insn:?}")
+            Insn::Float(_) | Insn::Vector(_) | Insn::FloatVector(_) | Insn::Crypto(_) => {
+                self.compute(*insn);
             }
+            Insn::Structure(structure) => self.structure(structure),
             Insn::Address { rd, page, offset } => {
                 let from = if page { pc & !0xfff } else { pc };
                 self.constant(rd, from.wrapping_add_signed(offset));
@@ -258,21 +239,19 @@ impl Builder {
                 self.jump_stub(Stub::Exit);
             }
             Insn::ReadSystem { rt, value } => self.read_system(rt, value),
-            Insn::WriteSystem { rt, register } => {
-                let value = self.held(SCRATCH[0], rt);
-                match register {
-                    SystemRegister::ThreadPointer => {
-                        self.asm.store(value, STATE, state::THREAD_POINTER);
-                    }
-                    SystemRegister::Flags => self.asm.emit(Insn::WriteSystem {
-                        rt: value,
-                        register,
-                    }),
-                    SystemRegister::Fpcr | SystemRegister::Fpsr => {
-                        panic!("変換できない命令: {insn:?}")
-                    }
+            Insn::WriteSystem { rt, register } => match register {
+                SystemRegister::ThreadPointer => {
+                    let value = self.held(SCRATCH[0], rt);
+                    self.asm.store(value, STATE, state::THREAD_POINTER);
                 }
-            }
+                SystemRegister::Flags => {
+                    let rt = self.held(SCRATCH[0], rt);
+                    self.asm.emit(Insn::WriteSystem { rt, register });
+                }
+                SystemRegister::Fpcr | SystemRegister::Fpsr => {
+                    self.write_float_control(rt, register);
+                }
+            },
             Insn::Access(access) => self.access(access),
             Insn::ZeroBlock { address } => self.zero_block(address),
             Insn::Exclusive {
@@ -333,9 +312,10 @@ impl Builder {
             SystemValue::Register(SystemRegister::Flags) => {
                 self.asm.emit(Insn::ReadSystem { rt: result, value });
             }
-            SystemValue::Register(SystemRegister::Fpcr | SystemRegister::Fpsr) => {
-                panic!("変換できない値: {value:?}")
+            SystemValue::Register(SystemRegister::Fpcr) => {
+                self.asm.load(result, STATE, state::FP_CONTROL);
             }
+            SystemValue::Register(SystemRegister::Fpsr) => self.read_float_status(result),
         }
         self.write(rt, result);
     }

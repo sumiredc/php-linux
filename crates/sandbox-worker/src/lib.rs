@@ -60,7 +60,7 @@ pub use block::{Image, ImageError};
 pub use handle::{Handle, Irq};
 #[doc(hidden)]
 pub use host::{call_c, host_call};
-pub use jit::{JitCalls, JitSettings, JitStats};
+pub use jit::{JitCalls, JitFeatures, JitSettings, JitStats};
 pub use memory::{Memory, OutOfRange, RawMemory, WASM_PAGE_SIZE};
 pub use table::{RawFuncRef, RawFuncRefTable};
 pub use task::{Stack, Step, Suspender, Task};

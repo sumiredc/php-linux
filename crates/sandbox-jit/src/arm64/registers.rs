@@ -18,6 +18,11 @@ pub const BUDGET: Reg = Reg::X(26);
 /// 作業用のレジスタ。ブロックの始まりでは不定と見なす
 pub const SCRATCH: [Reg; 4] = [Reg::X(16), Reg::X(17), Reg::X(24), Reg::X(27)];
 
+/// 計算に使う、ホストの V レジスタの数。V0〜V7 で、どれも呼び出し規約では保存しなくてよい。1 命令の間だけ使う。
+///
+/// 番号の小さい物にするのは、2 バイトの要素を指定する掛け算が、V0〜V15 しか指定できないため
+pub const VECTORS: u8 = 8;
+
 /// [`crate::block::Stub::Exit`] に渡す理由
 pub const REASON: Reg = SCRATCH[0];
 /// 共通コードに渡す pc か番地 ([`crate::block::Stub`])
