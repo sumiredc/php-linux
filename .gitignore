@@ -5,3 +5,5 @@
 /kernel/out/
 /images/out/
 /lib/
+/fuzz/out/
+/fuzz/target/

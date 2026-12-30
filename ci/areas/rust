@@ -3,3 +3,4 @@
 ^rust-toolchain\.toml$
 ^\.?(rustfmt|clippy)\.toml$
 ^\.cargo/
+^fuzz/
