@@ -9,6 +9,8 @@
 use std::cell::Cell;
 use std::io;
 
+#[cfg(target_arch = "aarch64")]
+pub use sandbox_jit::host_extensions;
 pub use sandbox_jit::{Features as JitFeatures, Settings as JitSettings, Stats as JitStats};
 use sandbox_jit::{Flush, Guest, contract};
 

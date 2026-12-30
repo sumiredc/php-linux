@@ -40,7 +40,7 @@ mod setup;
 use std::fs::File;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{io, mem, panic, ptr, thread};
 
 use sandbox_proto::{IMAGE_FD, Open, WORKER_FD, exit_status};
@@ -52,7 +52,7 @@ use crate::jit::JitSettings;
 use crate::log::log;
 use crate::vm::{Config, Exit, Halt, Vm};
 use control::Control;
-use deadline::Watchdog;
+use deadline::{UNOPENED, Watchdog};
 use isolation::MemoryBudget;
 
 /// VM が止まったことを、`control` に伝える。
@@ -64,6 +64,11 @@ struct VmEnd {
 
 /// 通信路が切れるか、VM が止まるまで動かし、プロセスを終了する。
 pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
+    run_with(cmdline, initrd, UNOPENED)
+}
+
+/// `unopened` は、`Open` が届くまでの期限。テストだけが、短い値を渡す
+fn run_with(cmdline: &[u8], initrd: &[u8], unopened: Duration) -> ! {
     let started = Instant::now();
     exit_on_panic();
     unblock_signals();
@@ -76,7 +81,7 @@ pub fn run(cmdline: &[u8], initrd: &[u8]) -> ! {
     };
 
     let socket = Arc::new(socket);
-    let watchdog = Watchdog::start(socket.clone(), started).expect("スレッドを作れない");
+    let watchdog = Watchdog::start(socket.clone(), started, unopened).expect("スレッドを作れない");
     let (start, open) = mpsc::channel();
     let mut control = Control::new(socket, watchdog, handle.clone(), end.clone(), start);
     thread::Builder::new()
@@ -243,11 +248,18 @@ fn terminate(status: i32) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use std::process::{Command, Stdio};
-    use std::time::Duration;
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
     use std::{env, io, thread};
 
-    use sandbox_proto::exit_status;
+    use sandbox_proto::{IMAGE_FD, Message, Open, Request, WORKER_FD, exit_status, preamble};
+
+    use super::seccomp::tests::alone;
 
     const CHILD: &str = "PHP_LINUX_TEST_PANIC_CHILD";
 
@@ -285,10 +297,69 @@ mod tests {
     }
 
     fn fill(pipe: &mut io::PipeWriter) {
-        use std::io::Write;
-        use std::os::fd::AsRawFd;
         // SAFETY: pipe は開いている
         let size = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETPIPE_SZ) };
         pipe.write_all(&vec![0; size as usize]).unwrap();
+    }
+
+    /// 通信路がつながったまま `Open` が届かなければ、起動からの期限で終わる。途中まで届いても延びない。
+    #[test]
+    fn a_worker_that_is_never_opened_ends() {
+        const LIMIT: Duration = Duration::from_millis(300);
+        if !alone("worker::tests::a_worker_that_is_never_opened_ends") {
+            return;
+        }
+        let mut opening = preamble().to_vec();
+        let greeting = opening.len();
+        Request::Open(Open {
+            memory_limit_mb: 128,
+            session_timeout_ms: 600_000,
+            idle_timeout_ms: 600_000,
+            jit: false,
+        })
+        .encode(&mut opening)
+        .unwrap();
+        for sent in [0, 1, greeting, opening.len() - 1] {
+            let (mut socket, theirs) = UnixStream::pair().unwrap();
+            socket.write_all(&opening[..sent]).unwrap();
+            let start = Instant::now();
+            let status = run_worker(&theirs, LIMIT);
+            let elapsed = start.elapsed();
+            let expected = Some(exit_status::SESSION_TIMEOUT);
+            assert_eq!(status.code(), expected, "{sent}: {status}");
+            assert!(elapsed >= LIMIT, "{sent}: {elapsed:?}");
+        }
+    }
+
+    /// fork した子を、`socket` につないだワーカーにする。[`alone`] の中で呼ぶ。
+    ///
+    /// `unopened` を過ぎても終わらなければ、SIGALRM で止まる。
+    fn run_worker(socket: &UnixStream, unopened: Duration) -> ExitStatus {
+        let image = File::open("/dev/null").unwrap();
+        // SAFETY: 子は戻らず、親のテストの続きを動かさない。環境変数を変えるとき、子には他のスレッドがない。
+        // wstatus は書き込める
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0, "{}", io::Error::last_os_error());
+            if pid == 0 {
+                libc::alarm(10);
+                // 並べ替えるときに上書きしないように、先に大きい番号に移す
+                let fds = [
+                    (socket.as_raw_fd(), WORKER_FD),
+                    (image.as_raw_fd(), IMAGE_FD),
+                ]
+                .map(|(fd, target)| (libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10), target));
+                for (fd, target) in fds {
+                    if libc::dup2(fd, target) != target {
+                        libc::_exit(exit_status::SETUP);
+                    }
+                }
+                libc::clearenv();
+                super::run_with(b"", b"", unopened);
+            }
+            let mut wstatus = 0;
+            assert_eq!(libc::waitpid(pid, &mut wstatus, 0), pid);
+            ExitStatus::from_raw(wstatus)
+        }
     }
 }

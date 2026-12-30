@@ -12,17 +12,6 @@ use PHPUnit\Framework\Attributes\DataProvider;
  */
 final class BrokenWorkerTest extends VmTestCase
 {
-    /** `$s` は通信路。切断されても終わらないため、SIGKILL で止めるしかない */
-    private const string WORKER = <<<'PERL'
-        #!/usr/bin/perl
-        $SIG{PIPE} = 'IGNORE';
-        open(my $s, '+<&=', 3) or die;
-        sub put { syswrite($s, $_[0]) }
-        sub frame { put(pack('CV', $_[0], length $_[1]) . $_[1]) }
-        sub opened { sysread($s, my $head, 13); sysread($s, my $open, unpack('x9 V', $head)); put("phpl\4\0\0\0"); frame(0x81, ''); sysread($s, my $exec, 10) }
-
-        PERL;
-
     /**
      * @return iterable<string, array{string, string, string}>
      */
@@ -43,18 +32,7 @@ final class BrokenWorkerTest extends VmTestCase
     #[DataProvider('workers')]
     public function testPhpSurvives(string $script, string $exception, string $reason): void
     {
-        $root = ChildPhp::copyPackage();
-        $lib = "{$root}/lib";
-        mkdir($lib);
-        $real = ChildPhp::root() . '/lib';
-        copy("{$real}/libphp_linux_sandbox.so", "{$lib}/libphp_linux_sandbox.so");
-        $header = (string) file_get_contents("{$real}/php_linux_sandbox.ffi.h");
-        file_put_contents("{$lib}/php_linux_sandbox.ffi.h", str_replace($real, $lib, $header));
-        file_put_contents("{$lib}/image", '');
-        file_put_contents("{$lib}/php-linux-images.json", '{"default": "a", "images": {"a": "image"}}');
-        file_put_contents("{$lib}/php-linux-worker", self::WORKER . $script . ' sleep 60;');
-        chmod("{$lib}/php-linux-worker", 0o755);
-
+        $root = self::packageWithWorker($script);
         $code = <<<'PHP'
             $start = hrtime(true);
             try {
