@@ -418,6 +418,8 @@ impl Worker {
         if self.destroyed || self.is_forked() {
             return true;
         }
+        #[cfg(test)]
+        crate::fault::point("destroy");
         // SAFETY: fd は開いている。もう終わっていれば ESRCH になるだけ
         unsafe {
             // SIGKILL を送れない環境でも、切断すればワーカーは自分で終わる
@@ -434,12 +436,17 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.destroy();
+        // 他の panic の後始末でも動く。そこからさらに panic を出すと、プロセスごと落ちる
+        crate::guard(|| self.destroy());
     }
 }
 
 /// `.so` のあるディレクトリ。ワーカーとイメージの設定は、ここだけから探す。環境変数や `PATH` は使わない。
 pub(crate) fn directory() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(dir) = crate::fault::directory() {
+        return Ok(dir);
+    }
     // SAFETY: info は、成功したときだけ読む。dli_fname は .so が読み込まれている間有効で、
     // このコード自身がその .so の中にある
     let library = unsafe {

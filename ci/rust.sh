@@ -25,3 +25,18 @@ cargo tree --locked --package sandbox-ffi --edges normal,build --target all --pr
 cargo metadata --locked --format-version 1 |
   jq -e '[.packages[] | select(.name != "cbindgen") | select(.license // "不明" | split(" AND ") | all(test("MIT|GPL-2.0-only|Unicode-3.0")) | not)
     | "\(.name): \(.license)"] | if . == [] then "ライセンス OK" else "ライセンスを確認する: \(.)\n" | halt_error(1) end'
+
+# ファジングの対象 (fuzz/) が、製品の変更で壊れていないかだけを見る。動かすのは heavy.yml。
+# libFuzzer (C++) はリンクしないため、空の物で代えてビルドを省く
+target=${CARGO_TARGET_DIR:-$PWD/target}
+ar rcs "$target/libfuzzer.a"
+in_fuzz() { CARGO_TARGET_DIR=$target CUSTOM_LIBFUZZER_PATH=$target/libfuzzer.a cargo "$1" --manifest-path fuzz/Cargo.toml "${@:2}"; }
+in_fuzz fmt --check
+in_fuzz clippy --all-targets --locked -- -D warnings
+in_fuzz test --lib --locked
+# 製品と違う版の依存関係を試さない
+awk '/^name = / { name = $3 }
+  /^version = "/ && NR == FNR { product[name]; same[name, $3] }
+  /^version = "/ && NR != FNR && name in product && !((name, $3) in same) {
+    print "fuzz/Cargo.lock の版を Cargo.lock に合わせる: " name " " $3 > "/dev/stderr"; bad = 1 }
+  END { exit bad }' Cargo.lock fuzz/Cargo.lock

@@ -190,6 +190,8 @@ ci/php-docker.sh --vm    # PHP から VM を動かすテストだけを動かす
 bench/run.sh             # Python 入りのイメージで、速度を JIT なし、JIT あり、ネイティブで比べる (PR ごとの CI では動かさない)
 bench/run.sh kw-run      # 実行時間のうち、JIT が速くできる部分の割合を測る
 gh workflow run bench.yml   # 上の 2 つを、GitHub の aarch64 のランナーで動かす
+ci/fuzz.sh request_frames 60   # ファジングを 60 秒動かす。対象は ci/fuzz.sh list、結果は ci/fuzz.sh status
+gh workflow run heavy.yml   # 時間のかかる検査を GitHub で動かす。週 1 回、自動でも動く
 
 cargo run -p sandbox-headers   # .so の C ABI を変えたときに、crates/sandbox-ffi/include/ のヘッダーを作り直す
 
@@ -197,7 +199,7 @@ ci/php-docker.sh vendor/bin/pint php   # PHP の整形
 ci/php-docker.sh composer update       # PHP の開発用パッケージの更新
 ```
 
-カーネルのビルドの詳細は [kernel/README.md](kernel/README.md)、イメージは [images/README.md](images/README.md) を参照。
+カーネルのビルドの詳細は [kernel/README.md](kernel/README.md)、イメージは [images/README.md](images/README.md)、ファジングは [fuzz/README.md](fuzz/README.md) を参照。
 
 Rust の版は `rust-toolchain.toml` で固定している。PHP は対応する最も低い版 (8.3) で検査する。
 

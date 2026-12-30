@@ -268,7 +268,7 @@ void sandbox_result_free(sandbox_result*);       /* NULL 可 */
 - バイト列も `char*` + 長さで受け渡す。PHP の FFI は、文字列を `uint8_t*` に直接渡せないため。長さ 0 のときも、返るポインタは NULL にしない。
 - `sandbox_close` はワーカーを終了させ、回収まで待って戻る。`close` 後のポインタの使用は未定義で、PHP 側で防ぐ。`sandbox_exec` とファイル操作は、`session` が NULL なら `invalid_request` を返す。
 - C ヘッダーは `cbindgen` で生成する。FFI はプリプロセッサに対応しないため、先頭の `FFI_SCOPE` と `FFI_LIB` 以外の指令を含まない FFI 用ヘッダーも別に生成し、両者の一致を CI で確認する。
-- 公開関数は全て `catch_unwind` で包み、panic を `engine_error` に変換する。panic が PHP 側へ伝わらないようにするため、`panic = "abort"` は使わない。
+- 公開関数は全て `catch_unwind` で包み、panic を `engine_error` に変換する。panic が PHP 側へ伝わらないようにするため、`panic = "abort"` は使わない。値を返せない関数は何も返さずに終わり、結果を読む関数は空のバイト列を返す。セッションを使う処理の途中なら、VM を破棄する。panic の内容と場所は、Rust の標準の処理が PHP の stderr に書く（FPM では、設定によってログに入る）。`.so` の欠陥を調べる手掛かりになるため、止めない。
 - FFI 用ヘッダーでは、`sandbox_result_meta` / `stdout` / `stderr` の戻り値から `const` を外す。PHP の FFI は、戻り値の `const char*` を最初の NUL までの文字列に変えてしまい、バイト列を受け取れないため。
 - `.so` が確保したメモリは、必ず `.so` の解放関数で解放する。
 
@@ -632,6 +632,7 @@ php/tests/          PHPUnit
 images/
   fetch.sh          基本イメージの版と SHA-256、取得
   build-python.sh   基本イメージに Python を足した erofs イメージの作成
+fuzz/               ファジングの対象。製品とは別の workspace で、配布しない。PR ごとの CI では、壊れていないかだけを見る
 bench/              Python 入りのイメージの確認と、速度の測定。手元か手動の workflow で動かし、PR ごとの CI には入れない
 ```
 
