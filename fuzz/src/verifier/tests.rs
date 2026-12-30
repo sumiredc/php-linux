@@ -409,11 +409,11 @@ fn comparisons_keep_the_checked_page() {
     }
 }
 
-/// 照合の結果を書き換えた物は、検証器が断り、もし通しても解釈器が見つける
+/// 照合の結果か、ページを書き換えた物は、検証器が断り、もし通しても解釈器が見つける
 #[test]
 fn overwriting_the_check_is_unsafe() {
-    // MOVZ X27, #0、AND X27, XZR, XZR、MRS X27, NZCV
-    for word in [0xd280_001b, 0x8a1f_03fb, 0xd53b_421b] {
+    // MOVZ X27, #0、AND X27, XZR, XZR、MRS X27, NZCV、FMOV X17, D0
+    for word in [0xd280_001b, 0x8a1f_03fb, 0xd53b_421b, 0x9e66_0011] {
         let mut input = between_check_and_branch(word);
         assert!(!input.passes(Cpu::Aarch64), "{word:#x}");
         let is_found = |seed| {
