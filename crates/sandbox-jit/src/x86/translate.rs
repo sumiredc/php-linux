@@ -22,8 +22,10 @@ use crate::state;
 
 mod arithmetic;
 mod atomic;
+mod crypto;
 mod flags;
 mod float;
+mod float_vector;
 mod integer;
 mod memory;
 mod pins;
@@ -47,6 +49,8 @@ pub fn supports(insn: &Insn) -> bool {
     match insn {
         Insn::Float(float) => Processor::current().supports(float),
         Insn::Vector(vector) => Processor::current().supports_vector(vector),
+        Insn::FloatVector(float) => Processor::current().supports_float_vector(float),
+        Insn::Crypto(crypto) => Processor::current().supports_crypto(crypto),
         Insn::Data(_)
         | Insn::Address { .. }
         | Insn::Branch { .. }
@@ -202,6 +206,8 @@ impl Builder {
             Insn::Data(data) => self.data(data),
             Insn::Float(float) => self.float(float),
             Insn::Vector(vector) => self.vector(vector),
+            Insn::FloatVector(float) => self.float_vector(float),
+            Insn::Crypto(crypto) => self.crypto(crypto),
             Insn::Address { rd, page, offset } => {
                 let from = if page { pc & !0xfff } else { pc };
                 self.constant(rd, from.wrapping_add_signed(offset));

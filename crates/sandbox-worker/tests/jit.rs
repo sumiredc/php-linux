@@ -85,7 +85,7 @@ mod linked {
             ..Case::new("atomic")
         },
         Case {
-            // ベクトルの計算、FZ が 1 の 1 周分、NaN と範囲の外の値
+            // FZ が 1 の 1 周分、NaN と範囲の外の値
             kwemu_per_round: || float_kwemu(92),
             ..Case::new("float")
         },
@@ -123,6 +123,18 @@ mod linked {
             kwemu_per_round: || vector_kwemu(43, 3, 3 + 43 * (10 + 2)),
             ..Case::new("random-arithmetic")
         },
+        Case {
+            source: |_| random::float_vector(16),
+            // NaN などの特別な値、FZ
+            kwemu_per_round: || float_kwemu(45),
+            ..Case::new("random-float-vector")
+        },
+        Case {
+            source: |_| random::crypto(4),
+            // random-vector と同じ物
+            kwemu_per_round: || crypto_kwemu(4, 1, 1 + 4 * (10 + 2)),
+            ..Case::new("random-crypto")
+        },
     ];
 
     /// ケースの `others` 個の他に kwemu で動く、どのケースにも共通の命令の数。
@@ -155,6 +167,18 @@ mod linked {
     fn vector_kwemu(checks: u64, x86_64: u64, aarch64: u64) -> Option<u64> {
         #[cfg(target_arch = "x86_64")]
         if !(is_x86_feature_detected!("ssse3") && is_x86_feature_detected!("sse4.1")) {
+            return None;
+        }
+        common_kwemu(checks, if TRANSLATES_FLOATS { x86_64 } else { aarch64 })
+    }
+
+    /// 暗号の命令があるケースの、[`vector_kwemu`]。x86_64 では、AES-NI、PCLMULQDQ、SHA-NI のないホストなら確かめない
+    fn crypto_kwemu(checks: u64, x86_64: u64, aarch64: u64) -> Option<u64> {
+        #[cfg(target_arch = "x86_64")]
+        if !(is_x86_feature_detected!("aes")
+            && is_x86_feature_detected!("pclmulqdq")
+            && is_x86_feature_detected!("sha"))
+        {
             return None;
         }
         common_kwemu(checks, if TRANSLATES_FLOATS { x86_64 } else { aarch64 })

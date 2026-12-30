@@ -2032,17 +2032,9 @@ fn everything_else_is_left_to_kwemu() {
         0x1e222008, // fcmp s0, #0.0 の、使われない欄が 0 でない
         0x5ea1d820, // frecpe s0, s1
         0x7ee1d820, // frsqrte d0, d1
-        0x5e62fc20, // frecps d0, d1, d2
-        0x5ee2fc20, // frsqrts d0, d1, d2
         0x5ee1f820, // frecpx d0, d1
         0x7e616820, // fcvtxn s0, d1
-        0x7e70d820, // faddp d0, v1.2d
-        0x5ee0d820, // fcmeq d0, d1, #0.0
-        0x5f7ce420, // scvtf d0, d1, #4
-        0x5f7cfc20, // fcvtzs d0, d1, #4
-        0x4e61d820, // scvtf v0.2d, v1.2d
         0x0e222820, // Q が 0 の符号。スカラーの fadd s0, s1, s2 と 1 ビット違う
-        0x4e284820, // aese v0.16b, v1.16b
     ];
     for word in words {
         assert_eq!(decode(word, ALL), None, "{word:#010x}");
@@ -2133,15 +2125,187 @@ fn vector_arithmetic() {
         (0x5e230041, "スカラーの saddl"),
         (0x4f038841, "mul v1.16b, ..., v3.b[0]"),
         (0x4e439441, "sdot v1.8h, ..."),
-        (0x0ee3e041, "pmull v1.1q, v2.1d, v3.1d"),
         (0x4ea1c841, "urecpe v1.4s, v2.4s"),
         (0x2ea1c841, "ursqrte v1.2s, v2.2s"),
-        (0x4e23d441, "fadd v1.4s, v2.4s, v3.4s"),
         (0x4ea1d841, "frecpe v1.4s, v2.4s"),
         (0x1ee38441, "Q の位置が 0 のスカラー"),
         (0xcee38441, "一番上のビットが 1"),
     ] {
         assert_eq!(decode(word, ALL), None, "{what}");
+    }
+}
+
+/// ベクトルの浮動小数点の計算と、そのスカラーの形
+#[rustfmt::skip]
+#[test]
+fn vector_floats() {
+    use FloatVector::*;
+    use LaneOperand::Register;
+    use Lanes::*;
+    let place = |register, size, index| LaneOperand::Element(Element { register, size, index });
+    for (word, expected) in [
+        (0x4e23d441, Binary { lanes: Full, double: false, op: FloatLaneOp::Basic(BinaryOp::Add), rd: 1, rn: 2, rm: Register(3) }), // fadd v1.4s, v2.4s, v3.4s
+        (0x0ea3d441, Binary { lanes: Half, double: false, op: FloatLaneOp::Basic(BinaryOp::Subtract), rd: 1, rn: 2, rm: Register(3) }), // fsub v1.2s, v2.2s, v3.2s
+        (0x6e63dc41, Binary { lanes: Full, double: true, op: FloatLaneOp::Basic(BinaryOp::Multiply), rd: 1, rn: 2, rm: Register(3) }), // fmul v1.2d, v2.2d, v3.2d
+        (0x6e23fc41, Binary { lanes: Full, double: false, op: FloatLaneOp::Basic(BinaryOp::Divide), rd: 1, rn: 2, rm: Register(3) }), // fdiv v1.4s, v2.4s, v3.4s
+        (0x4e23f441, Binary { lanes: Full, double: false, op: FloatLaneOp::Basic(BinaryOp::Maximum), rd: 1, rn: 2, rm: Register(3) }), // fmax v1.4s, v2.4s, v3.4s
+        (0x4ea3f441, Binary { lanes: Full, double: false, op: FloatLaneOp::Basic(BinaryOp::Minimum), rd: 1, rn: 2, rm: Register(3) }), // fmin v1.4s, v2.4s, v3.4s
+        (0x4e23c441, Binary { lanes: Full, double: false, op: FloatLaneOp::Basic(BinaryOp::MaximumNumber), rd: 1, rn: 2, rm: Register(3) }), // fmaxnm v1.4s, v2.4s, v3.4s
+        (0x4ea3c441, Binary { lanes: Full, double: false, op: FloatLaneOp::Basic(BinaryOp::MinimumNumber), rd: 1, rn: 2, rm: Register(3) }), // fminnm v1.4s, v2.4s, v3.4s
+        (0x4e63cc41, Binary { lanes: Full, double: true, op: FloatLaneOp::MultiplyAdd { negate: false }, rd: 1, rn: 2, rm: Register(3) }), // fmla v1.2d, v2.2d, v3.2d
+        (0x4ea3cc41, Binary { lanes: Full, double: false, op: FloatLaneOp::MultiplyAdd { negate: true }, rd: 1, rn: 2, rm: Register(3) }), // fmls v1.4s, v2.4s, v3.4s
+        (0x5e23dc41, Binary { lanes: One, double: false, op: FloatLaneOp::MultiplyExtended, rd: 1, rn: 2, rm: Register(3) }), // fmulx s1, s2, s3
+        (0x7ee3d441, Binary { lanes: One, double: true, op: FloatLaneOp::Difference, rd: 1, rn: 2, rm: Register(3) }), // fabd d1, d2, d3
+        (0x4e23e441, Binary { lanes: Full, double: false, op: FloatLaneOp::Compare { compare: FloatCompare::Equal, absolute: false }, rd: 1, rn: 2, rm: Register(3) }), // fcmeq v1.4s, v2.4s, v3.4s
+        (0x7e63e441, Binary { lanes: One, double: true, op: FloatLaneOp::Compare { compare: FloatCompare::GreaterOrEqual, absolute: false }, rd: 1, rn: 2, rm: Register(3) }), // fcmge d1, d2, d3
+        (0x6ee3e441, Binary { lanes: Full, double: true, op: FloatLaneOp::Compare { compare: FloatCompare::Greater, absolute: false }, rd: 1, rn: 2, rm: Register(3) }), // fcmgt v1.2d, v2.2d, v3.2d
+        (0x7e23ec41, Binary { lanes: One, double: false, op: FloatLaneOp::Compare { compare: FloatCompare::GreaterOrEqual, absolute: true }, rd: 1, rn: 2, rm: Register(3) }), // facge s1, s2, s3
+        (0x2ea3ec41, Binary { lanes: Half, double: false, op: FloatLaneOp::Compare { compare: FloatCompare::Greater, absolute: true }, rd: 1, rn: 2, rm: Register(3) }), // facgt v1.2s, v2.2s, v3.2s
+        (0x4e23fc41, Binary { lanes: Full, double: false, op: FloatLaneOp::ReciprocalStep, rd: 1, rn: 2, rm: Register(3) }), // frecps v1.4s, v2.4s, v3.4s
+        (0x5ee3fc41, Binary { lanes: One, double: true, op: FloatLaneOp::ReciprocalRootStep, rd: 1, rn: 2, rm: Register(3) }), // frsqrts d1, d2, d3
+        (0x4fb31841, Binary { lanes: Full, double: false, op: FloatLaneOp::MultiplyAdd { negate: false }, rd: 1, rn: 2, rm: place(19, 2, 3) }), // fmla v1.4s, v2.4s, v19.s[3]
+        (0x5fd35841, Binary { lanes: One, double: true, op: FloatLaneOp::MultiplyAdd { negate: true }, rd: 1, rn: 2, rm: place(19, 3, 1) }), // fmls d1, d2, v19.d[1]
+        (0x5fa39041, Binary { lanes: One, double: false, op: FloatLaneOp::Basic(BinaryOp::Multiply), rd: 1, rn: 2, rm: place(3, 2, 1) }), // fmul s1, s2, v3.s[1]
+        (0x6fc39041, Binary { lanes: Full, double: true, op: FloatLaneOp::MultiplyExtended, rd: 1, rn: 2, rm: place(3, 3, 0) }), // fmulx v1.2d, v2.2d, v3.d[0]
+        (0x6e63d441, Pairwise { q: true, double: true, op: BinaryOp::Add, rd: 1, rn: 2, rm: 3 }), // faddp v1.2d, v2.2d, v3.2d
+        (0x2e23f441, Pairwise { q: false, double: false, op: BinaryOp::Maximum, rd: 1, rn: 2, rm: 3 }), // fmaxp v1.2s, v2.2s, v3.2s
+        (0x6ea3f441, Pairwise { q: true, double: false, op: BinaryOp::Minimum, rd: 1, rn: 2, rm: 3 }), // fminp v1.4s, v2.4s, v3.4s
+        (0x6e23c441, Pairwise { q: true, double: false, op: BinaryOp::MaximumNumber, rd: 1, rn: 2, rm: 3 }), // fmaxnmp v1.4s, v2.4s, v3.4s
+        (0x6ea3c441, Pairwise { q: true, double: false, op: BinaryOp::MinimumNumber, rd: 1, rn: 2, rm: 3 }), // fminnmp v1.4s, v2.4s, v3.4s
+        (0x7e70d841, Across { lanes: Full, double: true, op: BinaryOp::Add, rd: 1, rn: 2 }), // faddp d1, v2.2d
+        (0x7e30d841, Across { lanes: Half, double: false, op: BinaryOp::Add, rd: 1, rn: 2 }), // faddp s1, v2.2s
+        (0x7e70f841, Across { lanes: Full, double: true, op: BinaryOp::Maximum, rd: 1, rn: 2 }), // fmaxp d1, v2.2d
+        (0x7eb0c841, Across { lanes: Half, double: false, op: BinaryOp::MinimumNumber, rd: 1, rn: 2 }), // fminnmp s1, v2.2s
+        (0x6e30f841, Across { lanes: Full, double: false, op: BinaryOp::Maximum, rd: 1, rn: 2 }), // fmaxv s1, v2.4s
+        (0x6eb0f841, Across { lanes: Full, double: false, op: BinaryOp::Minimum, rd: 1, rn: 2 }), // fminv s1, v2.4s
+        (0x6e30c841, Across { lanes: Full, double: false, op: BinaryOp::MaximumNumber, rd: 1, rn: 2 }), // fmaxnmv s1, v2.4s
+        (0x6eb0c841, Across { lanes: Full, double: false, op: BinaryOp::MinimumNumber, rd: 1, rn: 2 }), // fminnmv s1, v2.4s
+        (0x4ea0f841, Unary { lanes: Full, double: false, op: FloatLaneUnary::Sign(SignOp::Absolute), rd: 1, rn: 2 }), // fabs v1.4s, v2.4s
+        (0x6ee0f841, Unary { lanes: Full, double: true, op: FloatLaneUnary::Sign(SignOp::Negate), rd: 1, rn: 2 }), // fneg v1.2d, v2.2d
+        (0x2ea1f841, Unary { lanes: Half, double: false, op: FloatLaneUnary::SquareRoot, rd: 1, rn: 2 }), // fsqrt v1.2s, v2.2s
+        (0x4e218841, Unary { lanes: Full, double: false, op: FloatLaneUnary::Round { rounding: Rounding::Nearest, exact: false }, rd: 1, rn: 2 }), // frintn v1.4s, v2.4s
+        (0x4ea18841, Unary { lanes: Full, double: false, op: FloatLaneUnary::Round { rounding: Rounding::Up, exact: false }, rd: 1, rn: 2 }), // frintp v1.4s, v2.4s
+        (0x4e219841, Unary { lanes: Full, double: false, op: FloatLaneUnary::Round { rounding: Rounding::Down, exact: false }, rd: 1, rn: 2 }), // frintm v1.4s, v2.4s
+        (0x4ee19841, Unary { lanes: Full, double: true, op: FloatLaneUnary::Round { rounding: Rounding::Zero, exact: false }, rd: 1, rn: 2 }), // frintz v1.2d, v2.2d
+        (0x6e218841, Unary { lanes: Full, double: false, op: FloatLaneUnary::Round { rounding: Rounding::NearestAway, exact: false }, rd: 1, rn: 2 }), // frinta v1.4s, v2.4s
+        (0x6e219841, Unary { lanes: Full, double: false, op: FloatLaneUnary::Round { rounding: Rounding::Current, exact: true }, rd: 1, rn: 2 }), // frintx v1.4s, v2.4s
+        (0x6ea19841, Unary { lanes: Full, double: false, op: FloatLaneUnary::Round { rounding: Rounding::Current, exact: false }, rd: 1, rn: 2 }), // frinti v1.4s, v2.4s
+        (0x4e21a841, Unary { lanes: Full, double: false, op: FloatLaneUnary::ToInteger { rounding: Rounding::Nearest, unsigned: false, fraction: 0 }, rd: 1, rn: 2 }), // fcvtns v1.4s, v2.4s
+        (0x6ee1a841, Unary { lanes: Full, double: true, op: FloatLaneUnary::ToInteger { rounding: Rounding::Up, unsigned: true, fraction: 0 }, rd: 1, rn: 2 }), // fcvtpu v1.2d, v2.2d
+        (0x4e21b841, Unary { lanes: Full, double: false, op: FloatLaneUnary::ToInteger { rounding: Rounding::Down, unsigned: false, fraction: 0 }, rd: 1, rn: 2 }), // fcvtms v1.4s, v2.4s
+        (0x2ea1b841, Unary { lanes: Half, double: false, op: FloatLaneUnary::ToInteger { rounding: Rounding::Zero, unsigned: true, fraction: 0 }, rd: 1, rn: 2 }), // fcvtzu v1.2s, v2.2s
+        (0x6e21c841, Unary { lanes: Full, double: false, op: FloatLaneUnary::ToInteger { rounding: Rounding::NearestAway, unsigned: true, fraction: 0 }, rd: 1, rn: 2 }), // fcvtau v1.4s, v2.4s
+        (0x4e61d841, Unary { lanes: Full, double: true, op: FloatLaneUnary::FromInteger { unsigned: false, fraction: 0 }, rd: 1, rn: 2 }), // scvtf v1.2d, v2.2d
+        (0x6f3fe441, Unary { lanes: Full, double: false, op: FloatLaneUnary::FromInteger { unsigned: true, fraction: 1 }, rd: 1, rn: 2 }), // ucvtf v1.4s, v2.4s, #0x1
+        (0x5f40e441, Unary { lanes: One, double: true, op: FloatLaneUnary::FromInteger { unsigned: false, fraction: 64 }, rd: 1, rn: 2 }), // scvtf d1, d2, #0x40
+        (0x4f7cfc41, Unary { lanes: Full, double: true, op: FloatLaneUnary::ToInteger { rounding: Rounding::Zero, unsigned: false, fraction: 4 }, rd: 1, rn: 2 }), // fcvtzs v1.2d, v2.2d, #0x4
+        (0x7f20fc41, Unary { lanes: One, double: false, op: FloatLaneUnary::ToInteger { rounding: Rounding::Zero, unsigned: true, fraction: 32 }, rd: 1, rn: 2 }), // fcvtzu s1, s2, #0x20
+        (0x5ee0c841, Unary { lanes: One, double: true, op: FloatLaneUnary::CompareZero(ZeroCompare::Greater), rd: 1, rn: 2 }), // fcmgt d1, d2, #0.0
+        (0x6ea0c841, Unary { lanes: Full, double: false, op: FloatLaneUnary::CompareZero(ZeroCompare::GreaterOrEqual), rd: 1, rn: 2 }), // fcmge v1.4s, v2.4s, #0.0
+        (0x4ea0d841, Unary { lanes: Full, double: false, op: FloatLaneUnary::CompareZero(ZeroCompare::Equal), rd: 1, rn: 2 }), // fcmeq v1.4s, v2.4s, #0.0
+        (0x7ea0d841, Unary { lanes: One, double: false, op: FloatLaneUnary::CompareZero(ZeroCompare::LessOrEqual), rd: 1, rn: 2 }), // fcmle s1, s2, #0.0
+        (0x4ee0e841, Unary { lanes: Full, double: true, op: FloatLaneUnary::CompareZero(ZeroCompare::Less), rd: 1, rn: 2 }), // fcmlt v1.2d, v2.2d, #0.0
+        (0x0e217841, Lengthen { high: false, from: Format::Half, rd: 1, rn: 2 }), // fcvtl v1.4s, v2.4h
+        (0x4e617841, Lengthen { high: true, from: Format::Single, rd: 1, rn: 2 }), // fcvtl2 v1.2d, v2.4s
+        (0x0e616841, Shorten { high: false, from: Format::Double, rd: 1, rn: 2 }), // fcvtn v1.2s, v2.2d
+        (0x4e216841, Shorten { high: true, from: Format::Single, rd: 1, rn: 2 }), // fcvtn2 v1.8h, v2.4s
+    ] {
+        assert_eq!(decode(word, ALL), Some(Insn::FloatVector(expected)), "{word:#010x}");
+    }
+    for (word, what) in [
+        // 任せる物と、後の版の拡張
+        (0x4ea1d841, "frecpe v1.4s, v2.4s"),
+        (0x5ee1d841, "frecpe d1, d2"),
+        (0x6ee1d841, "frsqrte v1.2d, v2.2d"),
+        (0x5ea1f841, "frecpx s1, s2"),
+        (0x4ea1c841, "urecpe v1.4s, v2.4s"),
+        (0x2ea1c841, "ursqrte v1.2s, v2.2s"),
+        (0x2e616841, "fcvtxn v1.2s, v2.2d"),
+        (0x6e616841, "fcvtxn2 v1.4s, v2.2d"),
+        (0x7e616841, "fcvtxn s1, d2"),
+        (0x4e21e841, "frint32z v1.4s, v2.4s"),
+        (0x6e61f841, "frint64x v1.2d, v2.2d"),
+        (0x0e431441, "fadd v1.4h, v2.4h, v3.4h"),
+        (0x0e23ec41, "fmlal v1.2s, v2.2h, v3.2h"),
+        (0x6e83e441, "fcadd v1.4s, v2.4s, v3.4s, #90"),
+        (0x6e83c441, "fcmla v1.4s, v2.4s, v3.4s, #0"),
+        (0xce63c041, "sm3partw1 v1.4s, v2.4s, v3.4s"),
+        (0xcec08441, "sm4e v1.4s, v2.4s"),
+        // 未割り当ての符号
+        (0x0e63d441, "fadd v1.1d, v2.1d, v3.1d"),
+        (0x5e23d441, "スカラーの fadd s1, s2, s3"),
+        (0x4ea3dc41, "fmulx の size の上位が 1"),
+        (0x4e23ec41, "facge の U が 0"),
+        (0x2e63d441, "faddp v1.1d, ..."),
+        (0x7e23d441, "スカラーの faddp s1, s2, s3"),
+        (0x4e30f841, "fmaxv の U が 0"),
+        (0x6e70f841, "fmaxv d1, v2.2d"),
+        (0x2e30f841, "fmaxv s1, v2.2s"),
+        (0x6e30d841, "faddv"),
+        (0x7eb0d841, "faddp d1 の size の上位が 1"),
+        (0x5e218841, "スカラーの frintn"),
+        (0x5ea0f841, "スカラーの fabs"),
+        (0x6e617841, "fcvtl2 の U が 1"),
+        (0x5e616841, "スカラーの fcvtn"),
+        (0x0e61d841, "scvtf v1.1d, v2.1d"),
+        (0x0f7ce441, "scvtf v1.1d, v2.1d, #4"),
+        (0x4f1fe441, "scvtf v1.8h, v2.8h, #1"),
+        (0x0fc31041, "fmla v1.1d, v2.1d, v3.d[0]"),
+        (0x4fe31041, "fmla v1.2d, ... の L が 1"),
+        (0x4f031041, "fmla v1.8h, ..., v3.h[0]"),
+        (0x4f431041, "fmla の size が 01"),
+        (0x6fa31041, "fmla (要素) の U が 1"),
+    ] {
+        assert_eq!(decode(word, ALL), None, "{what}");
+    }
+}
+
+#[rustfmt::skip]
+#[test]
+fn cryptographic_extensions() {
+    use Crypto::*;
+    for (word, feature, expected) in [
+        (0x4e284841, Features::AES, Aes { op: AesOp::Encrypt, rd: 1, rn: 2 }), // aese v1.16b, v2.16b
+        (0x4e285841, Features::AES, Aes { op: AesOp::Decrypt, rd: 1, rn: 2 }), // aesd v1.16b, v2.16b
+        (0x4e286841, Features::AES, Aes { op: AesOp::MixColumns, rd: 1, rn: 2 }), // aesmc v1.16b, v2.16b
+        (0x4e287841, Features::AES, Aes { op: AesOp::InverseMixColumns, rd: 1, rn: 2 }), // aesimc v1.16b, v2.16b
+        (0x0ee3e041, Features::PMULL, Multiply { high: false, rd: 1, rn: 2, rm: 3 }), // pmull v1.1q, v2.1d, v3.1d
+        (0x4ee3e041, Features::PMULL, Multiply { high: true, rd: 1, rn: 2, rm: 3 }), // pmull2 v1.1q, v2.2d, v3.2d
+        (0x5e030041, Features::SHA1, Sha1Hash { op: Sha1Op::Choose, rd: 1, rn: 2, rm: 3 }), // sha1c q1, s2, v3.4s
+        (0x5e031041, Features::SHA1, Sha1Hash { op: Sha1Op::Parity, rd: 1, rn: 2, rm: 3 }), // sha1p q1, s2, v3.4s
+        (0x5e032041, Features::SHA1, Sha1Hash { op: Sha1Op::Majority, rd: 1, rn: 2, rm: 3 }), // sha1m q1, s2, v3.4s
+        (0x5e280841, Features::SHA1, Sha1Rotate { rd: 1, rn: 2 }), // sha1h s1, s2
+        (0x5e033041, Features::SHA1, Sha1Start { rd: 1, rn: 2, rm: 3 }), // sha1su0 v1.4s, v2.4s, v3.4s
+        (0x5e281841, Features::SHA1, Sha1Finish { rd: 1, rn: 2 }), // sha1su1 v1.4s, v2.4s
+        (0x5e034041, Features::SHA2, Sha256Hash { second: false, rd: 1, rn: 2, rm: 3 }), // sha256h q1, q2, v3.4s
+        (0x5e035041, Features::SHA2, Sha256Hash { second: true, rd: 1, rn: 2, rm: 3 }), // sha256h2 q1, q2, v3.4s
+        (0x5e282841, Features::SHA2, Sha256Start { rd: 1, rn: 2 }), // sha256su0 v1.4s, v2.4s
+        (0x5e036041, Features::SHA2, Sha256Finish { rd: 1, rn: 2, rm: 3 }), // sha256su1 v1.4s, v2.4s, v3.4s
+        (0xce638041, Features::SHA512, Sha512Hash { second: false, rd: 1, rn: 2, rm: 3 }), // sha512h q1, q2, v3.2d
+        (0xce638441, Features::SHA512, Sha512Hash { second: true, rd: 1, rn: 2, rm: 3 }), // sha512h2 q1, q2, v3.2d
+        (0xcec08041, Features::SHA512, Sha512Start { rd: 1, rn: 2 }), // sha512su0 v1.2d, v2.2d
+        (0xce638841, Features::SHA512, Sha512Finish { rd: 1, rn: 2, rm: 3 }), // sha512su1 v1.2d, v2.2d, v3.2d
+        (0xce031041, Features::SHA3, ExclusiveOr { rd: 1, rn: 2, rm: 3, ra: 4 }), // eor3 v1.16b, v2.16b, v3.16b, v4.16b
+        (0xce231041, Features::SHA3, ClearExclusiveOr { rd: 1, rn: 2, rm: 3, ra: 4 }), // bcax v1.16b, v2.16b, v3.16b, v4.16b
+        (0xce638c41, Features::SHA3, RotateExclusiveOr { rd: 1, rn: 2, rm: 3 }), // rax1 v1.2d, v2.2d, v3.2d
+        (0xce83fc41, Features::SHA3, ExclusiveOrRotate { rd: 1, rn: 2, rm: 3, amount: 63 }), // xar v1.2d, v2.2d, v3.2d, #0x3f
+    ] {
+        assert_eq!(decode(word, feature), Some(Insn::Crypto(expected)), "{word:#010x}");
+        assert_eq!(decode(word, ALL.without(feature)), None, "{word:#010x}");
+    }
+    for word in [
+        0x4e684841, // aese の size が 01
+        0x0e284841, // aese の Q が 0
+        0x4e288841, // aese の隣
+        0x5e037041, // sha256su1 の隣
+        0x5e430041, // sha1c の size が 01
+        0x5e283841, // sha256su0 の隣
+        0xce63c041, // sm3partw1
+        0xcec08441, // sm4e
+        0xce431041, // sm3ss1
+        0x0ea3e041, // pmull v1.2d, v2.2s, v3.2s
+    ] {
+        assert_eq!(decode(word, ALL), None, "{word:#010x}");
     }
 }
 

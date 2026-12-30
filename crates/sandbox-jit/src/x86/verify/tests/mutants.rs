@@ -180,6 +180,9 @@ fn alter_inst(inst: &mut Inst, rng: &mut Rng) {
         | Inst::Shuffle { dst, src, .. }
         | Inst::Packed { dst, src, .. }
         | Inst::WidenPacked { dst, src, .. }
+        | Inst::Aes { dst, src, .. }
+        | Inst::CarrylessMultiply { dst, src }
+        | Inst::Sha256 { dst, src, .. }
         | Inst::CompareFloat { a: dst, b: src, .. } => {
             *(if rng.below(2) == 0 { dst } else { src }) = xmm(rng);
         }
@@ -270,7 +273,12 @@ fn each_broken_place_of_a_translation_is_refused_or_safe() {
                 value: crate::insn::SystemValue::Register(crate::insn::SystemRegister::Flags),
             });
         }
+        // 要素ごとに同じ並びを繰り返す長い物は、CI では片方だけにする
+        let repeats = matches!(insn, Insn::FloatVector(_)) && rounds(1) == 1;
         for metered in [false, true] {
+            if repeats && !metered {
+                continue;
+            }
             let translation = translated(&insns, metered);
             let program = Program::from_translation(&translation);
             assert_eq!(program.translation(), translation, "{insn:?}");

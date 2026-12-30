@@ -22,7 +22,8 @@ pub mod verify;
 
 use crate::features::Features;
 
-/// ゲストで有効な拡張 `guest` のうち、変換してよい物。どれも、ホストの拡張を使わずに変換する
+/// ゲストで有効な拡張 `guest` のうち、変換してよい物。ホストの拡張が要る命令は、[`translate::supports`] が命令ごとに
+/// 確かめる
 pub fn usable(guest: Features) -> Features {
     guest
 }
@@ -129,6 +130,29 @@ pub enum PackedOp {
     MinimumUnsigned,
     /// PMULLW、PMULLD (SSE4.1)。積の下位。[`Lane::Byte`] はない
     Multiply,
+}
+
+/// `src` は、最後に混ぜる鍵
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AesOp {
+    /// AESENC
+    Encrypt,
+    /// AESENCLAST。MixColumns をしない
+    EncryptLast,
+    /// AESDECLAST
+    DecryptLast,
+    /// AESIMC。鍵はなく、`src` の InvMixColumns を `dst` に書く
+    InverseMix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sha256Op {
+    /// SHA256RNDS2。XMM0 の下位の 2 つの入力で 2 回進める
+    Rounds,
+    /// SHA256MSG1
+    Start,
+    /// SHA256MSG2
+    Finish,
 }
 
 /// 演算の幅。32 ビットの結果は、64 ビットにゼロ拡張して書かれる
@@ -514,6 +538,23 @@ pub enum Inst {
         dst: Xmm,
         src: Xmm,
     },
+    /// AESENC など (AES-NI)
+    Aes {
+        op: AesOp,
+        dst: Xmm,
+        src: Xmm,
+    },
+    /// PCLMULQDQ。`dst` と `src` の下位 64 ビットの、桁上がりのない積
+    CarrylessMultiply {
+        dst: Xmm,
+        src: Xmm,
+    },
+    /// SHA256RNDS2 など (SHA-NI)
+    Sha256 {
+        op: Sha256Op,
+        dst: Xmm,
+        src: Xmm,
+    },
     /// STMXCSR
     StoreControl {
         mem: Mem,
@@ -742,6 +783,9 @@ impl Inst {
             | Self::Shuffle { .. }
             | Self::Packed { .. }
             | Self::WidenPacked { .. }
+            | Self::Aes { .. }
+            | Self::CarrylessMultiply { .. }
+            | Self::Sha256 { .. }
             | Self::XmmToGpr { .. }
             | Self::DoubleToInteger { .. }
             | Self::StoreControl { .. }
@@ -815,6 +859,9 @@ impl Inst {
             | Self::Shuffle { .. }
             | Self::Packed { .. }
             | Self::WidenPacked { .. }
+            | Self::Aes { .. }
+            | Self::CarrylessMultiply { .. }
+            | Self::Sha256 { .. }
             | Self::GprToXmm { .. }
             | Self::IntegerToFloat { .. }
             | Self::StoreControl { .. }
@@ -882,6 +929,9 @@ impl Inst {
             | Self::Shuffle { .. }
             | Self::Packed { .. }
             | Self::WidenPacked { .. }
+            | Self::Aes { .. }
+            | Self::CarrylessMultiply { .. }
+            | Self::Sha256 { .. }
             | Self::DoubleToInteger { .. }
             | Self::IntegerToFloat { .. }
             | Self::Jump { .. }
@@ -899,12 +949,24 @@ impl Inst {
             | Self::DoubleToInteger { src, .. }
             | Self::HalfToSingle { src, .. }
             | Self::SingleToHalf { src, .. }
-            | Self::WidenPacked { src, .. } => [Some(src), None, None],
+            | Self::WidenPacked { src, .. }
+            | Self::Aes {
+                op: AesOp::InverseMix,
+                src,
+                ..
+            } => [Some(src), None, None],
             Self::Float { dst, src, .. }
             | Self::Shuffle { dst, src, .. }
             | Self::Packed { dst, src, .. }
+            | Self::Aes { dst, src, .. }
+            | Self::CarrylessMultiply { dst, src }
             | Self::ConvertFloat { dst, src, .. }
             | Self::RoundFloat { dst, src, .. } => [Some(dst), Some(src), None],
+            // 2 回分の入力は、必ず XMM0 から読む
+            Self::Sha256 { op, dst, src } => {
+                let input = matches!(op, Sha256Op::Rounds).then_some(Xmm::Xmm0);
+                [Some(dst), Some(src), input]
+            }
             Self::CompareFloat { a, b, .. } => [Some(a), Some(b), None],
             Self::MultiplyAdd { dst, a, b, .. } => [Some(dst), Some(a), Some(b)],
             Self::IntegerToFloat { dst, .. } => [Some(dst), None, None],
@@ -922,6 +984,9 @@ impl Inst {
             | Self::Shuffle { dst, .. }
             | Self::Packed { dst, .. }
             | Self::WidenPacked { dst, .. }
+            | Self::Aes { dst, .. }
+            | Self::CarrylessMultiply { dst, .. }
+            | Self::Sha256 { dst, .. }
             | Self::MultiplyAdd { dst, .. }
             | Self::ConvertFloat { dst, .. }
             | Self::RoundFloat { dst, .. }
@@ -979,6 +1044,9 @@ impl Inst {
             | Self::Shuffle { .. }
             | Self::Packed { .. }
             | Self::WidenPacked { .. }
+            | Self::Aes { .. }
+            | Self::CarrylessMultiply { .. }
+            | Self::Sha256 { .. }
             | Self::DoubleToInteger { .. }
             | Self::IntegerToFloat { .. }
             | Self::StoreControl { .. }
@@ -1102,6 +1170,9 @@ impl Inst {
             | Self::Shuffle { .. }
             | Self::Packed { .. }
             | Self::WidenPacked { .. }
+            | Self::Aes { .. }
+            | Self::CarrylessMultiply { .. }
+            | Self::Sha256 { .. }
             | Self::DoubleToInteger { .. }
             | Self::IntegerToFloat { .. }
             | Self::StoreControl { .. }

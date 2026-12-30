@@ -73,6 +73,10 @@ pub enum Insn {
     },
     /// スカラーの浮動小数点
     Float(Float),
+    /// ベクトルの浮動小数点
+    FloatVector(FloatVector),
+    /// AES、SHA など
+    Crypto(Crypto),
     /// ベクトルの移動、並べ替え、論理演算、整数の計算
     Vector(Vector),
     /// LD1〜LD4、ST1〜ST4、LD1R〜LD4R
@@ -1035,6 +1039,183 @@ pub enum NarrowOp {
     Saturate { from: bool, to: bool },
 }
 
+/// ベクトルの浮動小数点の計算と、そのスカラーの形。FPCR に従い、起きた例外を FPSR に足す。
+///
+/// 書かない残りの上位は 0 になる。`double` なら要素は倍精度、違えば単精度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatVector {
+    /// FADD、FMLA、FCMEQ など。`rn` と `rm` の、同じ位置の要素から
+    Binary {
+        lanes: Lanes,
+        double: bool,
+        op: FloatLaneOp,
+        rd: u8,
+        rn: u8,
+        /// 要素の指定は、積を作る演算だけにある
+        rm: LaneOperand,
+    },
+    /// FADDP、FMAXP など。`rm:rn` の、隣り合う 2 つずつから
+    Pairwise {
+        q: bool,
+        double: bool,
+        op: BinaryOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// 全ての要素から 1 つを作る。FMAXV などの単精度の 4 つと、スカラーの FADDP などの 2 つ。隣どうしから順にまとめる
+    Across {
+        lanes: Lanes,
+        double: bool,
+        op: BinaryOp,
+        rd: u8,
+        rn: u8,
+    },
+    /// FNEG、FRINTN、SCVTF など
+    Unary {
+        lanes: Lanes,
+        double: bool,
+        op: FloatLaneUnary,
+        rd: u8,
+        rn: u8,
+    },
+    /// FCVTL。`rn` の下位か、`high` なら上位の 64 ビットの要素を、`from` の次に広い精度にする
+    Lengthen {
+        high: bool,
+        from: Format,
+        rd: u8,
+        rn: u8,
+    },
+    /// FCVTN。`from` の要素を次に狭い精度にして、下位の 64 ビットに書く。`high` なら上位に書き、下位は残る
+    Shorten {
+        high: bool,
+        from: Format,
+        rd: u8,
+        rn: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatLaneOp {
+    Basic(BinaryOp),
+    /// FMULX。無限大と 0 の積を、例外なしに ±2 にする
+    MultiplyExtended,
+    /// FMLA と、`negate` なら FMLS。`rd` ± `rn` × `rm` を 1 回だけ丸める
+    MultiplyAdd {
+        negate: bool,
+    },
+    /// FABD。差の絶対値
+    Difference,
+    /// FCMEQ、FACGE (`absolute`) など。成り立てば全てのビットが 1、違うか NaN があれば 0
+    Compare {
+        compare: FloatCompare,
+        absolute: bool,
+    },
+    /// FRECPS: 2 - `rn` × `rm`。無限大と 0 の積は 0 と見る。1 回だけ丸める
+    ReciprocalStep,
+    /// FRSQRTS: (3 - `rn` × `rm`) ÷ 2
+    ReciprocalRootStep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatCompare {
+    /// quiet NaN では IOC を立てない。他の 2 つは立てる
+    Equal,
+    GreaterOrEqual,
+    Greater,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatLaneUnary {
+    /// FABS、FNEG。NaN でもビットを変えるだけで、FPCR によらない
+    Sign(SignOp),
+    SquareRoot,
+    /// [`Float::Round`] と同じ
+    Round {
+        rounding: Rounding,
+        exact: bool,
+    },
+    /// 同じ幅の整数にする。[`Float::ToInteger`] と同じ
+    ToInteger {
+        rounding: Rounding,
+        unsigned: bool,
+        fraction: u8,
+    },
+    /// 同じ幅の整数から。[`Float::FromInteger`] と同じ
+    FromInteger {
+        unsigned: bool,
+        fraction: u8,
+    },
+    CompareZero(ZeroCompare),
+}
+
+/// 暗号の拡張。FPCR と FPSR には関係しない。32 ビットか 64 ビットの要素の 0 番目が、レジスタの一番下にある
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Crypto {
+    /// AESE など
+    Aes { op: AesOp, rd: u8, rn: u8 },
+    /// PMULL、PMULL2 (`high`)。64 ビットの要素の、桁上がりのない積
+    Multiply { high: bool, rd: u8, rn: u8, rm: u8 },
+    /// SHA1C、SHA1P、SHA1M。`rd` が a〜d、`rn` の一番下が e、`rm` が 4 回分の入力
+    Sha1Hash { op: Sha1Op, rd: u8, rn: u8, rm: u8 },
+    /// SHA1H。一番下の 32 ビットを左に 30 回し、残りは 0 にする
+    Sha1Rotate { rd: u8, rn: u8 },
+    /// SHA1SU0
+    Sha1Start { rd: u8, rn: u8, rm: u8 },
+    /// SHA1SU1
+    Sha1Finish { rd: u8, rn: u8 },
+    /// SHA256H は a〜d が `rd`、e〜h が `rn` で、新しい a〜d を作る。`second` の SHA256H2 は a〜d が `rn`、
+    /// e〜h が `rd` で、新しい e〜h を作る。`rm` は 4 回分の入力
+    Sha256Hash {
+        second: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// SHA256SU0
+    Sha256Start { rd: u8, rn: u8 },
+    /// SHA256SU1
+    Sha256Finish { rd: u8, rn: u8, rm: u8 },
+    /// SHA512H、SHA512H2 (`second`)
+    Sha512Hash {
+        second: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// SHA512SU0
+    Sha512Start { rd: u8, rn: u8 },
+    /// SHA512SU1
+    Sha512Finish { rd: u8, rn: u8, rm: u8 },
+    /// EOR3: rn ^ rm ^ ra
+    ExclusiveOr { rd: u8, rn: u8, rm: u8, ra: u8 },
+    /// BCAX: rn ^ (rm & !ra)
+    ClearExclusiveOr { rd: u8, rn: u8, rm: u8, ra: u8 },
+    /// RAX1: 64 ビットの要素ごとに、rn ^ (rm を左に 1 回した値)
+    RotateExclusiveOr { rd: u8, rn: u8, rm: u8 },
+    /// XAR: 64 ビットの要素ごとに、rn ^ rm を右に `amount` 回す
+    ExclusiveOrRotate { rd: u8, rn: u8, rm: u8, amount: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AesOp {
+    /// AESE。`rd` ^ `rn` に、ShiftRows と SubBytes をする
+    Encrypt,
+    /// AESD。その逆の変換をする
+    Decrypt,
+    /// AESMC。`rn` の MixColumns
+    MixColumns,
+    /// AESIMC
+    InverseMixColumns,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sha1Op {
+    Choose,
+    Parity,
+    Majority,
+}
+
 /// 構造体の読み書き。フォールトした命令は何も変えない。番地は揃っていなくてよい
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Structure {
@@ -1100,6 +1281,24 @@ impl Insn {
             Self::Atomic { .. } | Self::CompareSwap { .. } => Features::LSE,
             Self::Float(Float::ToJavaScript { .. }) => Features::JSCVT,
             Self::Vector(Vector::Arithmetic(Arithmetic::Dot { .. })) => Features::DOTPROD,
+            Self::Crypto(crypto) => match crypto {
+                Crypto::Aes { .. } => Features::AES,
+                Crypto::Multiply { .. } => Features::PMULL,
+                Crypto::Sha1Hash { .. }
+                | Crypto::Sha1Rotate { .. }
+                | Crypto::Sha1Start { .. }
+                | Crypto::Sha1Finish { .. } => Features::SHA1,
+                Crypto::Sha256Hash { .. }
+                | Crypto::Sha256Start { .. }
+                | Crypto::Sha256Finish { .. } => Features::SHA2,
+                Crypto::Sha512Hash { .. }
+                | Crypto::Sha512Start { .. }
+                | Crypto::Sha512Finish { .. } => Features::SHA512,
+                Crypto::ExclusiveOr { .. }
+                | Crypto::ClearExclusiveOr { .. }
+                | Crypto::RotateExclusiveOr { .. }
+                | Crypto::ExclusiveOrRotate { .. } => Features::SHA3,
+            },
             _ => Features::NONE,
         }
     }

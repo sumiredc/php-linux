@@ -6,9 +6,19 @@ pub struct Features(u64);
 
 impl Features {
     pub const NONE: Self = Self(0);
+    /// AESE など
+    pub const AES: Self = Self(1 << 0);
+    /// 64 ビットの要素の PMULL
+    pub const PMULL: Self = Self(1 << 1);
+    pub const SHA1: Self = Self(1 << 2);
+    /// SHA256H など
+    pub const SHA2: Self = Self(1 << 3);
     pub const CRC32: Self = Self(1 << 4);
     /// CAS、SWP、LDADD など
     pub const LSE: Self = Self(1 << 5);
+    pub const SHA512: Self = Self(1 << 6);
+    /// EOR3、RAX1 など
+    pub const SHA3: Self = Self(1 << 7);
     /// FJCVTZS
     pub const JSCVT: Self = Self(1 << 8);
     /// SDOT、UDOT

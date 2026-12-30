@@ -463,6 +463,31 @@ impl Assembler {
                 let opcode = [0x0f, 0x38, opcode];
                 self.op(W32, &opcode, Field::Xmm(dst), Rm::Xmm(src));
             }
+            Inst::Aes { op, dst, src } => {
+                let opcode = match op {
+                    AesOp::Encrypt => 0xdc,
+                    AesOp::EncryptLast => 0xdd,
+                    AesOp::DecryptLast => 0xdf,
+                    AesOp::InverseMix => 0xdb,
+                };
+                self.code.push(0x66);
+                let opcode = [0x0f, 0x38, opcode];
+                self.op(W32, &opcode, Field::Xmm(dst), Rm::Xmm(src));
+            }
+            Inst::CarrylessMultiply { dst, src } => {
+                self.code.push(0x66);
+                self.op(W32, &[0x0f, 0x3a, 0x44], Field::Xmm(dst), Rm::Xmm(src));
+                self.code.push(0); // どちらも下位の半分
+            }
+            Inst::Sha256 { op, dst, src } => {
+                let opcode = match op {
+                    Sha256Op::Rounds => 0xcb,
+                    Sha256Op::Start => 0xcc,
+                    Sha256Op::Finish => 0xcd,
+                };
+                let opcode = [0x0f, 0x38, opcode];
+                self.op(W32, &opcode, Field::Xmm(dst), Rm::Xmm(src));
+            }
             Inst::StoreControl { mem } => {
                 self.op(W32, &[0x0f, 0xae], Field::Digit(3), Rm::Mem(mem));
             }

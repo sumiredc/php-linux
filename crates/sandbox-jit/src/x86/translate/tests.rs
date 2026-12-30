@@ -4,11 +4,12 @@ use super::flags::test_of;
 use super::float::{fp_flags, mxcsr};
 use super::*;
 use crate::insn::{
-    Access, AccessOp, AcrossOp, AddressMode, Advance, Arithmetic, AtomicOp, BinaryOp, BitfieldOp,
-    Data, DataRegisters, Element, ElementSource, ExclusiveOp, Extend as GuestExtend, Float, Format,
+    Access, AccessOp, AcrossOp, AddressMode, Advance, AesOp, Arithmetic, AtomicOp, BinaryOp,
+    BitfieldOp, Crypto, Data, DataRegisters, Element, ElementSource, ExclusiveOp,
+    Extend as GuestExtend, Float, FloatCompare, FloatLaneOp, FloatLaneUnary, FloatVector, Format,
     IntegerRegister, LaneCompare, LaneOp, LaneOperand, LaneShift, LaneUnary, Lanes, LogicOp,
-    NarrowOp, Operand, PairOp, Part, PermuteOp, Place, Rounding, Shape, Shift, SignOp, Structure,
-    UnaryOp as Bits, Vector, VectorLogic, WidenOp, ZeroCompare,
+    NarrowOp, Operand, PairOp, Part, PermuteOp, Place, Rounding, Sha1Op, Shape, Shift, SignOp,
+    Structure, UnaryOp as Bits, Vector, VectorLogic, WidenOp, ZeroCompare,
 };
 use crate::x86::decode::decode;
 
@@ -93,7 +94,7 @@ pub fn with_side_exit(
 }
 
 /// 変換できる命令の形の数。[`any`] の番号
-const FORMS: usize = 71;
+const FORMS: usize = 81;
 
 const ATOMICS: [AtomicOp; 9] = [
     AtomicOp::Add,
@@ -397,9 +398,9 @@ fn any(form: usize, below: &mut dyn FnMut(usize) -> usize) -> Insn {
             let size = below(4) as u8;
             let count = 1 + below(4) as u8;
             let (shape, size) = match (form, link) {
-                (67, false) => (Shape::Whole { q: sf }, size),
-                (67, true) if count > 1 => (Shape::Interleaved { q: sf || size == 3 }, size),
-                (68, false) => (
+                (68, false) => (Shape::Whole { q: sf }, size),
+                (68, true) if count > 1 => (Shape::Interleaved { q: sf || size == 3 }, size),
+                (69, false) => (
                     Shape::One {
                         index: below(16 >> size) as u8,
                     },
@@ -422,6 +423,8 @@ fn any(form: usize, below: &mut dyn FnMut(usize) -> usize) -> Insn {
                 },
             });
         }
+        70..78 => return Insn::FloatVector(any_float_vector(form - 70, below)),
+        78 | 79 => return Insn::Crypto(any_crypto(below)),
         38 => Data::Crc32 {
             castagnoli: sub,
             size: below(4) as u8,
@@ -984,6 +987,210 @@ fn any_float(
     }
 }
 
+/// ベクトルの浮動小数点
+fn any_float_vector(form: usize, below: &mut dyn FnMut(usize) -> usize) -> FloatVector {
+    let [rd, rn] = [(); 2].map(|()| below(32) as u8);
+    let rm = [rd, rn, below(32) as u8][below(3)];
+    let [double, flag, other] = [(); 3].map(|()| below(2) == 0);
+    let lanes = match below(3) {
+        0 => Lanes::One,
+        1 if !double => Lanes::Half,
+        _ => Lanes::Full,
+    };
+    let basic = [
+        BinaryOp::Add,
+        BinaryOp::Subtract,
+        BinaryOp::Multiply,
+        BinaryOp::Divide,
+        BinaryOp::Maximum,
+        BinaryOp::Minimum,
+        BinaryOp::MaximumNumber,
+        BinaryOp::MinimumNumber,
+    ][below(8)];
+    let rounding = [
+        Rounding::Nearest,
+        Rounding::Up,
+        Rounding::Down,
+        Rounding::Zero,
+        Rounding::NearestAway,
+        Rounding::Current,
+    ][below(6)];
+    let fraction = if flag {
+        0
+    } else {
+        1 + below(if double { 64 } else { 32 }) as u8
+    };
+    match form {
+        0..4 => {
+            let size = 2 + u8::from(double);
+            let element = LaneOperand::Element(Element {
+                register: rm,
+                size,
+                index: below(16 >> size) as u8,
+            });
+            let (op, by_element) = match form {
+                0 => (FloatLaneOp::Basic(basic), basic == BinaryOp::Multiply),
+                1 => (FloatLaneOp::MultiplyAdd { negate: other }, true),
+                2 => {
+                    let compare = [
+                        FloatCompare::Equal,
+                        FloatCompare::GreaterOrEqual,
+                        FloatCompare::Greater,
+                    ][below(3)];
+                    let absolute = other && compare != FloatCompare::Equal;
+                    (FloatLaneOp::Compare { compare, absolute }, false)
+                }
+                _ => match below(4) {
+                    0 => (FloatLaneOp::MultiplyExtended, true),
+                    1 => (FloatLaneOp::Difference, false),
+                    2 => (FloatLaneOp::ReciprocalStep, false),
+                    _ => (FloatLaneOp::ReciprocalRootStep, false),
+                },
+            };
+            FloatVector::Binary {
+                lanes,
+                double,
+                op,
+                rd,
+                rn,
+                rm: if by_element && flag {
+                    element
+                } else {
+                    LaneOperand::Register(rm)
+                },
+            }
+        }
+        4 if flag => FloatVector::Pairwise {
+            q: double || other,
+            double,
+            op: basic,
+            rd,
+            rn,
+            rm,
+        },
+        4 => FloatVector::Across {
+            lanes: if double || other {
+                Lanes::Full
+            } else {
+                Lanes::Half
+            },
+            double,
+            op: [
+                BinaryOp::Maximum,
+                BinaryOp::Minimum,
+                BinaryOp::MaximumNumber,
+                BinaryOp::MinimumNumber,
+            ][below(4)],
+            rd,
+            rn,
+        },
+        5 | 6 => FloatVector::Unary {
+            lanes,
+            double,
+            op: match (form, below(4)) {
+                (5, 0) => FloatLaneUnary::Sign(if flag {
+                    SignOp::Absolute
+                } else {
+                    SignOp::Negate
+                }),
+                (5, 1) => FloatLaneUnary::SquareRoot,
+                (5, 2) => FloatLaneUnary::CompareZero(
+                    [
+                        ZeroCompare::Greater,
+                        ZeroCompare::GreaterOrEqual,
+                        ZeroCompare::Equal,
+                        ZeroCompare::LessOrEqual,
+                        ZeroCompare::Less,
+                    ][below(5)],
+                ),
+                (5, _) => FloatLaneUnary::Round {
+                    rounding,
+                    exact: rounding == Rounding::Current && flag,
+                },
+                (_, 0) => FloatLaneUnary::FromInteger {
+                    unsigned: other,
+                    fraction,
+                },
+                _ => FloatLaneUnary::ToInteger {
+                    rounding: if fraction > 0 || rounding == Rounding::Current {
+                        Rounding::Zero
+                    } else {
+                        rounding
+                    },
+                    unsigned: other,
+                    fraction,
+                },
+            },
+            rd,
+            rn,
+        },
+        _ if flag => FloatVector::Lengthen {
+            high: other,
+            from: if double { Format::Single } else { Format::Half },
+            rd,
+            rn,
+        },
+        _ => FloatVector::Shorten {
+            high: other,
+            from: if double {
+                Format::Double
+            } else {
+                Format::Single
+            },
+            rd,
+            rn,
+        },
+    }
+}
+
+fn any_crypto(below: &mut dyn FnMut(usize) -> usize) -> Crypto {
+    let [rd, rn, ra] = [(); 3].map(|()| below(32) as u8);
+    let rm = [rd, rn, below(32) as u8][below(3)];
+    let second = below(2) == 0;
+    match below(16) {
+        0 | 1 => Crypto::Aes {
+            op: [
+                AesOp::Encrypt,
+                AesOp::Decrypt,
+                AesOp::MixColumns,
+                AesOp::InverseMixColumns,
+            ][below(4)],
+            rd,
+            rn,
+        },
+        2 => Crypto::Multiply {
+            high: second,
+            rd,
+            rn,
+            rm,
+        },
+        3 => Crypto::Sha1Hash {
+            op: [Sha1Op::Choose, Sha1Op::Parity, Sha1Op::Majority][below(3)],
+            rd,
+            rn,
+            rm,
+        },
+        4 => Crypto::Sha1Rotate { rd, rn },
+        5 => Crypto::Sha1Start { rd, rn, rm },
+        6 => Crypto::Sha1Finish { rd, rn },
+        7 => Crypto::Sha256Hash { second, rd, rn, rm },
+        8 => Crypto::Sha256Start { rd, rn },
+        9 => Crypto::Sha256Finish { rd, rn, rm },
+        10 => Crypto::Sha512Hash { second, rd, rn, rm },
+        11 => Crypto::Sha512Start { rd, rn },
+        12 => Crypto::Sha512Finish { rd, rn, rm },
+        13 if second => Crypto::ExclusiveOr { rd, rn, rm, ra },
+        13 => Crypto::ClearExclusiveOr { rd, rn, rm, ra },
+        14 => Crypto::RotateExclusiveOr { rd, rn, rm },
+        _ => Crypto::ExclusiveOrRotate {
+            rd,
+            rn,
+            rm,
+            amount: below(64) as u8,
+        },
+    }
+}
+
 /// ブロックを終える物は少なくする
 pub fn random_insn(below: &mut dyn FnMut(usize) -> usize) -> Insn {
     let form = match below(4 * FORMS) {
@@ -1008,7 +1215,7 @@ fn samples(arithmetic: usize) -> Vec<Insn> {
     (0..FORMS)
         // 浮動小数点とベクトルは、1 つの形に多くの演算がある
         .flat_map(|form| {
-            let many = (42..56).contains(&form) || (57..70).contains(&form);
+            let many = (42..56).contains(&form) || (57..80).contains(&form);
             let count = if form == 67 {
                 arithmetic
             } else if many {
@@ -1060,12 +1267,20 @@ fn missing_host_features_leave_instructions_to_kwemu() {
     let supports = |processor: Processor, insn: &Insn| match insn {
         Insn::Float(float) => processor.supports(float),
         Insn::Vector(vector) => processor.supports_vector(vector),
+        Insn::FloatVector(float) => processor.supports_float_vector(float),
+        Insn::Crypto(crypto) => processor.supports_crypto(crypto),
         _ => true,
     };
     let insns = samples(1500);
     assert!(insns.iter().all(|insn| supports(all, insn)));
     // 残した拡張だけで動くことを、作った機械語で確かめる
     for processor in [
+        Processor { aes: false, ..all },
+        Processor {
+            pclmulqdq: false,
+            ..all
+        },
+        Processor { sha: false, ..all },
         Processor {
             ssse3: false,
             ..all
@@ -1138,9 +1353,11 @@ fn the_longest_blocks_fit() {
         rn: 30,
         rm: 29,
     });
-    let multiply = 0x4f7f_d823; // sqrdmulh v3.8h, v1.8h, v15.h[7]
-    let multiply = crate::decode::decode(multiply, crate::features::Features::NONE).unwrap();
-    let longest = [longest, lookup, multiply].into_iter().chain(structures);
+    // sqrdmulh v3.8h, v1.8h, v15.h[7] と、fmulx v3.4s, v1.4s, v2.4s
+    let multiplies = [0x4f7f_d823, 0x4e22_dc23]
+        .map(|word| crate::decode::decode(word, crate::features::Features::NONE).unwrap());
+    let longest = [longest, lookup].into_iter().chain(multiplies);
+    let longest = longest.chain(structures);
     for insn in samples(1500).into_iter().chain(longest) {
         let count = if insn.ends_block() { 1 } else { MAX_INSNS };
         for metered in [false, true] {

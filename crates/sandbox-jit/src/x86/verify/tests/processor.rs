@@ -177,7 +177,7 @@ fn random_inst(rng: &mut Rng) -> Inst {
     let imm = rng.pick(&[0, 1, -1, 127, -128, 0xfff, i32::MAX, i32::MIN]);
     let few = rng.below(2) == 0; // OF は 1 のときだけ決まる
     let count = 1 + rng.below(if few { 2 } else { bits - 1 }) as u8;
-    match rng.below(39) {
+    match rng.below(42) {
         0 => Inst::Move { width, dst, src },
         1 => Inst::MoveImmediate {
             dst,
@@ -278,6 +278,7 @@ fn random_inst(rng: &mut Rng) -> Inst {
         23..32 => random_float(rng, width, dst),
         32..34 => random_shuffle(rng),
         34..38 => random_packed(rng),
+        38..41 => random_crypto(rng),
         _ => rng.pick(&[
             Inst::ComplementCarry,
             Inst::FlagsToAh,
@@ -318,6 +319,31 @@ fn random_packed(rng: &mut Rng) -> Inst {
         }
     } else {
         Inst::Packed { op, lane, dst, src }
+    };
+    if Processor::current().runs(&inst) {
+        inst
+    } else {
+        Inst::ClearXmm { reg: dst }
+    }
+}
+
+fn random_crypto(rng: &mut Rng) -> Inst {
+    let [dst, src] = [(); 2].map(|()| rng.pick(&[Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2]));
+    let aes = rng.pick(&[
+        AesOp::Encrypt,
+        AesOp::EncryptLast,
+        AesOp::DecryptLast,
+        AesOp::InverseMix,
+    ]);
+    let sha256 = rng.pick(&[Sha256Op::Rounds, Sha256Op::Start, Sha256Op::Finish]);
+    let inst = match rng.below(8) {
+        0..4 => Inst::Aes { op: aes, dst, src },
+        4 => Inst::CarrylessMultiply { dst, src },
+        _ => Inst::Sha256 {
+            op: sha256,
+            dst,
+            src,
+        },
     };
     if Processor::current().runs(&inst) {
         inst
