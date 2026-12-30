@@ -1,0 +1,14 @@
+--- a/crates/sandbox-ffi/src/lib.rs
++++ b/crates/sandbox-ffi/src/lib.rs
+@@ -55,5 +55,10 @@
+         let mut result = Self {
+             meta: outcome.meta(),
+-            stdout: outcome.stdout,
++            stdout: {
++                let mut stdout = Vec::with_capacity(outcome.stdout.len() + 1);
++                // SAFETY: わざと入れた欠陥
++                unsafe { stdout.set_len(outcome.stdout.len()) };
++                stdout
++            },
+             stderr: outcome.stderr,
+         };

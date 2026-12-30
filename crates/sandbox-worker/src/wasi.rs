@@ -327,8 +327,8 @@ impl Host {
         if &name != INITRD_NAME || self.wasi.initrd.borrow().is_none() {
             return Err(Errno::Noent);
         }
-        self.wasi.initrd_position.set(0);
         self.memory.write_u32(opened, INITRD)?;
+        self.wasi.initrd_position.set(0);
         Ok(())
     }
 
@@ -593,6 +593,15 @@ mod tests {
         assert_eq!(bytes(&host, 100, 10), b"0123456789");
         host.fd_read(INITRD, 0, 1, 16).unwrap();
         assert_eq!(host.memory.read_u32(16_u32), Ok(0));
+
+        // 失敗したら、読む位置も戻さない
+        host.memory.write(200_u32, b"initrd").unwrap();
+        assert_eq!(host.path_open(3, 200, 6, u32::MAX), Err(Errno::Fault));
+        host.fd_read(INITRD, 0, 1, 16).unwrap();
+        assert_eq!(host.memory.read_u32(16_u32), Ok(0));
+        host.path_open(3, 200, 6, 16).unwrap();
+        host.fd_read(INITRD, 0, 1, 16).unwrap();
+        assert_eq!(host.memory.read_u32(16_u32), Ok(4));
 
         host.fd_close(INITRD).unwrap();
         assert_eq!(host.fd_close(INITRD), Err(Errno::Badf));

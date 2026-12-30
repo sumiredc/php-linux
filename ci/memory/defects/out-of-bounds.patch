@@ -1,0 +1,9 @@
+--- a/crates/sandbox-ffi/src/lib.rs
++++ b/crates/sandbox-ffi/src/lib.rs
+@@ -154,4 +154,6 @@
+         (true, _) => refused("が NULL なのに、長さが 0 ではない"),
+         (_, len) if len > isize::MAX as usize => refused("の長さが正しくない"),
++        // SAFETY: わざと入れた欠陥
++        _ if name == "stdin_data" => Ok(unsafe { slice::from_raw_parts(data.cast(), len + 16) }),
+         // SAFETY: 呼び出し側が保証する。長さは上で確かめた
+         _ => Ok(unsafe { slice::from_raw_parts(data.cast(), len) }),

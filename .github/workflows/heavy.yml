@@ -8,7 +8,7 @@ on:
       job:
         description: 動かす検査
         type: choice
-        options: [all, fuzz, php, frankenphp]
+        options: [all, fuzz, php, frankenphp, endurance, memory]
         default: all
   # 60 日間リポジトリに動きがないと、GitHub が止める
   schedule:
@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       targets: ${{ steps.list.outputs.targets }}
+      kernel: ${{ steps.list.outputs.kernel }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,7 +41,8 @@ jobs:
       - id: list
         run: |
           targets=$(ci/fuzz.sh list | jq -Rnc '[inputs]')
-          echo "targets=$targets" | tee -a "$GITHUB_OUTPUT"
+          kernel=$(ci/fuzz.sh list kernel | jq -Rnc '[inputs]')
+          printf 'targets=%s\nkernel=%s\n' "$targets" "$kernel" | tee -a "$GITHUB_OUTPUT"
 
   fuzz:
     needs: fuzz-targets
@@ -50,13 +52,16 @@ jobs:
         target: ${{ fromJSON(needs.fuzz-targets.outputs.targets) }}
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20 # 動かす 5 分の他は、イメージと対象のビルド
+    # 動かす 5 分の他は、イメージと対象のビルド。カーネルは、キャッシュがなければビルドからになる
+    timeout-minutes: ${{ contains(fromJSON(needs.fuzz-targets.outputs.kernel), matrix.target) && 50 || 20 }}
     env:
       TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - if: contains(fromJSON(needs.fuzz-targets.outputs.kernel), matrix.target)
+        uses: ./.github/actions/kernel
       - run: ci/fuzz.sh "$TARGET" 300
       - if: always()
         run: ci/fuzz.sh status | tee -a "$GITHUB_STEP_SUMMARY"
@@ -70,7 +75,7 @@ jobs:
 
   # php と frankenphp のジョブで使う lib/ を 1 度だけ作る
   php-lib:
-    if: github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'php' || inputs.job == 'frankenphp'
+    if: github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'php' || inputs.job == 'frankenphp' || inputs.job == 'endurance'
     strategy:
       fail-fast: false
       matrix:
@@ -143,3 +148,46 @@ jobs:
           key: php-lib-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}
           fail-on-cache-miss: true
       - run: ci/php-docker.sh --frankenphp "$VERSION"
+
+  # 1 つの PHP プロセスで VM を使い続ける (php/tests/Endurance/README.md)。1 万回は手元で動かす
+  endurance:
+    needs: php-lib
+    # php と同じく、片方の CPU のビルドが失敗しても、もう片方は動かす
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'endurance') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: lib
+          key: php-lib-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - run: ci/endurance.sh --lib 1000
+      - if: always()
+        run: ci/endurance.sh status | tee -a "$GITHUB_STEP_SUMMARY"
+      # 測った値だけで、バイナリは含まない。時間切れは cancelled になる
+      - if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: endurance-${{ runner.arch }}
+          path: php/tests/Endurance/out/
+          if-no-files-found: ignore
+
+  # .so のメモリ検査 (ci/memory/README.md)
+  memory:
+    if: github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/kernel
+      - run: ci/memory.sh

@@ -188,13 +188,21 @@ impl Vm {
                 entry(kernel);
             }
         })?;
-        let exit = self.schedule(first);
+        let exit = self.schedule(first, |previous, next| {
+            // SAFETY: self は、タスクを全て捨てるまで生きている。2 つの値はカーネルが
+            // メモリのアドレスとして使うだけで、範囲外なら trap になる
+            self.task(move || unsafe { w2c_kernel_ret_from_fork(kernel, previous, next) })
+        });
         self.host.handle.set_tasks(0);
         exit
     }
 
-    /// タスクを 1 つずつ、カーネルが指定した順に動かす。
-    fn schedule(&self, first: Task<Event>) -> io::Result<Exit> {
+    /// タスクを 1 つずつ、カーネルが指定した順に動かす。`fork` は、新しいタスクを作る。
+    fn schedule(
+        &self,
+        first: Task<Event>,
+        fork: impl Fn(u64, u64) -> io::Result<Task<Event>>,
+    ) -> io::Result<Exit> {
         let mut parked = HashMap::new();
         let mut current = first;
         loop {
@@ -220,12 +228,7 @@ impl Vm {
                 if parked.len() >= self.max_tasks {
                     return Ok(Exit::TooManyTasks);
                 }
-                let kernel = self.kernel.0.as_ptr();
-                // SAFETY: self は、タスクを全て捨てるまで生きている。2 つの値はカーネルが
-                // メモリのアドレスとして使うだけで、範囲外なら trap になる
-                self.task(move || unsafe {
-                    w2c_kernel_ret_from_fork(kernel, switch.previous, switch.next);
-                })?
+                fork(switch.previous, switch.next)?
             } else if let Some(next) = next {
                 next
             } else {
@@ -400,8 +403,8 @@ host_functions! {
     }
 }
 
-#[cfg(all(test, kernel_linked))]
-mod hostile;
+#[cfg(any(all(test, kernel_linked), feature = "fuzzing"))]
+pub(crate) mod hostile;
 
 #[cfg(all(test, kernel_linked))]
 pub(crate) mod tests {

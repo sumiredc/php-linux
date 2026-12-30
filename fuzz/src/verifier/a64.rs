@@ -360,6 +360,8 @@ fn decode(word: u32) -> Option<Kind> {
     };
     let used = match kind {
         Kind::Vector(form) => refine(word, form).is_some(),
+        // V レジスタには、非特権の形 (LDTR) がない
+        Kind::Memory(Memory::Unscaled) if word >> 26 & 1 == 1 && word >> 11 & 1 == 1 => false,
         Kind::Memory(Memory::Scaled | Memory::Unscaled | Memory::Indexed) => {
             load_kind(word >> 30, bits(word, 22, 2))
         }

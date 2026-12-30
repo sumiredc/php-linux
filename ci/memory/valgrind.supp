@@ -1,0 +1,13 @@
+# 1 つの項目は、漏れたメモリの確保を、最も内側の関数から順に並べた物。.so のフレームに一致しないように、
+# 途中を飛ばす ... を使わず、関数か、PHP の実行ファイルを必ず指定する。
+{
+   PHPUnit が exit() で終わるときに、PHP 8.3 が残す PHP のオブジェクト。.so を使わないテスト (ConfigTest) でも出る
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:malloc
+   fun:__zend_malloc
+   fun:zend_objects_new
+   fun:object_init_ex
+   obj:/usr/bin/php8.3
+   fun:execute_ex
+}

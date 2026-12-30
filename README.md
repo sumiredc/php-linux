@@ -228,6 +228,8 @@ bench/run.sh             # Python 入りのイメージで、速度を JIT な�
 bench/run.sh kw-run      # 実行時間のうち、JIT が速くできる部分の割合を測る
 gh workflow run bench.yml   # 上の 2 つを、GitHub の aarch64 のランナーで動かす
 ci/fuzz.sh request_frames 60   # ファジングを 60 秒動かす。対象は ci/fuzz.sh list、結果は ci/fuzz.sh status
+ci/memory.sh             # .so のメモリ検査 (AddressSanitizer と Valgrind)
+ci/endurance.sh 1000     # 1 つの PHP プロセスで VM を使い続け、プロセス、fd、メモリ、ファイルが残らないことを確かめる
 gh workflow run heavy.yml   # 時間のかかる検査を GitHub で動かす。週 1 回、自動でも動く
 
 cargo run -p sandbox-headers   # .so の C ABI を変えたときに、crates/sandbox-ffi/include/ のヘッダーを作り直す
@@ -236,7 +238,7 @@ ci/php-docker.sh vendor/bin/pint php   # PHP の整形
 ci/php-docker.sh composer update       # PHP の開発用パッケージの更新
 ```
 
-カーネルのビルドの詳細は [kernel/README.md](kernel/README.md)、イメージは [images/README.md](images/README.md)、ファジングは [fuzz/README.md](fuzz/README.md) を参照。
+カーネルのビルドの詳細は [kernel/README.md](kernel/README.md)、イメージは [images/README.md](images/README.md)、ファジングは [fuzz/README.md](fuzz/README.md)、連続実行の検査は [php/tests/Endurance/README.md](php/tests/Endurance/README.md)、メモリ検査は [ci/memory/README.md](ci/memory/README.md) を参照。
 
 Rust の版は `rust-toolchain.toml` で固定している。PR ごとの CI では、PHP は対応する最も低い版 (8.3) で検査する。8.3〜8.6 の NTS と ZTS、8.5 (NTS) と 8.6 (ZTS) の PHP-FPM は、`heavy.yml` の `php` で検査する。版とイメージは `ci/php-versions.Dockerfile` に置く。FrankenPHP は `heavy.yml` の `frankenphp` で検査し、イメージは `ci/frankenphp.Dockerfile` に置く。
 

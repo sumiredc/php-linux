@@ -231,12 +231,12 @@ fn change_settings(input: &mut Input, rng: &mut Rng) {
         u64::MAX,
     ];
     let random = rng.next();
-    match rng.below(5) {
+    match rng.below(8) {
         0 => input.page = rng.pick(&PAGES),
         1 => input.page = random >> rng.below(64),
         2 => input.place = rng.pick(&[0, 1, 1023, random as u16 % 1024]),
         3 => input.link = rng.pick(&[0, u16::MAX, random as u16]),
-        // 拡張は、1 つだけない物と、いくつもない物
+        // 拡張は、1 つだけない物と、いくつもない物。欠陥が、特定の拡張と命令の組でしか出ないため、多めに試す
         _ => {
             let bits = rng.pick(&[0, 1 << (random % 10), random as u16 & 0x3ff]);
             if rng.below(2) == 0 {
@@ -331,6 +331,14 @@ mod tests {
         (0xd500_0000..0xd540_0000)
             .step_by(61)
             .for_each(fuzzing::check_word);
+        // ベクトルの読み書き、リテラルの PRFM、汎用レジスタの読み書きと PRFM
+        for (first, last) in [
+            (0x3c00_0000, 0x3dff_ffff),
+            (0xd800_0000, 0xd8ff_ffff),
+            (0xf800_0000, 0xf9ff_ffff),
+        ] {
+            (first..=last).step_by(4099).for_each(fuzzing::check_word);
+        }
         let mut rng = Rng(3);
         (0..30_000).for_each(|_| fuzzing::check_word(random_insn(&mut rng)));
     }

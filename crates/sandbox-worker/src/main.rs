@@ -1,5 +1,8 @@
 //! ワーカーの実行ファイル。`.so` が起動する。中身は [`sandbox_worker::worker`]。
 
+#[cfg(feature = "fuzzing")]
+compile_error!("機能 fuzzing は、ファジングの入口を公開する。製品には入れない");
+
 /// initramfs と起動引数は、ビルド時に埋め込む。カーネルと必ず同じ版になり、実行時に
 /// ファイルを探したり開いたりしなくて済む。
 #[cfg(kernel_linked)]

@@ -15,6 +15,20 @@ ci/fuzz.sh request_frames fuzz/out/request_frames/crashes/crash-...   # クラ�
 | `reply_frames` | ワーカー → PHP のフレームの解読 |
 | `jit_translate_x86_64`、`jit_translate_aarch64` | ゲストの任意の命令 → 解読 → その CPU の機械語への変換 → 検証器。機械語は動かさないため、どちらの CPU でも両方を試せる |
 | `jit_verify_x86_64`、`jit_verify_aarch64` | 変えた機械語か任意のバイト列 → 検証器 → 通った物だけを解釈器で動かし、決まりを破らないこと。機械語は動かさないため、どちらの CPU でも両方を試せる |
+| `host_calls` | 乗っ取られたカーネルからの、全てのホスト関数の呼び出しの列。タスクの切り替えを含む |
+| `vsock` | 同じカーネルと、ホスト側の利用者による、vsock の接続の操作の列。決まりから別に求めた姿と比べる |
+| `host_jit` | 同じカーネルからの、JIT につなぐ 4 つの関数の呼び出しの列。ページテーブルとゲストのコードも壊す |
+
+下の 3 つはカーネルとリンクするため、先に `kernel/build.sh` を実行する。中身は `crates/sandbox-worker/src/` の `hostile.rs` (共通)、`vm/hostile.rs`、`vsock/hostile.rs`、`jit/hostile.rs` にあり、カーネル CI の `cargo test` も、種と乱数で動かす。それぞれが何を欠陥とするかも、そこに書く。
+
+ゲストのメモリは AddressSanitizer に見えない。外側は、手前の 1 MiB と、後ろの予約の終わりまでにアクセスできないため、はみ出すと「アクセス違反」と出て、入力が残る。内側は、引数で指定されていない所が変わっていないかを、呼び出しごとに比べる。
+
+VM が止まる (trap など) のは、正しい拒否で、欠陥ではない。入力ごとに VM を作り直し、一部の入力は 2 回動かして、結果が同じことを確かめる。時計と乱数の値は、比べる前に消す。
+
+次の物は、下の 3 つの対象では試していない。
+
+- 競合: 1 つのスレッドだけで動く。`Handle` を別のスレッドから触る操作は、呼び出しの合間にだけ入る。
+- JIT のコード領域が一杯になり、全て捨てて作り直す所: 1 つの入力では、そこまで変換が増えない。
 
 ## 止める、続ける
 
@@ -43,16 +57,17 @@ ci/fuzz.sh request_frames fuzz/out/request_frames/crashes/crash-...   # クラ�
 
 `fuzz/src/bin/<対象>.rs` を置く。一覧、`heavy.yml`、PR の検査には自動で入る。必要なら次も足す。
 
-- crate への依存: `fuzz/Cargo.toml` に書く。`sandbox-worker` は `kernel/out` があるときだけカーネルとリンクする。
+- crate への依存: `fuzz/Cargo.toml` に書く。
+- カーネル: `fuzz/Cargo.toml` に、`required-features = ["kernel"]` の付いた `[[bin]]` を書く。`heavy.yml` も、その対象だけでカーネルを用意する。カーネルなしではビルドが失敗する。
 - cargo-fuzz の指定: 対象のファイルに `// cargo-fuzz: --sanitizer none` のように 1 行で書く。AddressSanitizer を外すのは、`unsafe` なコードを通らない対象だけにする。メモリの上限は、1 秒ごとにしか調べなくなる。
 - libFuzzer の指定: 対象のファイルに `// libfuzzer: -max_len=4096` のように 1 行で書く。
-- AddressSanitizer の指定: 対象のファイルに、C の関数 `__asan_default_options` を定義する。
-- 種: `fuzz/seeds/<対象>/` に小さな物を置く。種は、次で作り直す (このコンテナには C++ のコンパイラーがないため、libFuzzer を空の物で代える)。
+- AddressSanitizer の指定: 対象のファイルに、C の関数 `__asan_default_options` を定義する。カーネルが要る対象は `kernel_asan_options!` を使う。
+- 種: `fuzz/seeds/<対象>/` に小さな物を置く。カーネルが要らない対象の種は、次で作り直す (このコンテナには C++ のコンパイラーがないため、libFuzzer を空の物で代える)。
 
   ```sh
   ci/local.sh run 'ar rcs /tmp/libfuzzer.a; CUSTOM_LIBFUZZER_PATH=/tmp/libfuzzer.a UPDATE_SEEDS=1 cargo test --manifest-path fuzz/Cargo.toml --lib'
   ```
-- カーネル: `heavy.yml` の `fuzz` ジョブに、`uses: ./.github/actions/kernel` を足す。
+- 種 (カーネルが要る対象): 操作の読み方を変えたら、新しく集めた `corpus/` から、多くの辺を通る物を 12〜20 個選び直す。libFuzzer の `-set_cover_merge=1` と `-merge_control_file` で、入力ごとに通った所が分かる。
 
 ## JIT の対象
 
@@ -68,7 +83,7 @@ ci/local.sh run "export ALL_WORDS=1; $in_fuzz no_bit"
 
 ## 検証器の対象
 
-変換器の作った短いブロックの、命令の削除、複製、入れ替え、他のブロックからの写し、分岐先 (命令の途中を含む)、レジスタ、即値、任意のビット、付随情報を変える。変異は、8 回まで試して検証器を通った物を選ぶ (4 回に 1 回は 1 度だけ)。終わりに、通った入力の割合を出す。約 4 割が通る。libFuzzer の元の変異による任意のバイト列は、ほとんど通らない。
+変換器の作った短いブロックの、命令の削除、複製、入れ替え、他のブロックからの写し、分岐先 (命令の途中を含む)、レジスタ、即値、任意のビット、付随情報を変える。変異は、8 回まで試して検証器を通った物を選ぶ (4 回に 1 回は 1 度だけ)。終わりに、通った入力の割合を出す。x86_64 は約 4 割、aarch64 は約 3 割が通る。libFuzzer の元の変異による任意のバイト列は、ほとんど通らない。
 
 通った物は `fuzz/src/verifier/` の解釈器で、初期状態を 4 通り作って動かす。どれも、ホストの値 (状態やページの番地、残っているレジスタ、残りの命令数) だけが違う 2 台で動かし、次を失敗にする。
 
@@ -107,4 +122,4 @@ nightly の版は `rust-toolchain.toml`、cargo-fuzz の版は `ci/fuzz.Dockerfi
 
 ## ライセンス
 
-対象は配布しない。libFuzzer と AddressSanitizer は Apache-2.0 WITH LLVM-exception で、例外の条項が GPLv2 のコードとのリンクを認めている。他の依存関係は MIT で使える (iced-x86 は MIT)。
+対象は配布しない。libFuzzer と AddressSanitizer は Apache-2.0 WITH LLVM-exception で、例外の条項が GPLv2 のコードとのリンクを認めている。ワーカーとカーネル (GPL-2.0-only) の他の依存関係は MIT で使える (iced-x86 は MIT)。

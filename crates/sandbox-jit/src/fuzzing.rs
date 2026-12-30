@@ -76,6 +76,17 @@ const EXTENSIONS: [(u32, u32, Features); 21] = [
     (0, 0, Features::NONE),                     // 他は全て、拡張ではない
 ];
 
+/// 何もしない命令の符号 (決まったビット、その位置)。Arm の説明書と kwemu に照らした物で、解読器はこの外を NOP にしない
+const NOPS: [(u32, u32); 7] = [
+    (0xd503_201f, 0xffff_f01f), // ヒント。未割り当ての物も含む
+    (0xd503_309f, 0xffff_f0df), // DSB、DMB
+    (0xd503_30df, 0xffff_f0ff), // ISB
+    (0xd800_0000, 0xff00_0000), // PRFM (リテラル)
+    (0xf980_0000, 0xffc0_0000), // PRFM [Xn, #即値]
+    (0xf880_0000, 0xffe0_0c00), // PRFUM。書き戻す形と、非特権の形はない
+    (0xf8a0_4800, 0xffe0_4c00), // PRFM [Xn, Xm]
+];
+
 thread_local! {
     static HOST: Cell<Option<u64>> = const { Cell::new(None) };
 }
@@ -134,8 +145,8 @@ const AARCH64: Host = Host {
     },
     number_link: arm64::stubs::number_link,
     aim_stub: arm64::stubs::aim_stub,
-    // 課金の分岐 (TBNZ) の届く距離
-    longest: 32 << 10,
+    // 見つかった一番長い物 (13,336 バイト。fuzz/seeds/) に、少し余裕を足した。長くする変更をしたら、確かめて上げる
+    longest: 14 << 10,
 };
 
 /// 命令を解読し、`cpu` の機械語に変換して、置く前と同じ手順で検証器に通す。
@@ -254,14 +265,18 @@ fn check_decode(word: u32, enabled: Features) -> Option<Insn> {
     let expected = known.filter(|insn| enabled.contains(insn.features()));
     assert_eq!(insn, expected, "{word:#010x}");
     if let Some(insn) = known {
-        check_extension(word, &insn);
+        check_form(word, &insn);
         // 速さのため、1 語につき 1 ビットだけ試す。どのビットになるかは、語で決まる
         check_bit(word, &insn, word.wrapping_mul(0x9e37_79b9) >> 27);
     }
     insn
 }
 
-fn check_extension(word: u32, insn: &Insn) {
+fn check_form(word: u32, insn: &Insn) {
+    assert!(
+        *insn != Insn::Nop || is_nop(word),
+        "{word:#010x} は NOP ではない"
+    );
     let found = EXTENSIONS
         .iter()
         .find(|(fixed, mask, _)| word & mask == *fixed);
@@ -270,6 +285,10 @@ fn check_extension(word: u32, insn: &Insn) {
         Some(insn.features()),
         "{word:#010x} の拡張: {insn:x?}"
     );
+}
+
+fn is_nop(word: u32) -> bool {
+    NOPS.iter().any(|(fixed, mask)| word & mask == *fixed)
 }
 
 /// `word` のビット `at` を、解読器が読み飛ばしていないか。読み飛ばすと、kwemu では違法な語を受け付けうる
@@ -281,32 +300,31 @@ fn check_bit(word: u32, insn: &Insn, at: u32) {
     );
 }
 
-/// 1 語の拡張と全てのビットを、[`check()`] と同じように確かめる
+/// 1 語の符号の形と全てのビットを、[`check()`] と同じように確かめる
 pub fn check_word(word: u32) {
     if let Some(insn) = decode(word, EVERY) {
-        check_extension(word, &insn);
+        check_form(word, &insn);
         (0..32).for_each(|at| check_bit(word, &insn, at));
     }
 }
 
 /// 1 つだけ変えても、同じ意味の、正しい符号になりうるビット。Arm の説明書と kwemu に照らした物だけを書く
 fn ignored(word: u32, insn: &Insn) -> u32 {
-    let is_load_store = word >> 27 & 1 == 1 && word >> 25 & 1 == 0;
     match *insn {
-        // PRFM の全ての欄と、リテラルの形との違い
-        Insn::Nop if is_load_store => 0x21ff_ffff,
-        // ヒントとバリアの番号と、その 2 つの違い
-        Insn::Nop => 0x1fe0,
+        Insn::Nop => (0..32)
+            .map(|at| 1 << at)
+            .filter(|bit| is_nop(word ^ bit))
+            .sum(),
         Insn::ClearExclusive => 0xf00,
         // SVC の番号
         Insn::Syscall => 0xffff << 5,
         // RET と BR
         Insn::BranchRegister { .. } => 1 << 22,
-        // 0 を返す ID レジスタの番号
+        // 0 を返す ID レジスタの番号。CRm が 8 以上の物は、解読しない
         Insn::ReadSystem {
-            value: SystemValue::Constant(_),
+            value: SystemValue::Constant(0),
             ..
-        } => 0xfe0,
+        } if word >> 12 & 0x7f == 0 => 0x7e0,
         // 順序の指定。CPU が 1 つなので、意味は変わらない
         Insn::Exclusive { .. } => 1 << 15,
         Insn::CompareSwap { .. } => 1 << 22 | 1 << 15,
@@ -322,12 +340,16 @@ fn ignored(word: u32, insn: &Insn) -> u32 {
             address: AddressMode::Indexed { .. },
             ..
         }) => 1 << 12,
-        // LDUR、LDTR と、距離が 0 の LDR
+        // LDUR、LDTR (汎用レジスタだけ) と、距離が 0 の LDR
         Insn::Access(Access {
             address: AddressMode::Offset { offset, .. },
             aligned: false,
+            data,
             ..
-        }) => 1 << 11 | u32::from(offset == 0) << 24,
+        }) => {
+            let has_unprivileged = matches!(data, DataRegisters::General(_)) && word >> 24 & 1 == 0;
+            u32::from(has_unprivileged) << 11 | u32::from(offset == 0) << 24
+        }
         Insn::Data(data) => match data {
             // 0 のシフト
             Data::AddSub {
