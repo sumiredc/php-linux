@@ -8,7 +8,7 @@ on:
       job:
         description: 動かす検査
         type: choice
-        options: [all, fuzz]
+        options: [all, fuzz, php]
         default: all
   # 60 日間リポジトリに動きがないと、GitHub が止める
   schedule:
@@ -67,3 +67,53 @@ jobs:
           name: crashes-${{ matrix.target }}-${{ runner.arch }}
           path: fuzz/out/${{ matrix.target }}/crashes/
           if-no-files-found: ignore
+
+  # 版ごとのジョブで使う lib/ を 1 度だけ作る
+  php-lib:
+    if: github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'php'
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45 # カーネルのキャッシュがないときの上限
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/kernel
+      - run: rustup toolchain install # 版は rust-toolchain.toml に従う
+      - run: images/fetch.sh
+      - run: ci/ffi.sh build
+      # artifact は実行権限を保たないため、tar にまとめる。
+      # ヘッダーに入る .so の絶対パスは、どのランナーでも同じ
+      - run: tar -czf lib.tar.gz lib
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: php-lib-${{ matrix.runner }}
+          path: lib.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  php:
+    needs: php-lib
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [8.3-nts, 8.3-zts, 8.4-nts, 8.4-zts, 8.5-nts, 8.5-zts, 8.6-nts, 8.6-zts]
+        runner: [ubuntu-latest]
+        include: # FPM も動かす 2 つ
+          - { version: 8.5-nts, runner: ubuntu-24.04-arm }
+          - { version: 8.6-zts, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: php-lib-${{ matrix.runner }}
+      - run: tar -xzf lib.tar.gz
+      - run: ci/php-docker.sh --php "$VERSION"

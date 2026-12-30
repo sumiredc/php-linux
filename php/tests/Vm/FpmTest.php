@@ -7,11 +7,13 @@ namespace PhpLinux\Tests\Vm;
 use PhpLinux\Tests\ChildPhp;
 use PhpLinux\Tests\Fpm;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 
 /**
  * README の「PHP-FPM」の設定で、本物の FPM から VM を使う。FPM は root で起動し、メモリを測るテスト以外は 1 つを使い回す。
  */
+#[Group('fpm')]
 final class FpmTest extends TestCase
 {
     private const int CHILDREN = 2;

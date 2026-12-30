@@ -7,6 +7,7 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates libcap2-bin php8.3-cli php8.3-fpm php8.3-mbstring php8.3-xml unzip \
   && rm -rf /var/lib/apt/lists/* \
   && chmod u+s /usr/sbin/php-fpm8.3
+ENV SANDBOX_FPM=php-fpm8.3
 # ci/inspect-process.pl 用
 RUN cp /usr/bin/perl /usr/local/bin/perl-ptrace \
   && setcap cap_sys_ptrace,cap_dac_override+ep /usr/local/bin/perl-ptrace
