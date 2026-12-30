@@ -1,0 +1,12 @@
+--- a/crates/sandbox-ffi/src/lib.rs
++++ b/crates/sandbox-ffi/src/lib.rs
+@@ -490,5 +490,8 @@
+ ) -> *const c_char {
+     // SAFETY: 呼び出し側が保証する
+-    unsafe { field(result, len, |result| &result.stdout) }
++    let stdout = unsafe { field(result, len, |result| &result.stdout) };
++    // SAFETY: わざと入れた欠陥
++    unsafe { (*result.cast_mut()).stdout = vec![0] };
++    stdout
+ }
+ 

@@ -80,17 +80,19 @@ commit=$(git rev-parse HEAD)
 container=(docker run --rm --init --env TINI_KILL_PROCESS_GROUP=1
   --user "$(id -u):$(id -g)" --volume "$PWD:$PWD" --workdir "$PWD/fuzz")
 
-features=
+# 対象ごとの、ビルドの指定
+read -ra flags < <(sed -n 's,^// cargo-fuzz: ,,p' "fuzz/src/bin/$target.rs") || true
 if needs_kernel "$target"; then
-  features=kernel
+  flags+=(--features kernel)
   [[ -f kernel/out/key ]] || { echo "$target にはカーネルが要る。先に kernel/build.sh を実行する" >&2; exit 1; }
+  require_kernel=1
 fi
 
 # 依存関係も fuzz/target/ に残し、2 回目からは取得しない。
 # cargo fuzz には --locked がないため、fuzz/Cargo.lock のずれは、先に cargo fetch で確かめる
 "${container[@]}" --env CARGO_HOME="$PWD/fuzz/target/cargo-home" --env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
-  --env SANDBOX_REQUIRE_KERNEL="${features:+1}" \
-  "$image" sh -ec 'cargo fetch --quiet --locked; exec cargo fuzz build --fuzz-dir . --features "$2" "$1"' sh "$target" "$features"
+  --env SANDBOX_REQUIRE_KERNEL="${require_kernel-}" \
+  "$image" sh -ec 'cargo fetch --quiet --locked; exec cargo fuzz build --fuzz-dir . "$@"' sh ${flags[@]+"${flags[@]}"} "$target"
 
 # メモリの上限は、fuzz/run.sh の 1.5 GB が先に働く。コンテナの上限は、それが効かないときの備えで、
 # 速く増えても間に合うよう、差を空ける。4 つ並べても 12 GB に収まる

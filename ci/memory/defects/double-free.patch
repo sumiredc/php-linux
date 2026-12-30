@@ -1,0 +1,9 @@
+--- a/crates/sandbox-ffi/src/lib.rs
++++ b/crates/sandbox-ffi/src/lib.rs
+@@ -520,4 +520,6 @@
+             #[cfg(test)]
+             fault::point("free");
++            // SAFETY: わざと入れた欠陥
++            drop(unsafe { ptr::read(&*result) });
+             drop(result);
+         });
