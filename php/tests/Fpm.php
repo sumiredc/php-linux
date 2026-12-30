@@ -129,6 +129,16 @@ final class Fpm
         $autoload = var_export(ChildPhp::root() . '/vendor/autoload.php', true);
         file_put_contents($script, "<?php require {$autoload};\n{$code}");
 
+        return $this->sendTo($script, $body);
+    }
+
+    /**
+     * `send()` と同じ。既にあるスクリプトを使う。
+     *
+     * @return resource
+     */
+    public function sendTo(string $script, string $body)
+    {
         $params = '';
         foreach ([
             'SCRIPT_FILENAME' => $script,
