@@ -1123,14 +1123,9 @@ mod linked {
             let processes = (guest * 2).min(512);
             let stacks = (processes + 64) * 640 / 1024;
             assert_eq!(worker.limits("Max data size"), mib(guest + stacks + 256));
-            let (soft, hard) = worker.limits("Max address space");
-            assert_eq!(soft, hard);
-            assert_eq!((soft - 65536) >> 20, 8192 + stacks + 256);
             let with_jit = Worker::silent().open(&open_with_jit(memory_mb));
             let data = guest + stacks + 256 + 32;
             assert_eq!(with_jit.limits("Max data size"), mib(data));
-            let (jit, _) = with_jit.limits("Max address space");
-            assert_eq!(jit - soft, 96 << 20);
             with_jit.close();
             let output = worker.run("awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo");
             let total: u32 = output.text().0.trim().parse().unwrap();
@@ -1151,7 +1146,24 @@ mod linked {
             let first = (0, IMAGE_FD as u32 + 1, true);
             deny(command, libc::SYS_close_range, first, libc::ENOSYS);
         };
-        for change in [leak_descriptors as fn(&mut Command), no_close_range] {
+        // 引き継いだ上限が緩くても、ワーカーが下げる
+        let endless_stack = |command: &mut Command| {
+            leak_descriptors(command);
+            // SAFETY: fork の後で、getrlimit と setrlimit だけを呼ぶ
+            unsafe {
+                command.pre_exec(|| {
+                    let mut limit = std::mem::zeroed::<libc::rlimit>();
+                    libc::getrlimit(libc::RLIMIT_STACK, &mut limit);
+                    limit.rlim_cur = limit.rlim_max;
+                    match libc::setrlimit(libc::RLIMIT_STACK, &limit) {
+                        0 => Ok(()),
+                        _ => Err(io::Error::last_os_error()),
+                    }
+                });
+            }
+        };
+        let changes: [fn(&mut Command); 3] = [leak_descriptors, no_close_range, endless_stack];
+        for change in changes {
             let mut worker = Worker::opened_with(128, change);
             let pid = worker.child.id();
             let mut found = inspect(pid);
@@ -1188,6 +1200,9 @@ mod linked {
                 ("Max file size", 0),
                 ("Max processes", 0),
                 ("Max open files", 64),
+                ("Max stack size", 0),
+                // open の session_timeout_ms は 10 分。3 スレッド分と余裕
+                ("Max cpu time", 3 * 601 + 60),
             ] {
                 assert_eq!(worker.limits(name), (limit, limit), "{name}");
             }

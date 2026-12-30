@@ -178,6 +178,19 @@ fn lowest_free_fd() -> i32 {
     }
 }
 
+/// AddressSanitizer が覚えている、捨てたフレームの変数の境目を消す。残すと、次に使うタスクの正しいアクセスを、
+/// 誤りとみなしうる。
+#[cfg(feature = "fuzzing")]
+pub(crate) fn forget_frames(stack: std::ops::Range<usize>) {
+    unsafe extern "C" {
+        fn __asan_unpoison_memory_region(start: *const std::ffi::c_void, len: usize);
+    }
+    // SAFETY: 呼び出し側の持つスタックで、使う者はいない。中身には触れない
+    unsafe {
+        __asan_unpoison_memory_region(std::ptr::with_exposed_provenance(stack.start), stack.len());
+    }
+}
+
 /// ワーカーの不具合によるアクセス違反を、libFuzzer に渡す。[`Runtime::new`](crate::Runtime::new) の後に呼ぶ。
 ///
 /// 製品のハンドラーは、不具合なら既定の動作に戻してプロセスを終わらせる。そのままでは、入力が残らない。

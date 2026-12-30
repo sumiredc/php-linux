@@ -93,7 +93,7 @@ fn run_with(cmdline: &[u8], initrd: &[u8], unopened: Duration) -> ! {
     let Open {
         memory_limit_mb: memory_mb,
         jit,
-        session_timeout_ms: _,
+        session_timeout_ms,
         idle_timeout_ms: _,
     } = open.recv().expect("control はプロセスの終了まで残る");
     let reason = match Image::new(image) {
@@ -105,7 +105,7 @@ fn run_with(cmdline: &[u8], initrd: &[u8], unopened: Duration) -> ! {
                 image: Some(image),
                 jit: jit.then(JitSettings::default),
             };
-            match run_vm(config, handle) {
+            match run_vm(config, handle, Duration::from_millis(session_timeout_ms)) {
                 Ok(exit) => describe(exit),
                 Err(error) => format!("VM を動かせない: {error}"),
             }
@@ -121,13 +121,13 @@ fn run_with(cmdline: &[u8], initrd: &[u8], unopened: Duration) -> ! {
 }
 
 /// VM を作り、このプロセスの権限を絞ってから動かす。順番を変えない。
-fn run_vm(config: Config, handle: Handle) -> io::Result<Exit> {
+fn run_vm(config: Config, handle: Handle, session: Duration) -> io::Result<Exit> {
     let budget = MemoryBudget::new(config.memory_mb, config.jit.is_some());
-    // 1. メモリを確保する。JIT のコード領域 (PRD §5.4) もここに入る。rlimit の後では memfd の大きさを決められず、
-    //    seccomp の後では実行可能にできない
+    // 1. メモリを確保する。タスクのスタックと、JIT のコード領域 (PRD §5.4) もここに入る。rlimit の後では memfd の
+    //    大きさを決められず、seccomp の後では、メモリの権限を変えられない
     let vm = Vm::new(config, handle)?;
     // 2. rlimit。seccomp の後では、prlimit を呼べない
-    isolation::limit_resources(&budget)?;
+    isolation::limit_resources(&budget, session)?;
     // 3. seccomp を全スレッドに適用する。スレッドは、作り終えるだけでなく、動き始めていること。control は、
     //    ここまでに要求を受け取っている。deadline は、作ったときに確かめてある
     seccomp::apply().map_err(|error| {
@@ -148,6 +148,7 @@ fn unblock_signals() {
 }
 
 fn prepare() -> io::Result<(OwnedFd, File, Handle, Arc<VmEnd>)> {
+    isolation::share_heap()?;
     isolation::detach(IMAGE_FD)?;
     // 渡されていない番号を自分で使ってしまわないように、他の fd を開く前に引き取る
     let socket = inherited_socket(WORKER_FD)?;

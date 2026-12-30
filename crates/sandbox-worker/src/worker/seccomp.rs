@@ -8,8 +8,15 @@
 //! プロセス全体を終わらせる (`KILL_PROCESS`)。エラーを返すと、乗っ取ったコードが次の手を試せるため。
 //! `.so` には、ワーカーがシグナル 31 (SIGSYS) で終わったと見え、`engine_error` になる。
 //!
-//! 例外は `openat` で、`EACCES` を返す。glibc が、無くてもよい設定 (`/proc/sys/vm/overcommit_memory` など) を
-//! 動作中に読みに行くため。スレッドが使い終わったメモリを返すときに起きる。どのファイルも開けないことは変わらない。
+//! 例外は 3 つで、どれもエラーを返し、何もしない。glibc が、断られたら他の方法で続ける。
+//!
+//! - `openat` は `EACCES`: 無くてもよい設定 (`/proc/sys/vm/overcommit_memory` など) を動作中に読みに行く。スレッドが
+//!   使い終わったメモリを返すときに起きる。
+//! - `mremap` は `ENOMEM`: 大きな `realloc` で使う。断ると、新しく確保して写す。`RLIMIT_DATA` に数えない領域も
+//!   広げられるため、許可しない。
+//! - `mprotect` は `ENOMEM`: 書いた後に権限を外すと、`RLIMIT_DATA` に数えられないメモリが残る。使う物は、全て
+//!   適用する前に権限を決める ([`Stacks`](crate::task::Stacks))。malloc の領域は 1 つにしてある
+//!   ([`share_heap`](super::isolation::share_heap)) ため、動作中には使わない。
 //!
 //! # libc の違い
 //!
@@ -126,7 +133,8 @@ fn rules(pid: u32) -> Vec<Rule> {
         result: ALLOW,
     };
     let any = |number| allow(number, vec![]);
-    // 実行権限と、aarch64 の BTI や MTE を含まない
+    // 実行権限と、aarch64 の BTI や MTE を含まない。読み取りだけの物や、触れない物は、RLIMIT_DATA に数えられずに
+    // ページテーブルを増やせる
     let data = libc::PROT_READ | libc::PROT_WRITE;
 
     vec![
@@ -182,21 +190,35 @@ fn rules(pid: u32) -> Vec<Rule> {
         // vsock の接続ごとの Event
         any(libc::SYS_eventfd2),
         any(libc::SYS_close),
-        // タスクのスタックと malloc。実行できるメモリは、作ることも、後から変えることもできない
+        // malloc。実行できるメモリは、作ることも、後から変えることもできない
         allow(
             libc::SYS_mmap,
             vec![
-                long_within(2, data),
-                // ファイル、共有、場所の指定 (MAP_FIXED) を断り、MAP_ANONYMOUS を必須にする
+                // 場所を選べると、少ないメモリを離して置き、ページテーブルを増やせる
+                null(0),
+                Condition {
+                    wide: true,
+                    ..int(2, &[data])
+                },
+                // ファイル、共有、MAP_FIXED を断り、MAP_ANONYMOUS を必須にする
                 Condition {
                     any_of: vec![libc::MAP_ANONYMOUS as u32],
                     ..long_within(3, libc::MAP_PRIVATE | libc::MAP_NORESERVE | MAP_DROPPABLE)
                 },
             ],
         ),
-        allow(libc::SYS_mprotect, vec![long_within(2, data)]),
         any(libc::SYS_munmap),
-        allow(libc::SYS_mremap, vec![long_within(3, libc::MREMAP_MAYMOVE)]),
+        // 理由はモジュールの説明にある
+        Rule {
+            number: libc::SYS_mprotect,
+            conditions: vec![],
+            result: libc::SECCOMP_RET_ERRNO | libc::ENOMEM as u32,
+        },
+        Rule {
+            number: libc::SYS_mremap,
+            conditions: vec![],
+            result: libc::SECCOMP_RET_ERRNO | libc::ENOMEM as u32,
+        },
         allow(
             libc::SYS_madvise,
             vec![int(2, &[libc::MADV_DONTNEED, libc::MADV_HUGEPAGE])],
@@ -306,6 +328,7 @@ fn instruction(code: u32, k: u32) -> libc::sock_filter {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::HashMap;
+    use std::io::Read;
     use std::os::unix::process::ExitStatusExt;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::process::{Command, ExitStatus};
@@ -317,7 +340,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::handle::Handle;
-    use crate::task::Stack;
+    use crate::mapping::Mapping;
+    use crate::memory::RESERVE_BYTES;
+    use crate::worker::isolation::{MemoryBudget, limit_resources};
 
     const CHILD: &str = "PHP_LINUX_TEST_SECCOMP_CHILD";
 
@@ -331,6 +356,8 @@ pub(crate) mod tests {
         let output = Command::new(env::current_exe().unwrap())
             .args(["--exact", "--nocapture", test])
             .env(CHILD, "1")
+            // ワーカーの share_heap と同じ
+            .env("MALLOC_ARENA_MAX", "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -410,8 +437,8 @@ pub(crate) mod tests {
         libc::SYS_eventfd2,
         libc::SYS_close,
         libc::SYS_mmap,
-        libc::SYS_mprotect,
         libc::SYS_munmap,
+        libc::SYS_mprotect,
         libc::SYS_mremap,
         libc::SYS_madvise,
         libc::SYS_brk,
@@ -536,14 +563,25 @@ pub(crate) mod tests {
         };
         let private = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
         for prot in [0, r, w, r | w] {
-            assert!(mmap(prot, private | libc::MAP_NORESERVE), "{prot}");
-            assert!(allowed(libc::SYS_mprotect, [0, 0, prot, 0, 0, 0]), "{prot}");
+            let mapped = mmap(prot, private | libc::MAP_NORESERVE);
+            assert_eq!(mapped, prot == r | w, "{prot}");
+        }
+        for at in [4096, HIGH] {
+            let arguments = [at, 4096, r | w, private as u64, -1_i64 as u64, 0];
+            assert!(!allowed(libc::SYS_mmap, arguments), "{at:x}");
         }
         assert!(mmap(r | w, MAP_DROPPABLE | libc::MAP_ANONYMOUS));
-        for prot in [x, r | x, r | w | x, r | HIGH, x | HIGH, 0x10, 0x0100_0000] {
+        for prot in [
+            x,
+            r | x,
+            r | w | x,
+            r | HIGH,
+            r | w | HIGH,
+            x | HIGH,
+            r | w | 0x10,
+            r | w | 0x0100_0000,
+        ] {
             assert!(!mmap(prot, private), "{prot:x}");
-            let mprotect = [0, 0, prot, 0, 0, 0];
-            assert!(!allowed(libc::SYS_mprotect, mprotect), "{prot:x}");
         }
         for flags in [
             libc::MAP_PRIVATE,
@@ -590,9 +628,6 @@ pub(crate) mod tests {
             (libc::SYS_pread64, [socket, 0, 0, 0, 0, 0], false),
             (libc::SYS_writev, [2, 0, 0, 0, 0, 0], true),
             (libc::SYS_writev, [socket, 0, 0, 0, 0, 0], false),
-            (libc::SYS_mremap, [0, 0, 0, 1, 0, 0], true),
-            (libc::SYS_mremap, [0, 0, 0, 1 | HIGH, 0, 0], false),
-            (libc::SYS_mremap, [0, 0, 0, 3, 0, 0], false),
             (libc::SYS_madvise, [0, 0, 4, 0, 0, 0], true),
             (libc::SYS_madvise, [0, 0, 8, 0, 0, 0], false),
             (libc::SYS_madvise, [0, 0, 14, 0, 0, 0], true),
@@ -609,6 +644,17 @@ pub(crate) mod tests {
             let actual = allowed(*number, *arguments);
             assert_eq!(actual, *expected, "{number} {arguments:x?}");
         }
+        // 終了のタイマーを止めるか延ばす手段
+        for number in [
+            libc::SYS_timer_create,
+            libc::SYS_timer_settime,
+            libc::SYS_timer_delete,
+            libc::SYS_clock_settime,
+            libc::SYS_execve,
+            libc::SYS_clone,
+        ] {
+            assert!(!allowed(number, [0; 6]), "{number}");
+        }
         for (op, expected) in [
             (libc::FUTEX_WAKE, true),
             (libc::FUTEX_WAKE_BITSET, true),
@@ -621,7 +667,31 @@ pub(crate) mod tests {
         }
     }
 
-    /// `openat` だけは、終わらせずに断る。
+    /// メモリの権限は、広げることも、狭めることも、実行できるようにすることもできない。
+    #[test]
+    fn protection_never_changes() {
+        if !alone("worker::seccomp::tests::protection_never_changes") {
+            return;
+        }
+        let prepare = || {
+            let memory = Mapping::reserve(8192).unwrap();
+            memory.allow(0, 4096).unwrap();
+            memory
+        };
+        let status = confined(prepare, |memory| {
+            for (page, prot) in (0..2).flat_map(|page| (0..8).map(move |prot| (page, prot))) {
+                // SAFETY: 断られ、何も変わらない
+                let result = unsafe {
+                    libc::mprotect(memory.base().as_ptr().add(page * 4096).cast(), 4096, prot)
+                };
+                let error = io::Error::last_os_error().raw_os_error();
+                assert_eq!((result, error), (-1, Some(libc::ENOMEM)), "{page} {prot}");
+            }
+        });
+        assert_eq!(status.code(), Some(0), "{status}");
+    }
+
+    /// `openat` は、終わらせずに断る。
     #[test]
     fn opening_a_file_fails() {
         if !alone("worker::seccomp::tests::opening_a_file_fails") {
@@ -683,7 +753,6 @@ pub(crate) mod tests {
             unsafe { libc::getrandom(random.as_mut_ptr().cast(), 16, 0) },
             16
         );
-        drop(Stack::new(1 << 20).unwrap());
         let handle = Handle::new().unwrap();
         drop(handle.connect(1).unwrap());
         thread::yield_now();
@@ -701,13 +770,207 @@ pub(crate) mod tests {
         assert_eq!(status.code(), Some(0), "別のスレッド: {status}");
     }
 
+    const LIMIT: usize = 64 << 20;
+
     fn limit_memory() {
         let limit = libc::rlimit {
-            rlim_cur: 64 << 20,
-            rlim_max: 64 << 20,
+            rlim_cur: LIMIT as u64,
+            rlim_max: LIMIT as u64,
         };
         // SAFETY: limit は読み取れる
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_DATA, &limit) }, 0);
+    }
+
+    /// 書いたメモリの権限を狭めると、中身は残るのに `RLIMIT_DATA` から外れる。繰り返して、上限より多くのメモリを
+    /// 使えないこと。
+    #[test]
+    fn protection_does_not_hide_memory_from_the_limit() {
+        if !alone("worker::seccomp::tests::protection_does_not_hide_memory_from_the_limit") {
+            return;
+        }
+        const LEN: usize = 16 << 20;
+        for prot in [libc::PROT_NONE, libc::PROT_READ] {
+            let status = confined(limit_memory, |()| {
+                let mut taken = 0;
+                loop {
+                    // SAFETY: 場所を指定しない新しい割り当てで、触れるのはその中だけ
+                    unsafe {
+                        let at = map_anywhere(LEN);
+                        if at == libc::MAP_FAILED {
+                            break;
+                        }
+                        at.write_bytes(1, LEN);
+                        libc::mprotect(at, LEN, prot);
+                    }
+                    taken += LEN;
+                    assert!(taken <= LIMIT, "上限を超えて使えた");
+                }
+            });
+            assert_eq!(status.code(), Some(0), "{prot}: {status}");
+        }
+    }
+
+    fn map_anywhere(len: usize) -> *mut libc::c_void {
+        let prot = libc::PROT_READ | libc::PROT_WRITE;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        // SAFETY: 場所を指定しない新しい割り当てなので、既存のメモリに影響しない
+        unsafe { libc::mmap(ptr::null_mut(), len, prot, flags, -1, 0) }
+    }
+
+    /// 使ったページを返しても、予約の中には、それを指すページテーブルが残る。離れた所を順に使い、上限に
+    /// 数えられないまま増やせないこと。
+    #[test]
+    fn page_tables_do_not_grow_without_limit() {
+        if !alone("worker::seccomp::tests::page_tables_do_not_grow_without_limit") {
+            return;
+        }
+        const TABLE: usize = 2 << 20; // ページテーブル 1 つが指す範囲
+        const SPAN: usize = 1 << 40;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+        let prepare = || {
+            let status = std::fs::File::open("/proc/self/status").unwrap();
+            // 予約より広い所でも、同じこと
+            (real_limits(), Mapping::reserve(SPAN).unwrap(), status)
+        };
+        let status = confined(prepare, |(_memory, span, mut status)| {
+            for at in span.range().step_by(TABLE).take(100_000) {
+                let page: *mut libc::c_void = ptr::with_exposed_provenance_mut(at);
+                // SAFETY: 自分の予約の中のページだけを変える
+                unsafe {
+                    if libc::mprotect(page, 4096, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+                        break;
+                    }
+                    page.cast::<u8>().write_volatile(1);
+                    libc::munmap(page, 4096);
+                    if libc::mmap(page, 4096, libc::PROT_NONE, flags, -1, 0) != page {
+                        break;
+                    }
+                }
+            }
+            let mut text = [0; 4096];
+            let len = status.read(&mut text).unwrap();
+            let text = std::str::from_utf8(&text[..len]).unwrap();
+            let size = text.lines().find_map(|line| line.strip_prefix("VmPTE:"));
+            let size = size.unwrap().trim().strip_suffix(" kB").unwrap();
+            assert!(size.parse::<u32>().unwrap() < 16 << 10, "{size} KiB");
+        });
+        assert_eq!(status.code(), Some(0), "{status}");
+    }
+
+    /// 溜めたシグナルは、同じユーザーの全てのプロセスで数える。溜めて、他のワーカーのタイマーを作れなく
+    /// できないこと。
+    #[test]
+    fn queued_signals_do_not_block_other_workers() {
+        if !alone("worker::seccomp::tests::queued_signals_do_not_block_other_workers") {
+            return;
+        }
+        let status = confined(real_limits, |_memory| {
+            // SAFETY: mask は sigfillset が初期化する。シグナルは自分にだけ送る
+            unsafe {
+                let mut mask = std::mem::zeroed();
+                libc::sigfillset(&mut mask);
+                libc::sigprocmask(libc::SIG_SETMASK, &mask, ptr::null_mut());
+                let (process, thread) = (libc::getpid(), libc::gettid());
+                let sent = libc::syscall(libc::SYS_tgkill, process, thread, libc::SIGRTMIN());
+                let error = io::Error::last_os_error().raw_os_error();
+                assert_eq!((sent, error), (-1, Some(libc::EAGAIN)));
+            }
+        });
+        assert_eq!(status.code(), Some(0), "{status}");
+    }
+
+    /// ワーカーと同じ予約と上限。メモリは 128 MB で、`RLIMIT_DATA` は 600 MiB ほどになる
+    fn real_limits() -> Mapping {
+        const GUEST: usize = 128 << 20;
+        let memory = Mapping::reserve(RESERVE_BYTES).unwrap();
+        memory.allow(0, GUEST).unwrap();
+        let budget = MemoryBudget::new(128, false);
+        limit_resources(&budget, Duration::from_secs(600)).unwrap();
+        memory
+    }
+
+    /// 予約の残りは、一度に全てを求めても、読み書きできるようにならない。
+    #[test]
+    fn the_whole_reservation_does_not_become_writable() {
+        if !alone("worker::seccomp::tests::the_whole_reservation_does_not_become_writable") {
+            return;
+        }
+        let status = confined(real_limits, |memory| {
+            for start in [128 << 20, RESERVE_BYTES / 2, RESERVE_BYTES - (1 << 30)] {
+                let error = memory.allow(start, RESERVE_BYTES - start).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
+            }
+        });
+        assert_eq!(status.code(), Some(0), "{status}");
+    }
+
+    /// メインスレッドのスタックにある番地
+    fn main_stack() -> usize {
+        unsafe extern "C" {
+            static environ: *const *const libc::c_char;
+        }
+        // SAFETY: 読むだけ。始めの環境変数の文字列は、スタックの一番上にある
+        unsafe { *environ as usize }
+    }
+
+    /// `RLIMIT_DATA` に数えられないスタックは、写しても、伸ばしても増えない。
+    #[test]
+    fn the_main_stack_does_not_grow() {
+        if !alone("worker::seccomp::tests::the_main_stack_does_not_grow") {
+            return;
+        }
+        let page = main_stack() & !4095;
+        let status = confined(real_limits, |_memory| {
+            // SAFETY: 断られ、何も変わらない
+            let moved = unsafe {
+                libc::mremap(
+                    ptr::without_provenance_mut(page),
+                    4096,
+                    1 << 30,
+                    libc::MREMAP_MAYMOVE,
+                )
+            };
+            assert_eq!(moved, libc::MAP_FAILED);
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENOMEM)
+            );
+        });
+        assert_eq!(status.code(), Some(0), "{status}");
+        // 分けた後の下側も、伸びない
+        for split in [false, true] {
+            let status = confined(real_limits, |_memory| {
+                // SAFETY: このスレッドのスタックではない。伸びなければ、異常終了する
+                unsafe {
+                    if split {
+                        let hole = ptr::without_provenance_mut(page - (64 << 10));
+                        assert_eq!(libc::munmap(hole, 4096), 0);
+                    }
+                    ptr::without_provenance_mut::<u8>(page - (4 << 20)).write_volatile(1);
+                }
+            });
+            assert_eq!(status.signal(), Some(libc::SIGSEGV), "{split}: {status}");
+        }
+    }
+
+    /// `mremap` がなくても、大きな `realloc` は続けられる。
+    #[test]
+    fn large_buffers_can_grow() {
+        if !alone("worker::seccomp::tests::large_buffers_can_grow") {
+            return;
+        }
+        let status = confined(real_limits, |_memory| {
+            let mut buffer = vec![7_u8; 1 << 20];
+            for size in [4 << 20, 32 << 20, 100 << 20] {
+                buffer.reserve_exact(size - buffer.len());
+                buffer.resize(size, 7);
+                assert!(buffer.iter().all(|byte| *byte == 7));
+            }
+            buffer.truncate(2 << 20);
+            buffer.shrink_to_fit();
+            assert!(buffer.iter().all(|byte| *byte == 7));
+        });
+        assert_eq!(status.code(), Some(0), "{status}");
     }
 
     fn allocate(size: usize) {

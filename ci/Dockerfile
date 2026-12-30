@@ -1,6 +1,8 @@
 # ci/local.sh 用。版は rust-toolchain.toml から渡す
 ARG RUST_VERSION
-FROM rust:${RUST_VERSION}-slim-trixie
+# rust-toolchain.toml の版を上げるときは、digest も一緒に直す。digest があると、タグは見られない
+FROM rust:${RUST_VERSION}-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e
+RUN rustc --version | grep -qF "rustc $RUST_VERSION "
 RUN apt-get update \
   && apt-get install -y --no-install-recommends git jq libcap2-bin \
   && rm -rf /var/lib/apt/lists/* \
