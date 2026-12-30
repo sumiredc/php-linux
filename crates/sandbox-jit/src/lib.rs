@@ -20,6 +20,8 @@ pub mod contract;
 mod decode;
 mod engine;
 mod features;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 mod guest;
 mod insn;
 mod lend;
@@ -27,6 +29,8 @@ mod probe;
 mod state;
 mod tlb;
 mod versions;
+#[cfg(any(test, feature = "fuzzing"))]
+mod words;
 mod x86;
 
 #[cfg(target_arch = "aarch64")]

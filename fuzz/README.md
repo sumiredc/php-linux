@@ -13,6 +13,7 @@ ci/fuzz.sh request_frames fuzz/out/request_frames/crashes/crash-...   # クラ�
 | --- | --- |
 | `request_frames` | PHP → ワーカーのフレームの解読 |
 | `reply_frames` | ワーカー → PHP のフレームの解読 |
+| `jit_translate_x86_64`、`jit_translate_aarch64` | ゲストの任意の命令 → 解読 → その CPU の機械語への変換 → 検証器。機械語は動かさないため、どちらの CPU でも両方を試せる |
 
 ## 止める、続ける
 
@@ -42,14 +43,27 @@ ci/fuzz.sh request_frames fuzz/out/request_frames/crashes/crash-...   # クラ�
 `fuzz/src/bin/<対象>.rs` を置く。一覧、`heavy.yml`、PR の検査には自動で入る。必要なら次も足す。
 
 - crate への依存: `fuzz/Cargo.toml` に書く。`sandbox-worker` は `kernel/out` があるときだけカーネルとリンクする。
+- cargo-fuzz の指定: 対象のファイルに `// cargo-fuzz: --sanitizer none` のように 1 行で書く。AddressSanitizer を外すのは、`unsafe` なコードを通らない対象だけにする。メモリの上限は、1 秒ごとにしか調べなくなる。
 - libFuzzer の指定: 対象のファイルに `// libfuzzer: -max_len=4096` のように 1 行で書く。
 - AddressSanitizer の指定: 対象のファイルに、C の関数 `__asan_default_options` を定義する。
-- 種: `fuzz/seeds/<対象>/` に小さな物を置く。フレームの種は、次で作り直す (このコンテナには C++ のコンパイラーがないため、libFuzzer を空の物で代える)。
+- 種: `fuzz/seeds/<対象>/` に小さな物を置く。種は、次で作り直す (このコンテナには C++ のコンパイラーがないため、libFuzzer を空の物で代える)。
 
   ```sh
   ci/local.sh run 'ar rcs /tmp/libfuzzer.a; CUSTOM_LIBFUZZER_PATH=/tmp/libfuzzer.a UPDATE_SEEDS=1 cargo test --manifest-path fuzz/Cargo.toml --lib'
   ```
 - カーネル: `heavy.yml` の `fuzz` ジョブに、`uses: ./.github/actions/kernel` を足す。
+
+## JIT の対象
+
+入力の形は `fuzz/src/jit.rs` にある。内部は、`sandbox-jit` の feature `fuzzing` を有効にしたときだけ見える (`crates/sandbox-jit/src/fuzzing.rs`)。製品では有効にしない。
+
+任意の 32 ビットの多くは変換できないため、変異が、変換できる命令の形の表 (`crates/sandbox-jit/src/words.rs`) から語を作る。種は、機械語が一番長くなるブロックだけを置く。解読か表を変えたときは、全ての種類の命令を作れることと、解読器が決まったビットを読み飛ばさないことを、次で確かめる (それぞれ約 2 分と 20 分)。
+
+```sh
+in_fuzz='ar rcs /tmp/libfuzzer.a; CUSTOM_LIBFUZZER_PATH=/tmp/libfuzzer.a cargo test --release --manifest-path fuzz/Cargo.toml --lib'
+ci/local.sh run "$in_fuzz -- --ignored --nocapture every_kind"
+ci/local.sh run "export ALL_WORDS=1; $in_fuzz no_bit"
+```
 
 nightly の版は `rust-toolchain.toml`、cargo-fuzz の版は `ci/fuzz.Dockerfile` で固定する。
 

@@ -2,3 +2,5 @@
 
 pub mod alloc;
 pub mod frames;
+pub mod jit;
+pub mod usage;

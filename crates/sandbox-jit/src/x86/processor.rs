@@ -31,6 +31,10 @@ impl Processor {
     ///
     /// x86_64 でないホストでは、機械語を動かさずに形だけを確かめるため、全てあることにする
     pub fn current() -> Self {
+        #[cfg(feature = "fuzzing")]
+        if let Some(processor) = crate::fuzzing::processor() {
+            return processor;
+        }
         // FMA と F16C は VEX の形で、OS が YMM を保存しないと、CPU にあっても動かない。"avx" は OS の対応 (XCR0) も
         // 見るが、"f16c" は CPUID のビットしか見ない
         #[cfg(target_arch = "x86_64")]
