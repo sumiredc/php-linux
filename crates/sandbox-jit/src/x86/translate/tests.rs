@@ -4,10 +4,11 @@ use super::flags::test_of;
 use super::float::{fp_flags, mxcsr};
 use super::*;
 use crate::insn::{
-    Access, AccessOp, AddressMode, Advance, AtomicOp, BinaryOp, BitfieldOp, Data, DataRegisters,
-    Element, ElementSource, ExclusiveOp, Extend as GuestExtend, Float, Format, IntegerRegister,
-    LogicOp, Operand, PermuteOp, Place, Rounding, Shape, Shift, SignOp, Structure, UnaryOp as Bits,
-    Vector, VectorLogic,
+    Access, AccessOp, AcrossOp, AddressMode, Advance, Arithmetic, AtomicOp, BinaryOp, BitfieldOp,
+    Data, DataRegisters, Element, ElementSource, ExclusiveOp, Extend as GuestExtend, Float, Format,
+    IntegerRegister, LaneCompare, LaneOp, LaneOperand, LaneShift, LaneUnary, Lanes, LogicOp,
+    NarrowOp, Operand, PairOp, Part, PermuteOp, Place, Rounding, Shape, Shift, SignOp, Structure,
+    UnaryOp as Bits, Vector, VectorLogic, WidenOp, ZeroCompare,
 };
 use crate::x86::decode::decode;
 
@@ -92,7 +93,7 @@ pub fn with_side_exit(
 }
 
 /// 変換できる命令の形の数。[`any`] の番号
-const FORMS: usize = 70;
+const FORMS: usize = 71;
 
 const ATOMICS: [AtomicOp; 9] = [
     AtomicOp::Add,
@@ -391,7 +392,8 @@ fn any(form: usize, below: &mut dyn FnMut(usize) -> usize) -> Insn {
             return Insn::WriteSystem { rt: rn, register };
         }
         57..67 => return Insn::Vector(any_vector(form - 57, sf, sub, (rd, rn), below)),
-        67..69 => {
+        67 => return Insn::Vector(Vector::Arithmetic(any_arithmetic(below))),
+        68..70 => {
             let size = below(4) as u8;
             let count = 1 + below(4) as u8;
             let (shape, size) = match (form, link) {
@@ -588,6 +590,263 @@ fn any_vector(
     }
 }
 
+/// ベクトルの整数の計算。符号のない組は、作らない
+fn any_arithmetic(below: &mut dyn FnMut(usize) -> usize) -> Arithmetic {
+    let [rd, rn] = [(); 2].map(|()| below(32) as u8);
+    let rm = [rd, rn, below(32) as u8][below(3)];
+    let [q, signed, flag] = [(); 3].map(|()| below(2) == 0);
+    let lanes = [Lanes::One, Lanes::Half, Lanes::Full][below(3)];
+    let part = [Part::One, Part::Low, Part::High][below(3)];
+    // 8 バイトがない演算の大きさ
+    let small = below(3) as u8;
+    let place = |size: u8, index: usize| {
+        LaneOperand::Element(Element {
+            register: rm,
+            size,
+            index: (index % (16 >> size)) as u8,
+        })
+    };
+    let (register, index) = (LaneOperand::Register(rm), below(16));
+    match below(11) {
+        0..3 => {
+            let any = [
+                LaneOp::Add,
+                LaneOp::Subtract,
+                LaneOp::SaturatingAdd { signed },
+                LaneOp::SaturatingSubtract { signed },
+                LaneOp::Compare(LaneCompare::Equal),
+                LaneOp::Compare(LaneCompare::AnyBit),
+                LaneOp::Compare(LaneCompare::Greater { signed }),
+                LaneOp::Compare(LaneCompare::GreaterOrEqual { signed }),
+            ];
+            let narrow = [
+                LaneOp::HalvingAdd {
+                    signed,
+                    round: flag,
+                },
+                LaneOp::HalvingSubtract { signed },
+                LaneOp::Maximum { signed },
+                LaneOp::Minimum { signed },
+                LaneOp::Difference {
+                    signed,
+                    accumulate: flag,
+                },
+            ];
+            let multiply = [
+                LaneOp::Multiply,
+                LaneOp::MultiplyAdd,
+                LaneOp::MultiplySubtract,
+                LaneOp::DoublingHigh { round: flag },
+            ];
+            let (op, size, rm) = match below(5) {
+                0 => (any[below(8)], below(4) as u8, register),
+                1 => (narrow[below(5)], small, register),
+                2 => {
+                    let size = 1 + below(2) as u8;
+                    let rm = if flag { register } else { place(size, index) };
+                    (multiply[below(4)], size, rm)
+                }
+                3 => (
+                    LaneOp::ShiftBy {
+                        signed,
+                        round: flag,
+                        saturate: q,
+                    },
+                    below(4) as u8,
+                    register,
+                ),
+                _ if flag => (LaneOp::Multiply, 0, register),
+                _ => (LaneOp::MultiplyPolynomial, 0, register),
+            };
+            Arithmetic::Binary {
+                lanes,
+                size,
+                op,
+                rd,
+                rn,
+                rm,
+            }
+        }
+        3 => {
+            let extremes = [PairOp::Maximum { signed }, PairOp::Minimum { signed }];
+            let (op, size) = match below(3) {
+                2 => (PairOp::Add, below(4) as u8),
+                op => (extremes[op], small),
+            };
+            Arithmetic::Pairwise {
+                q: q || size == 3,
+                size,
+                op,
+                rd,
+                rn,
+                rm,
+            }
+        }
+        4 => {
+            let zero = [
+                ZeroCompare::Greater,
+                ZeroCompare::GreaterOrEqual,
+                ZeroCompare::Equal,
+                ZeroCompare::LessOrEqual,
+                ZeroCompare::Less,
+            ][below(5)];
+            let (op, size) = match below(7) {
+                0 => (LaneUnary::LeadingSigns, small),
+                1 => (LaneUnary::LeadingZeros, small),
+                2 => (LaneUnary::CountOnes, 0),
+                3 => (LaneUnary::Absolute { saturate: flag }, below(4) as u8),
+                4 => (LaneUnary::Negate { saturate: flag }, below(4) as u8),
+                5 => (LaneUnary::CompareZero(zero), below(4) as u8),
+                _ => (LaneUnary::Accumulate { signed }, below(4) as u8),
+            };
+            Arithmetic::Unary {
+                lanes,
+                size,
+                op,
+                rd,
+                rn,
+            }
+        }
+        5 => {
+            let size = below(4) as u8;
+            let bits = 8 << size;
+            let op = [
+                LaneShift::Right {
+                    signed,
+                    round: flag,
+                    accumulate: q,
+                },
+                LaneShift::Left,
+                LaneShift::InsertRight,
+                LaneShift::InsertLeft,
+                LaneShift::SaturatingLeft {
+                    from: signed || flag,
+                    to: signed,
+                },
+            ][below(5)];
+            let right = matches!(op, LaneShift::Right { .. } | LaneShift::InsertRight);
+            // 端の量も試す
+            let amount = [0, bits - 1, below(bits)][below(3)];
+            Arithmetic::Shift {
+                lanes,
+                size,
+                op,
+                amount: (amount + usize::from(right)) as u8,
+                rd,
+                rn,
+            }
+        }
+        6 if flag => Arithmetic::AddPairs {
+            q,
+            size: small,
+            signed,
+            accumulate: below(2) == 0,
+            rd,
+            rn,
+        },
+        6 => {
+            let (op, size) = [
+                (AcrossOp::Add, [small, 3][below(2)]),
+                (AcrossOp::AddLong { signed }, small),
+                (AcrossOp::Maximum { signed }, small),
+                (AcrossOp::Minimum { signed }, small),
+            ][below(4)];
+            Arithmetic::Across {
+                q: q || size >= 2,
+                size,
+                op,
+                rd,
+                rn,
+            }
+        }
+        7 | 8 => {
+            let plain = [
+                WidenOp::Add,
+                WidenOp::AddWide,
+                WidenOp::Subtract,
+                WidenOp::SubtractWide,
+                WidenOp::Difference { accumulate: flag },
+            ];
+            let multiply = [
+                WidenOp::Multiply,
+                WidenOp::MultiplyAdd,
+                WidenOp::MultiplySubtract,
+            ];
+            let doubling = [
+                WidenOp::Doubling,
+                WidenOp::DoublingAdd,
+                WidenOp::DoublingSubtract,
+            ];
+            let middle = 1 + below(2) as u8;
+            let (op, size, signed) = match below(4) {
+                0 => (plain[below(5)], small, signed),
+                1 => (multiply[below(3)], small, signed),
+                2 => (doubling[below(3)], middle, true),
+                _ => (WidenOp::Polynomial, 0, false),
+            };
+            let element = size > 0 && flag && (multiply.contains(&op) || doubling.contains(&op));
+            Arithmetic::Widen {
+                source: if part == Part::One && !doubling.contains(&op) {
+                    Part::Low
+                } else {
+                    part
+                },
+                size,
+                signed,
+                op,
+                rd,
+                rn,
+                rm: if element {
+                    place(size, index)
+                } else {
+                    register
+                },
+            }
+        }
+        9 if q => Arithmetic::WidenShift {
+            high: flag,
+            size: small,
+            signed,
+            amount: below(1 + (8 << small)) as u8,
+            rd,
+            rn,
+        },
+        9 => Arithmetic::NarrowHigh {
+            high: flag,
+            size: small,
+            sub: signed,
+            round: below(2) == 0,
+            rd,
+            rn,
+            rm,
+        },
+        _ if below(4) == 0 => Arithmetic::Dot {
+            q,
+            signed,
+            rd,
+            rn,
+            rm: if flag { register } else { place(2, index) },
+        },
+        _ => {
+            let amount = below(1 + (8 << small)) as u8;
+            let to = signed && !flag;
+            Arithmetic::Narrow {
+                result: part,
+                size: small,
+                amount,
+                round: q && amount > 0,
+                op: if part != Part::One && below(3) == 0 {
+                    NarrowOp::Truncate
+                } else {
+                    NarrowOp::Saturate { from: signed, to }
+                },
+                rd,
+                rn,
+            }
+        }
+    }
+}
+
 fn any_float(
     form: usize,
     double: bool,
@@ -736,6 +995,11 @@ pub fn random_insn(below: &mut dyn FnMut(usize) -> usize) -> Insn {
 
 /// 全ての形を、欄を変えて何度か
 pub fn one_of_each() -> Vec<Insn> {
+    samples(40)
+}
+
+/// `arithmetic` は、1 つの形に多くの演算がある、ベクトルの整数の計算の数
+fn samples(arithmetic: usize) -> Vec<Insn> {
     let mut state = 0x53_u64;
     let mut below = |limit: usize| {
         state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
@@ -744,8 +1008,15 @@ pub fn one_of_each() -> Vec<Insn> {
     (0..FORMS)
         // 浮動小数点とベクトルは、1 つの形に多くの演算がある
         .flat_map(|form| {
-            let many = (42..56).contains(&form) || (57..69).contains(&form);
-            vec![form; if many { 12 } else { 6 }]
+            let many = (42..56).contains(&form) || (57..70).contains(&form);
+            let count = if form == 67 {
+                arithmetic
+            } else if many {
+                12
+            } else {
+                6
+            };
+            vec![form; count]
         })
         .map(|form| any(form, &mut below))
         .collect()
@@ -766,7 +1037,7 @@ fn every_instruction_passes_the_verifier() {
         condition: 8,
         offset: 64,
     };
-    for insn in one_of_each() {
+    for insn in samples(1500) {
         assert!(supports(&insn), "{insn:?}");
         for before in [&[][..], &[Insn::Nop], &[set]] {
             for after in [&[][..], &[read], &[set], &[Insn::Nop; 3]] {
@@ -791,7 +1062,7 @@ fn missing_host_features_leave_instructions_to_kwemu() {
         Insn::Vector(vector) => processor.supports_vector(vector),
         _ => true,
     };
-    let insns = one_of_each();
+    let insns = samples(1500);
     assert!(insns.iter().all(|insn| supports(all, insn)));
     // 残した拡張だけで動くことを、作った機械語で確かめる
     for processor in [
@@ -868,7 +1139,7 @@ fn the_longest_blocks_fit() {
         rm: 29,
     });
     let longest = [longest, lookup].into_iter().chain(structures);
-    for insn in one_of_each().into_iter().chain(longest) {
+    for insn in samples(1500).into_iter().chain(longest) {
         let count = if insn.ends_block() { 1 } else { MAX_INSNS };
         for metered in [false, true] {
             let translation = translate(PC, &vec![insn; count], metered);

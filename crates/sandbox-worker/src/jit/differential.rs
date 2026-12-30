@@ -23,8 +23,9 @@ use crate::vm::{Config, Exit, Halt, Vm};
 mod random_words;
 
 use random_words::{
-    FLOATS, MemoryWord, Random, Registers, any_float_word, any_vector_word, any_word,
-    float_control, float_integer, float_value, integer_word, memory_word, vector_value,
+    FLOATS, MemoryWord, Random, Registers, any_arithmetic_word, any_float_word, any_vector_word,
+    any_word, float_control, float_integer, float_value, integer_word, lanes_value, memory_word,
+    vector_value,
 };
 
 thread_local! {
@@ -534,7 +535,7 @@ fn an_exclusive_loop_runs_only_in_machine_code() {
 /// 有効でない拡張の命令は変換せず、kwemu が違法な命令にする。他の排他アクセスは、機械語で動く。
 #[test]
 fn disabled_extensions_are_illegal() {
-    const WORDS: [u32; 8] = [
+    const WORDS: [u32; 10] = [
         0x9ac3_4c41, // crc32x w1, w2, x3
         0x1ac3_5041, // crc32cb w1, w2, w3
         0xf823_0086, // ldadd x3, x6, [x4]
@@ -542,6 +543,8 @@ fn disabled_extensions_are_illegal() {
         0xc8a6_7c83, // cas x6, x3, [x4]
         0x4826_7c82, // casp x6, x7, x2, x3, [x4]
         0x1e7e_0086, // fjcvtzs w6, d4
+        0x4e83_9486, // sdot v6.4s, v4.16b, v3.16b
+        0x2fa3_e086, // udot v6.2s, v4.8b, v3.4b[1]
         0xc85f_7c86, // ldxr x6, [x4]
     ];
     for (options, enabled) in [("", true), (" kw.isa=armv8", false)] {
@@ -560,11 +563,11 @@ fn disabled_extensions_are_illegal() {
                     }
                     all
                 });
-                let runs = ENABLED.get() || index == 7;
+                let runs = ENABLED.get() || index == 9;
                 let kind = lab.word(lab.cpu + EVENT_KIND) as u32;
                 assert_eq!(kind, if runs { KIND_SYSCALL } else { ILLEGAL }, "{word:#x}");
-                // 前の NOP と後の SVC は、いつも変換する。aarch64 では、浮動小数点をまだ変換しない (#64)
-                let float = index == 6 && cfg!(target_arch = "aarch64");
+                // 前の NOP と後の SVC は、いつも変換する。aarch64 では、浮動小数点とベクトルをまだ変換しない (#64)
+                let float = (6..9).contains(&index) && cfg!(target_arch = "aarch64");
                 let expected = match (runs, float) {
                     (true, false) => 9,
                     (true, true) => 6,
@@ -983,6 +986,29 @@ fn every_vector_form_matches_kwemu() {
     });
 }
 
+/// ベクトルの整数の計算の全ての形。どの値でも、機械語だけで動く。FPSR の QC も比べる。
+#[test]
+fn every_vector_arithmetic_form_matches_kwemu() {
+    check(|lab| {
+        lab.reset();
+        let random = &mut Random(0x59);
+        let rounds = 1 + float_rounds().div_ceil(4);
+        let registers = arithmetic_registers;
+        let counts = run_forms(lab, random, rounds, any_arithmetic_word, registers);
+        let stats = lab.stats();
+        println!("{stats:?}、形ごと {counts:?}");
+        assert_eq!(stats.refused, 0);
+        assert_eq!(counts.len(), random_words::ARITHMETIC.len());
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("ssse3") && is_x86_feature_detected!("sse4.1") {
+            for (form, (tried, whole)) in counts {
+                assert_eq!(whole, tried, "{form}");
+            }
+        }
+        lab.finish();
+    });
+}
+
 /// `any` の語を、1 つずつと、続けて動かす。1 つずつの物は、形の番号ごとに、試した数と、kwemu に任せずに済んだ数を返す
 fn run_forms(
     lab: &Lab,
@@ -1233,6 +1259,24 @@ fn vector_registers(random: &mut Random, pc: u64) -> Vec<u8> {
     for half in regs[VECTORS as usize..][..512].as_chunks_mut().0 {
         *half = vector_value(random).to_le_bytes();
     }
+    regs
+}
+
+fn arithmetic_registers(random: &mut Random, pc: u64) -> Vec<u8> {
+    let mut regs = random_registers(random, pc);
+    // 同じ値どうしの比較や計算も試す
+    let common = lanes_value(random);
+    for half in regs[VECTORS as usize..][..512].as_chunks_mut().0 {
+        let value = match random.below(8) {
+            0 => common,
+            1 => !common,
+            _ => lanes_value(random),
+        };
+        *half = value.to_le_bytes();
+    }
+    // 始めから飽和していれば、そのまま残る
+    let status = random.below(2) << 27;
+    regs[FPSR as usize..][..4].copy_from_slice(&status.to_le_bytes());
     regs
 }
 

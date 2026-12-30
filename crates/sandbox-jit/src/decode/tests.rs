@@ -2042,9 +2042,6 @@ fn everything_else_is_left_to_kwemu() {
         0x5f7cfc20, // fcvtzs d0, d1, #4
         0x4e61d820, // scvtf v0.2d, v1.2d
         0x0e222820, // Q が 0 の符号。スカラーの fadd s0, s1, s2 と 1 ビット違う
-        0x0ea28420, // add v0.2s, v1.2s, v2.2s
-        0x0f0c8420, // shrn v0.8b, v1.8h, #4
-        0x4ea28420, // add v0.4s, v1.4s, v2.4s
         0x4e284820, // aese v0.16b, v1.16b
     ];
     for word in words {
@@ -2052,19 +2049,121 @@ fn everything_else_is_left_to_kwemu() {
     }
 }
 
+/// ベクトルの整数の計算と、そのスカラーの形。符号の空間の全体は、kwemu と比べる
+/// (`every_float_encoding_matches_kwemu`)。
+#[rustfmt::skip]
+#[test]
+fn vector_arithmetic() {
+    use Arithmetic::*;
+    use LaneOperand::Register;
+    use Lanes::*;
+    let place = |register, size, index| LaneOperand::Element(Element { register, size, index });
+    let expected = [
+        (0x4ee38441, Binary { lanes: Full, size: 3, op: LaneOp::Add, rd: 1, rn: 2, rm: Register(3) }), // add v1.2d, v2.2d, v3.2d
+        (0x7ee38441, Binary { lanes: One, size: 3, op: LaneOp::Subtract, rd: 1, rn: 2, rm: Register(3) }), // sub d1, d2, d3
+        (0x2f730841, Binary { lanes: Half, size: 1, op: LaneOp::MultiplyAdd, rd: 1, rn: 2, rm: place(3, 1, 7) }), // mla v1.4h, v2.4h, v3.h[7]
+        (0x4fb38841, Binary { lanes: Full, size: 2, op: LaneOp::Multiply, rd: 1, rn: 2, rm: place(19, 2, 3) }), // mul v1.4s, v2.4s, v19.s[3]
+        (0x2e239c41, Binary { lanes: Half, size: 0, op: LaneOp::MultiplyPolynomial, rd: 1, rn: 2, rm: Register(3) }), // pmul v1.8b, v2.8b, v3.8b
+        (0x6e231441, Binary { lanes: Full, size: 0, op: LaneOp::HalvingAdd { signed: false, round: true }, rd: 1, rn: 2, rm: Register(3) }), // urhadd v1.16b, v2.16b, v3.16b
+        (0x0e632441, Binary { lanes: Half, size: 1, op: LaneOp::HalvingSubtract { signed: true }, rd: 1, rn: 2, rm: Register(3) }), // shsub v1.4h, v2.4h, v3.4h
+        (0x7e232c41, Binary { lanes: One, size: 0, op: LaneOp::SaturatingSubtract { signed: false }, rd: 1, rn: 2, rm: Register(3) }), // uqsub b1, b2, b3
+        (0x0e238c41, Binary { lanes: Half, size: 0, op: LaneOp::Compare(LaneCompare::AnyBit), rd: 1, rn: 2, rm: Register(3) }), // cmtst v1.8b, v2.8b, v3.8b
+        (0x6ea33c41, Binary { lanes: Full, size: 2, op: LaneOp::Compare(LaneCompare::GreaterOrEqual { signed: false }), rd: 1, rn: 2, rm: Register(3) }), // cmhs v1.4s, v2.4s, v3.4s
+        (0x5e635c41, Binary { lanes: One, size: 1, op: LaneOp::ShiftBy { signed: true, round: true, saturate: true }, rd: 1, rn: 2, rm: Register(3) }), // sqrshl h1, h2, h3
+        (0x6ee34441, Binary { lanes: Full, size: 3, op: LaneOp::ShiftBy { signed: false, round: false, saturate: false }, rd: 1, rn: 2, rm: Register(3) }), // ushl v1.2d, v2.2d, v3.2d
+        (0x6e636c41, Binary { lanes: Full, size: 1, op: LaneOp::Minimum { signed: false }, rd: 1, rn: 2, rm: Register(3) }), // umin v1.8h, v2.8h, v3.8h
+        (0x0ea37c41, Binary { lanes: Half, size: 2, op: LaneOp::Difference { signed: true, accumulate: true }, rd: 1, rn: 2, rm: Register(3) }), // saba v1.2s, v2.2s, v3.2s
+        (0x5f83d841, Binary { lanes: One, size: 2, op: LaneOp::DoublingHigh { round: true }, rd: 1, rn: 2, rm: place(3, 2, 2) }), // sqrdmulh s1, s2, v3.s[2]
+        (0x4ee3bc41, Pairwise { q: true, size: 3, op: PairOp::Add, rd: 1, rn: 2, rm: 3 }), // addp v1.2d, v2.2d, v3.2d
+        (0x6e23a441, Pairwise { q: true, size: 0, op: PairOp::Maximum { signed: false }, rd: 1, rn: 2, rm: 3 }), // umaxp v1.16b, v2.16b, v3.16b
+        (0x6ea04841, Unary { lanes: Full, size: 2, op: LaneUnary::LeadingZeros, rd: 1, rn: 2 }), // clz v1.4s, v2.4s
+        (0x0e205841, Unary { lanes: Half, size: 0, op: LaneUnary::CountOnes, rd: 1, rn: 2 }), // cnt v1.8b, v2.8b
+        (0x7e607841, Unary { lanes: One, size: 1, op: LaneUnary::Negate { saturate: true }, rd: 1, rn: 2 }), // sqneg h1, h2
+        (0x6e609841, Unary { lanes: Full, size: 1, op: LaneUnary::CompareZero(ZeroCompare::LessOrEqual), rd: 1, rn: 2 }), // cmle v1.8h, v2.8h, #0
+        (0x6e203841, Unary { lanes: Full, size: 0, op: LaneUnary::Accumulate { signed: false }, rd: 1, rn: 2 }), // usqadd v1.16b, v2.16b
+        (0x4f402441, Shift { lanes: Full, size: 3, op: LaneShift::Right { signed: true, round: true, accumulate: false }, amount: 64, rd: 1, rn: 2 }), // srshr v1.2d, v2.2d, #64
+        (0x2f0f1441, Shift { lanes: Half, size: 0, op: LaneShift::Right { signed: false, round: false, accumulate: true }, amount: 1, rd: 1, rn: 2 }), // usra v1.8b, v2.8b, #1
+        (0x7f404441, Shift { lanes: One, size: 3, op: LaneShift::InsertRight, amount: 64, rd: 1, rn: 2 }), // sri d1, d2, #64
+        (0x6f3f5441, Shift { lanes: Full, size: 2, op: LaneShift::InsertLeft, amount: 31, rd: 1, rn: 2 }), // sli v1.4s, v2.4s, #31
+        (0x7f1f6441, Shift { lanes: One, size: 1, op: LaneShift::SaturatingLeft { from: true, to: false }, amount: 15, rd: 1, rn: 2 }), // sqshlu h1, h2, #15
+        (0x2e206841, AddPairs { q: false, size: 0, signed: false, accumulate: true, rd: 1, rn: 2 }), // uadalp v1.4h, v2.8b
+        (0x4e31b841, Across { q: true, size: 0, op: AcrossOp::Add, rd: 1, rn: 2 }), // addv b1, v2.16b
+        (0x4eb0a841, Across { q: true, size: 2, op: AcrossOp::Maximum { signed: true }, rd: 1, rn: 2 }), // smaxv s1, v2.4s
+        (0x2e303841, Across { q: false, size: 0, op: AcrossOp::AddLong { signed: false }, rd: 1, rn: 2 }), // uaddlv h1, v2.8b
+        (0x5ef1b841, Across { q: true, size: 3, op: AcrossOp::Add, rd: 1, rn: 2 }), // addp d1, v2.2d
+        (0x6e230041, Widen { source: Part::High, size: 0, signed: false, op: WidenOp::Add, rd: 1, rn: 2, rm: Register(3) }), // uaddl2 v1.8h, v2.16b, v3.16b
+        (0x0ea33041, Widen { source: Part::Low, size: 2, signed: true, op: WidenOp::SubtractWide, rd: 1, rn: 2, rm: Register(3) }), // ssubw v1.2d, v2.2d, v3.2s
+        (0x5fa33041, Widen { source: Part::One, size: 2, signed: true, op: WidenOp::DoublingAdd, rd: 1, rn: 2, rm: place(3, 2, 1) }), // sqdmlal d1, s2, v3.s[1]
+        (0x6f4b6841, Widen { source: Part::High, size: 1, signed: false, op: WidenOp::MultiplySubtract, rd: 1, rn: 2, rm: place(11, 1, 4) }), // umlsl2 v1.4s, v2.8h, v11.h[4]
+        (0x0e23e041, Widen { source: Part::Low, size: 0, signed: false, op: WidenOp::Polynomial, rd: 1, rn: 2, rm: Register(3) }), // pmull v1.8h, v2.8b, v3.8b
+        (0x4f1fa441, WidenShift { high: true, size: 1, signed: true, amount: 15, rd: 1, rn: 2 }), // sshll2 v1.4s, v2.8h, #15
+        (0x2ea13841, WidenShift { high: false, size: 2, signed: false, amount: 32, rd: 1, rn: 2 }), // shll v1.2d, v2.2s, #32
+        (0x4e212841, Narrow { result: Part::High, size: 0, amount: 0, round: false, op: NarrowOp::Truncate, rd: 1, rn: 2 }), // xtn2 v1.16b, v2.8h
+        (0x7f088c41, Narrow { result: Part::One, size: 0, amount: 8, round: true, op: NarrowOp::Saturate { from: true, to: false }, rd: 1, rn: 2 }), // sqrshrun b1, h2, #8
+        (0x2ea14841, Narrow { result: Part::Low, size: 2, amount: 0, round: false, op: NarrowOp::Saturate { from: false, to: false }, rd: 1, rn: 2 }), // uqxtn v1.2s, v2.2d
+        (0x0f1f8c41, Narrow { result: Part::Low, size: 1, amount: 1, round: true, op: NarrowOp::Truncate, rd: 1, rn: 2 }), // rshrn v1.4h, v2.4s, #1
+        (0x6ea36041, NarrowHigh { high: true, size: 2, sub: true, round: true, rd: 1, rn: 2, rm: 3 }), // rsubhn2 v1.4s, v2.2d, v3.2d
+        (0x0e839441, Dot { q: false, signed: true, rd: 1, rn: 2, rm: Register(3) }), // sdot v1.2s, v2.8b, v3.8b
+        (0x6fb3e841, Dot { q: true, signed: false, rd: 1, rn: 2, rm: place(19, 2, 3) }), // udot v1.4s, v2.16b, v19.4b[3]
+    ];
+    for (word, arithmetic) in expected {
+        let vector = Vector::Arithmetic(arithmetic);
+        assert_eq!(decode(word, ALL), Some(Insn::Vector(vector)), "{word:#010x}");
+    }
+    // 割り当てのない大きさや形と、kwemu に任せる物
+    for (word, what) in [
+        (0x0ee38441, "add v1.1d, v2.1d, v3.1d"),
+        (0x5ea38441, "add s1, s2, s3"),
+        (0x0ee3bc41, "addp v1.1d, ..."),
+        (0x4ee39c41, "mul v1.2d, v2.2d, v3.2d"),
+        (0x6e639c41, "pmul v1.8h, ..."),
+        (0x4e23b441, "sqdmulh v1.16b, ..."),
+        (0x4e605841, "cnt v1.8h, ..."),
+        (0x4ee04841, "cls v1.2d, ..."),
+        (0x6e20a841, "cmlt の U が 1"),
+        (0x0eb1b841, "addv s1, v2.2s"),
+        (0x4ef1b841, "addv d1, v2.2d"),
+        (0x5eb1b841, "スカラーの addp s1, v2.2s"),
+        (0x4ee12841, "xtn2 v1.2d, ..."),
+        (0x5e212841, "スカラーの xtn"),
+        (0x0f402441, "srshr v1.1d, v2.1d, #64"),
+        (0x5f201441, "ssra s1, s2, #32"),
+        (0x2f406441, "sqshlu v1.1d, ..."),
+        (0x4e23d041, "sqdmull2 v1.8h, ..."),
+        (0x5e230041, "スカラーの saddl"),
+        (0x4f038841, "mul v1.16b, ..., v3.b[0]"),
+        (0x4e439441, "sdot v1.8h, ..."),
+        (0x0ee3e041, "pmull v1.1q, v2.1d, v3.1d"),
+        (0x4ea1c841, "urecpe v1.4s, v2.4s"),
+        (0x2ea1c841, "ursqrte v1.2s, v2.2s"),
+        (0x4e23d441, "fadd v1.4s, v2.4s, v3.4s"),
+        (0x4ea1d841, "frecpe v1.4s, v2.4s"),
+        (0x1ee38441, "Q の位置が 0 のスカラー"),
+        (0xcee38441, "一番上のビットが 1"),
+    ] {
+        assert_eq!(decode(word, ALL), None, "{what}");
+    }
+}
+
 #[test]
 fn disabled_features_are_refused() {
     for (word, feature) in [
-        (0x9ac34c41, Features::CRC32), // crc32x w1, w2, x3
-        (0xf8e18062, Features::LSE),   // swpal x1, x2, [x3]
-        (0x88e1fc62, Features::LSE),   // casal w1, w2, [x3]
-        (0x48227cc4, Features::LSE),   // casp x2, x3, x4, x5, [x6]
-        (0x1e7e0041, Features::JSCVT), // fjcvtzs w1, d2
+        (0x9ac34c41, Features::CRC32),   // crc32x w1, w2, x3
+        (0xf8e18062, Features::LSE),     // swpal x1, x2, [x3]
+        (0x88e1fc62, Features::LSE),     // casal w1, w2, [x3]
+        (0x48227cc4, Features::LSE),     // casp x2, x3, x4, x5, [x6]
+        (0x1e7e0041, Features::JSCVT),   // fjcvtzs w1, d2
+        (0x4e839441, Features::DOTPROD), // sdot v1.4s, v2.16b, v3.16b
+        (0x2fa3e041, Features::DOTPROD), // udot v1.2s, v2.8b, v3.4b[1]
     ] {
         assert_eq!(decode(word, Features::NONE), None, "{word:#010x}");
-        let others = [Features::CRC32, Features::LSE, Features::JSCVT]
-            .into_iter()
-            .filter(|other| *other != feature);
+        let all = [
+            Features::CRC32,
+            Features::LSE,
+            Features::JSCVT,
+            Features::DOTPROD,
+        ];
+        let others = all.into_iter().filter(|other| *other != feature);
         for other in others {
             assert_eq!(decode(word, other), None, "{word:#010x}");
         }

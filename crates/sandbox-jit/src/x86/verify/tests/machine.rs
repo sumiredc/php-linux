@@ -647,6 +647,18 @@ impl Cpu {
                 let (a, b) = (self.xmm[dst as usize], self.xmm[src as usize]);
                 self.xmm[dst as usize] = shuffled(op, a, b);
             }
+            Inst::Packed { op, lane, dst, src } => {
+                let (a, b) = (self.xmm[dst as usize], self.xmm[src as usize]);
+                self.xmm[dst as usize] = packed(op, lane, a, b);
+            }
+            Inst::WidenPacked {
+                signed,
+                from,
+                dst,
+                src,
+            } => {
+                self.xmm[dst as usize] = widened(signed, from, self.xmm[src as usize]);
+            }
             Inst::Float { .. }
             | Inst::MultiplyAdd { .. }
             | Inst::CompareFloat { .. }
@@ -1328,6 +1340,49 @@ pub fn try_input(translation: &Translation, input: &Input, rng: &mut Rng) -> Out
             .map_err(|reason| format!("分岐 {branch} の予測が外れた先: {reason}"))?;
     }
     Ok(results.swap_remove(0).0)
+}
+
+fn lane_bits(lane: Lane) -> u32 {
+    match lane {
+        Lane::Byte => 8,
+        Lane::Word => 16,
+        Lane::Doubleword => 32,
+    }
+}
+
+fn packed(op: PackedOp, lane: Lane, a: u128, b: u128) -> u128 {
+    let bits = lane_bits(lane);
+    let mask = (1 << bits) - 1;
+    let sign_extend = |value: u64| (value << (64 - bits)) as i64 >> (64 - bits);
+    (0..128).step_by(bits as usize).fold(0, |all, at| {
+        let [a, b] = [a, b].map(|value| (value >> at) as u64 & mask);
+        let signed = [a, b].map(sign_extend);
+        let result = match op {
+            PackedOp::Add => a + b,
+            PackedOp::Subtract => a.wrapping_sub(b),
+            PackedOp::Equal => u64::from(a == b).wrapping_neg(),
+            PackedOp::Greater => u64::from(signed[0] > signed[1]).wrapping_neg(),
+            PackedOp::MaximumSigned => signed[0].max(signed[1]) as u64,
+            PackedOp::MinimumSigned => signed[0].min(signed[1]) as u64,
+            PackedOp::MaximumUnsigned => a.max(b),
+            PackedOp::MinimumUnsigned => a.min(b),
+            PackedOp::Multiply => a * b,
+        };
+        all | u128::from(result & mask) << at
+    })
+}
+
+fn widened(signed: bool, from: Lane, source: u128) -> u128 {
+    let bits = lane_bits(from);
+    (0..64 / bits).fold(0, |all, number| {
+        let lane = (source >> (number * bits)) as u64 & ((1 << bits) - 1);
+        let top = if signed && lane >> (bits - 1) == 1 {
+            ((1 << bits) - 1) << bits
+        } else {
+            0
+        };
+        all | u128::from(lane | top) << (2 * number * bits)
+    })
 }
 
 fn shuffled(op: ShuffleOp, a: u128, b: u128) -> u128 {

@@ -90,8 +90,8 @@ mod linked {
             ..Case::new("float")
         },
         Case {
-            // SDOT と UDOT。aarch64 では、読み書きの他のベクトルの命令も
-            kwemu_per_round: || vector_kwemu(2, 8, 55),
+            // aarch64 では、読み書きの他のベクトルの命令
+            kwemu_per_round: || vector_kwemu(2, 0, 55),
             ..Case::new("vector")
         },
         Case {
@@ -116,6 +116,12 @@ mod linked {
             // 始めの値の読み込みの、ページをまたぐ LDP。aarch64 では、16 組の 10 個ずつと、FPCR への 2 回ずつの書き込みも
             kwemu_per_round: || vector_kwemu(16, 1, 1 + 16 * (10 + 2)),
             ..Case::new("random-vector")
+        },
+        Case {
+            source: |_| random::arithmetic(43),
+            // 始めの値の読み込みの、ページをまたぐ LDP。aarch64 では、random-vector と同じ物も
+            kwemu_per_round: || vector_kwemu(43, 3, 3 + 43 * (10 + 2)),
+            ..Case::new("random-arithmetic")
         },
     ];
 
@@ -145,10 +151,10 @@ mod linked {
 
     /// ベクトルの命令があるケースの、[`common_kwemu`]。`others` に、x86_64 の数か、まだ変換しない aarch64 (#64) の数を渡す。
     ///
-    /// x86_64 では、SSSE3 のないホストなら確かめない
+    /// x86_64 では、SSSE3 と SSE4.1 のないホストなら確かめない
     fn vector_kwemu(checks: u64, x86_64: u64, aarch64: u64) -> Option<u64> {
         #[cfg(target_arch = "x86_64")]
-        if !is_x86_feature_detected!("ssse3") {
+        if !(is_x86_feature_detected!("ssse3") && is_x86_feature_detected!("sse4.1")) {
             return None;
         }
         common_kwemu(checks, if TRANSLATES_FLOATS { x86_64 } else { aarch64 })

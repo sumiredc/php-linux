@@ -525,6 +525,10 @@ impl Block {
         self.emit(Inst::Shuffle { op, dst, src });
     }
 
+    pub fn packed(&mut self, op: PackedOp, lane: Lane, dst: Xmm, src: Xmm) {
+        self.emit(Inst::Packed { op, lane, dst, src });
+    }
+
     pub fn multiply_add(&mut self, dst: Xmm, a: Xmm, b: Xmm) {
         self.emit(Inst::MultiplyAdd {
             precision: Precision::Double,

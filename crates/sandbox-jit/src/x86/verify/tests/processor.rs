@@ -7,6 +7,7 @@ use super::machine::{Cpu, Flags, Rng, float_value};
 use super::program::*;
 use crate::x86::asm::Assembler;
 use crate::x86::processor::Processor;
+use crate::x86::tests::PACKED;
 use crate::x86::*;
 
 unsafe extern "C" {
@@ -176,7 +177,7 @@ fn random_inst(rng: &mut Rng) -> Inst {
     let imm = rng.pick(&[0, 1, -1, 127, -128, 0xfff, i32::MAX, i32::MIN]);
     let few = rng.below(2) == 0; // OF は 1 のときだけ決まる
     let count = 1 + rng.below(if few { 2 } else { bits - 1 }) as u8;
-    match rng.below(35) {
+    match rng.below(39) {
         0 => Inst::Move { width, dst, src },
         1 => Inst::MoveImmediate {
             dst,
@@ -276,6 +277,7 @@ fn random_inst(rng: &mut Rng) -> Inst {
         },
         23..32 => random_float(rng, width, dst),
         32..34 => random_shuffle(rng),
+        34..38 => random_packed(rng),
         _ => rng.pick(&[
             Inst::ComplementCarry,
             Inst::FlagsToAh,
@@ -301,6 +303,26 @@ fn random_shuffle(rng: &mut Rng) -> Inst {
         op: rng.pick(&ops[..count]),
         dst,
         src,
+    }
+}
+
+fn random_packed(rng: &mut Rng) -> Inst {
+    let [dst, src] = [(); 2].map(|()| rng.pick(&[Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2]));
+    let (op, lane) = rng.pick(&PACKED);
+    let inst = if rng.below(8) == 0 {
+        Inst::WidenPacked {
+            signed: rng.below(2) == 0,
+            from: rng.pick(&[Lane::Byte, Lane::Word]),
+            dst,
+            src,
+        }
+    } else {
+        Inst::Packed { op, lane, dst, src }
+    };
+    if Processor::current().runs(&inst) {
+        inst
+    } else {
+        Inst::ClearXmm { reg: dst }
     }
 }
 

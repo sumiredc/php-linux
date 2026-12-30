@@ -20,6 +20,7 @@ use crate::block::{ExitReason, LinkRef, MAX_INSNS, Site, Stub, StubRef, Translat
 use crate::insn::{FPCR_MASK, FPSR_MASK, Insn, Reg, SystemRegister, SystemValue};
 use crate::state;
 
+mod arithmetic;
 mod atomic;
 mod flags;
 mod float;

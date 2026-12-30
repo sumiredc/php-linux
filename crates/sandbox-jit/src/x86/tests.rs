@@ -1,6 +1,7 @@
 use super::Extend;
 use super::asm::Assembler;
 use super::decode::{Decoded, Flow, decode};
+use super::processor::Processor;
 use super::*;
 
 use AluOp::{Adc, Add, And, Cmp, Or, Sbb, Sub, Xor};
@@ -27,6 +28,38 @@ const SHUFFLES: [ShuffleOp; 6] = [
     ShuffleOp::JoinHigh,
     ShuffleOp::Bytes,
 ];
+/// [`PackedOp`] と [`Lane`] の、命令がある組の全て
+pub const PACKED: [(PackedOp, Lane); 26] = {
+    use Lane::{Byte, Doubleword, Word};
+    [
+        (PackedOp::Add, Byte),
+        (PackedOp::Add, Word),
+        (PackedOp::Add, Doubleword),
+        (PackedOp::Subtract, Byte),
+        (PackedOp::Subtract, Word),
+        (PackedOp::Subtract, Doubleword),
+        (PackedOp::Equal, Byte),
+        (PackedOp::Equal, Word),
+        (PackedOp::Equal, Doubleword),
+        (PackedOp::Greater, Byte),
+        (PackedOp::Greater, Word),
+        (PackedOp::Greater, Doubleword),
+        (PackedOp::MaximumSigned, Byte),
+        (PackedOp::MaximumSigned, Word),
+        (PackedOp::MaximumSigned, Doubleword),
+        (PackedOp::MinimumSigned, Byte),
+        (PackedOp::MinimumSigned, Word),
+        (PackedOp::MinimumSigned, Doubleword),
+        (PackedOp::MaximumUnsigned, Byte),
+        (PackedOp::MaximumUnsigned, Word),
+        (PackedOp::MaximumUnsigned, Doubleword),
+        (PackedOp::MinimumUnsigned, Byte),
+        (PackedOp::MinimumUnsigned, Word),
+        (PackedOp::MinimumUnsigned, Doubleword),
+        (PackedOp::Multiply, Word),
+        (PackedOp::Multiply, Doubleword),
+    ]
+};
 const ALU: [AluOp; 8] = [Add, Or, Adc, Sbb, And, Sub, Xor, Cmp];
 const SHIFTS: [ShiftOp; 5] = [
     ShiftOp::RotateLeft,
@@ -232,6 +265,20 @@ fn float_forms(visit: &mut impl FnMut(Inst)) {
         visit(SingleToHalf { dst, src });
         for op in SHUFFLES {
             visit(Shuffle { op, dst, src });
+        }
+        for (op, lane) in PACKED {
+            visit(Packed { op, lane, dst, src });
+        }
+        for (signed, from) in [true, false]
+            .into_iter()
+            .flat_map(|signed| [Lane::Byte, Lane::Word].map(|from| (signed, from)))
+        {
+            visit(WidenPacked {
+                signed,
+                from,
+                dst,
+                src,
+            });
         }
         for precision in PRECISIONS {
             for op in [
@@ -903,6 +950,13 @@ fn float_encodings_match_another_assembler() {
         b,
     };
     let shuffle = |op, dst, src| Shuffle { op, dst, src };
+    let packed = |op, lane, dst, src| Packed { op, lane, dst, src };
+    let widen = |signed, from, dst, src| WidenPacked {
+        signed,
+        from,
+        dst,
+        src,
+    };
     let round = |precision, to, inexact, dst, src| RoundFloat {
         precision,
         to,
@@ -1081,6 +1135,156 @@ fn float_encodings_match_another_assembler() {
             shuffle(ShuffleOp::Bytes, Xmm2, Xmm1),
             "660f3800d1",
             "pshufb xmm2, xmm1",
+        ),
+        (
+            packed(PackedOp::Add, Lane::Byte, Xmm0, Xmm1),
+            "660ffcc1",
+            "paddb xmm0, xmm1",
+        ),
+        (
+            packed(PackedOp::Add, Lane::Word, Xmm2, Xmm0),
+            "660ffdd0",
+            "paddw xmm2, xmm0",
+        ),
+        (
+            packed(PackedOp::Add, Lane::Doubleword, Xmm1, Xmm2),
+            "660ffeca",
+            "paddd xmm1, xmm2",
+        ),
+        (
+            packed(PackedOp::Subtract, Lane::Byte, Xmm0, Xmm1),
+            "660ff8c1",
+            "psubb xmm0, xmm1",
+        ),
+        (
+            packed(PackedOp::Subtract, Lane::Word, Xmm2, Xmm0),
+            "660ff9d0",
+            "psubw xmm2, xmm0",
+        ),
+        (
+            packed(PackedOp::Subtract, Lane::Doubleword, Xmm1, Xmm2),
+            "660ffaca",
+            "psubd xmm1, xmm2",
+        ),
+        (
+            packed(PackedOp::Equal, Lane::Byte, Xmm0, Xmm1),
+            "660f74c1",
+            "pcmpeqb xmm0, xmm1",
+        ),
+        (
+            packed(PackedOp::Equal, Lane::Word, Xmm2, Xmm0),
+            "660f75d0",
+            "pcmpeqw xmm2, xmm0",
+        ),
+        (
+            packed(PackedOp::Equal, Lane::Doubleword, Xmm1, Xmm2),
+            "660f76ca",
+            "pcmpeqd xmm1, xmm2",
+        ),
+        (
+            packed(PackedOp::Greater, Lane::Byte, Xmm0, Xmm1),
+            "660f64c1",
+            "pcmpgtb xmm0, xmm1",
+        ),
+        (
+            packed(PackedOp::Greater, Lane::Word, Xmm2, Xmm0),
+            "660f65d0",
+            "pcmpgtw xmm2, xmm0",
+        ),
+        (
+            packed(PackedOp::Greater, Lane::Doubleword, Xmm1, Xmm2),
+            "660f66ca",
+            "pcmpgtd xmm1, xmm2",
+        ),
+        (
+            packed(PackedOp::MaximumSigned, Lane::Byte, Xmm0, Xmm1),
+            "660f383cc1",
+            "pmaxsb xmm0, xmm1",
+        ),
+        (
+            packed(PackedOp::MaximumSigned, Lane::Word, Xmm2, Xmm0),
+            "660feed0",
+            "pmaxsw xmm2, xmm0",
+        ),
+        (
+            packed(PackedOp::MaximumSigned, Lane::Doubleword, Xmm1, Xmm2),
+            "660f383dca",
+            "pmaxsd xmm1, xmm2",
+        ),
+        (
+            packed(PackedOp::MinimumSigned, Lane::Byte, Xmm0, Xmm1),
+            "660f3838c1",
+            "pminsb xmm0, xmm1",
+        ),
+        (
+            packed(PackedOp::MinimumSigned, Lane::Word, Xmm2, Xmm0),
+            "660fead0",
+            "pminsw xmm2, xmm0",
+        ),
+        (
+            packed(PackedOp::MinimumSigned, Lane::Doubleword, Xmm1, Xmm2),
+            "660f3839ca",
+            "pminsd xmm1, xmm2",
+        ),
+        (
+            packed(PackedOp::MaximumUnsigned, Lane::Byte, Xmm0, Xmm1),
+            "660fdec1",
+            "pmaxub xmm0, xmm1",
+        ),
+        (
+            packed(PackedOp::MaximumUnsigned, Lane::Word, Xmm2, Xmm0),
+            "660f383ed0",
+            "pmaxuw xmm2, xmm0",
+        ),
+        (
+            packed(PackedOp::MaximumUnsigned, Lane::Doubleword, Xmm1, Xmm2),
+            "660f383fca",
+            "pmaxud xmm1, xmm2",
+        ),
+        (
+            packed(PackedOp::MinimumUnsigned, Lane::Byte, Xmm0, Xmm1),
+            "660fdac1",
+            "pminub xmm0, xmm1",
+        ),
+        (
+            packed(PackedOp::MinimumUnsigned, Lane::Word, Xmm2, Xmm0),
+            "660f383ad0",
+            "pminuw xmm2, xmm0",
+        ),
+        (
+            packed(PackedOp::MinimumUnsigned, Lane::Doubleword, Xmm1, Xmm2),
+            "660f383bca",
+            "pminud xmm1, xmm2",
+        ),
+        (
+            packed(PackedOp::Multiply, Lane::Word, Xmm2, Xmm0),
+            "660fd5d0",
+            "pmullw xmm2, xmm0",
+        ),
+        (
+            packed(PackedOp::Multiply, Lane::Doubleword, Xmm1, Xmm2),
+            "660f3840ca",
+            "pmulld xmm1, xmm2",
+        ),
+        (
+            widen(true, Lane::Byte, Xmm0, Xmm1),
+            "660f3820c1",
+            "pmovsxbw xmm0, xmm1",
+        ),
+        (
+            widen(true, Lane::Word, Xmm2, Xmm0),
+            "660f3823d0",
+            "pmovsxwd xmm2, xmm0",
+        ),
+        (
+            widen(false, Lane::Byte, Xmm1, Xmm2),
+            "660f3830ca",
+            "pmovzxbw xmm1, xmm2",
+        ),
+        (
+            widen(false, Lane::Word, Xmm0, Xmm2),
+            "660f3833c2",
+            "pmovzxwd xmm0, xmm2",
         ),
     ] {
         assert_eq!(bytes(inst), from_hex(hex), "{text}");
@@ -1298,6 +1502,23 @@ fn other_encodings_are_refused() {
         ("660f6c00", "punpcklqdq xmm0, [rax]"),
         ("660f380000", "pshufb xmm0, [rax]"),
         ("0f60c1", "punpcklbw mm0, mm1"),
+        // 整数の計算
+        ("660ffc0439", "paddb xmm0, [rcx + rdi]"),
+        ("660f383c00", "pmaxsb xmm0, [rax]"),
+        ("660f383000", "pmovzxbw xmm0, [rax]"),
+        ("0ffcc1", "paddb mm0, mm1"),
+        ("660ffcd8", "paddb xmm3, xmm0"),
+        ("66410ffcc1", "paddb xmm0, xmm9"),
+        ("66480ffcc1", "paddb の REX.W"),
+        ("66480f3830c1", "pmovzxbw の REX.W"),
+        ("c5f1fcc2", "vpaddb xmm0, xmm1, xmm2"),
+        ("660fd4c1", "paddq xmm0, xmm1"),
+        ("660fecc1", "paddsb xmm0, xmm1"),
+        ("660ff1c1", "psllw xmm0, xmm1"),
+        ("660ff4c1", "pmuludq xmm0, xmm1"),
+        ("660f3829c1", "pcmpeqq xmm0, xmm1"),
+        ("660f3821c1", "pmovsxbd xmm0, xmm1"),
+        ("660f3835c1", "pmovzxdq xmm0, xmm1"),
         ("0f3800c1", "pshufb mm0, mm1"),
         ("660f68c1", "punpckhbw xmm0, xmm1"),
         ("660f67c1", "packuswb xmm0, xmm1"),
@@ -1641,6 +1862,8 @@ fn effects_match_the_processor() {
         (HalfToSingle { dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
         (SingleToHalf { dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
         (Shuffle { op: ShuffleOp::Bytes, dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
+        (Packed { op: PackedOp::Add, lane: Lane::Byte, dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
+        (WidenPacked { signed: true, from: Lane::Byte, dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
         (StoreControl { mem: at }, "", "", Some((Write, B4)), "", "------"),
         (Jump { relative: 0 }, "", "", None, "", "------"),
         (Breakpoint, "", "", None, "", "------"),
@@ -1720,10 +1943,13 @@ fn xmm_effects_include_the_kept_parts() {
         let (expected, written) = match inst {
             GprToXmm { dst, .. } | ClearXmm { reg: dst } => (vec![], Some(dst)),
             XmmToGpr { src, .. } | DoubleToInteger { src, .. } => (vec![src], None),
-            HalfToSingle { dst, src } | SingleToHalf { dst, src } => (vec![src], Some(dst)),
+            HalfToSingle { dst, src }
+            | SingleToHalf { dst, src }
+            | WidenPacked { dst, src, .. } => (vec![src], Some(dst)),
             IntegerToFloat { dst, .. } => (vec![dst], Some(dst)),
             Float { dst, src, .. }
             | Shuffle { dst, src, .. }
+            | Packed { dst, src, .. }
             | ConvertFloat { dst, src, .. }
             | RoundFloat { dst, src, .. } => (vec![dst, src], Some(dst)),
             MultiplyAdd { dst, a, b, .. } => (vec![dst, a, b], Some(dst)),
@@ -1761,6 +1987,25 @@ fn addresses_are_among_the_reads() {
     ] {
         assert_eq!(names(inst.reads()), reads, "{inst:?}");
     }
+}
+
+/// 整数の計算のうち、0F 38 で始まる符号の物は SSE4.1、他は SSE2。
+#[test]
+fn packed_instructions_need_the_processor_that_has_them() {
+    let old = Processor {
+        sse4_1: false,
+        ..Processor::ALL
+    };
+    let mut newer = 0;
+    all_forms(|inst| {
+        if matches!(inst, Packed { .. } | WidenPacked { .. }) {
+            let extended = bytes(inst)[2] == 0x38;
+            assert_eq!(old.runs(&inst), !extended, "{inst:?}");
+            newer += u32::from(extended);
+        }
+    });
+    // XMM の 9 組ずつ
+    assert_eq!(newer, 9 * (9 + 4));
 }
 
 /// 次の命令へ進まない物と、除算の例外を起こしうる物は、他にない。
