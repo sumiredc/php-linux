@@ -1131,6 +1131,7 @@ fn only_the_listed_fields_are_accessed() {
             state::MONITOR_SIZE,
             state::FP_CONTROL,
             state::FP_STATUS,
+            state::SECOND_HITS,
         ];
         let guest = aligned && (slot < 32 && !homed || others.contains(&offset));
         let mut edit = base.clone();

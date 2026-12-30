@@ -27,6 +27,9 @@ use crate::state::{self, State, TLB_SETS, TlbEntry};
 const PAGE_BITS: u32 = 12;
 const PAGE: u64 = 1 << PAGE_BITS;
 
+/// 組の 2 つ目に何回当たるごとに、順を入れ替えるか。戻る手間に比べて多く、よく使うページが 2 つ目に残る間が短い数
+const SECOND_HITS: u64 = 1024;
+
 /// 命令が触る範囲
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -176,12 +179,16 @@ impl Tlb {
     /// `target` に触れるようにする。できなければ false で、その命令は kwemu に任せる。
     ///
     /// 読み書きの両方が許されるページは、両方の表に入れる。
+    ///
+    /// 機械語は 2 つ目に当たると遅い。aarch64 の機械語は、2 つ目に続けて当たると、当たっていてもここに来る
+    /// ([`State::second_hits`])。そのときは 2 つの順だけを変える。
     pub fn fill(&mut self, state: &mut State, guest: &Guest, target: Target) -> bool {
         let Target {
             address,
             bytes,
             write,
         } = target;
+        state.second_hits = SECOND_HITS;
         if address % PAGE + bytes > PAGE {
             return false;
         }
@@ -213,7 +220,16 @@ impl Tlb {
         let [first, second] = &mut state.tlb[index];
         let same = |entry: &TlbEntry| entry.read_tag == tag || entry.write_tag == tag;
         if same(second) {
+            let hit = tag
+                == if write {
+                    second.write_tag
+                } else {
+                    second.read_tag
+                };
             *second = entry;
+            if hit {
+                std::mem::swap(first, second);
+            }
         } else {
             // 前の物は、1 つだけ残す
             if !same(first) {

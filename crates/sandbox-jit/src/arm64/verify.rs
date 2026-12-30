@@ -975,6 +975,7 @@ impl<'a> Verifier<'a> {
             || is(state::MONITOR_SIZE)
             || is(state::FP_CONTROL)
             || is(state::FP_STATUS)
+            || is(state::SECOND_HITS)
             || slots.any(|reg| !home(reg) && state::register(reg).is_some_and(is));
         if !load {
             return if guest {

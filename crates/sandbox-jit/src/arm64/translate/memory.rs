@@ -228,9 +228,17 @@ impl Builder {
         });
     }
 
-    /// [`Cold::SecondWay`] の中身
+    /// [`Cold::SecondWay`] の中身。2 つ目に続けて当たるなら、順を入れ替えるために [`Stub::Miss`] へ出る
+    /// ([`crate::state::State::second_hits`])
     pub(super) fn second_way(&mut self, check: Check, site: usize) {
         self.compare_tag(check, 1);
+        let missed = self.asm.jump_if_set(true, VALUE);
+        self.asm.load(VALUE, STATE, state::SECOND_HITS);
+        let one = Operand::Immediate(1);
+        self.asm.add_sub(true, VALUE, VALUE, one);
+        self.asm.store(VALUE, STATE, state::SECOND_HITS);
+        // TBZ では、長いブロックで届かない
+        self.asm.extract(BitfieldOp::Unsigned, VALUE, VALUE, 63, 1);
         let hit = self.asm.open(Insn::CompareBranch {
             sf: true,
             nonzero: false,
@@ -238,6 +246,7 @@ impl Builder {
             offset: 0,
         });
         self.asm.patch(hit, site);
+        self.asm.patch_here(missed);
         self.leave_at(site, Stub::Miss);
     }
 

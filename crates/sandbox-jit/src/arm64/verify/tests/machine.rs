@@ -666,6 +666,7 @@ fn guest_slot(offset: i64) -> Option<usize> {
         state::MONITOR_SIZE,
         state::FP_CONTROL,
         state::FP_STATUS,
+        state::SECOND_HITS,
     ];
     if others.into_iter().any(is) {
         return Some(31);

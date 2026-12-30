@@ -770,6 +770,30 @@ fn chained_loops_see_interrupts() {
     }
 }
 
+/// TLB の組の 2 つ目にばかり当たる輪は、少し後で 1 つ目に当たるようになる。x86_64 では、入れた順のままにする。
+#[test]
+fn hot_pages_move_to_the_first_way() {
+    let mut machine = Machine::new(3, Limits::DEFAULT);
+    machine.map(1, 1, LEAF);
+    machine.code(0, &[LOAD, b(-1)]);
+    machine.code(1024, &[7]);
+    machine.put(REGS + 8 * 8, PC0 + 4096);
+    machine.run(PC0, 100);
+    let page = (PC0 >> 12) + 1;
+    let set = &mut machine.engine.area.state().tlb[state::tlb_set(page)];
+    assert_eq!(set[0].read_tag, page);
+    set.swap(0, 1);
+    let (end, stats) = machine.counted(PC0, 10_000);
+    assert_eq!(
+        (end.kind, end.retired, stats.kwemu),
+        (KIND_BUDGET, 10_000, 0)
+    );
+    let way = usize::from(cfg!(not(target_arch = "aarch64")));
+    let set = machine.engine.area.state().tlb[state::tlb_set(page)];
+    assert_eq!(set[way].read_tag, page);
+    assert!(stats.entered <= 4, "{stats:?}");
+}
+
 /// 元に戻った内容は、1 ページにつき 1 度戻るだけで、変換し直さずに使える。
 #[test]
 fn contents_come_back_without_translation() {
