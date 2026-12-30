@@ -147,11 +147,7 @@ final class TimeLimitTest extends VmTestCase
                 PHP)));
             self::assertSame([], $fpm->workers());
         } finally {
-            $fpm->stop();
-            foreach (glob("{$dir}/*") ?: [] as $file) {
-                unlink($file);
-            }
-            rmdir($dir);
+            $fpm->stop(); // $dir も消す
         }
     }
 }
