@@ -1123,14 +1123,9 @@ mod linked {
             let processes = (guest * 2).min(512);
             let stacks = (processes + 64) * 640 / 1024;
             assert_eq!(worker.limits("Max data size"), mib(guest + stacks + 256));
-            let (soft, hard) = worker.limits("Max address space");
-            assert_eq!(soft, hard);
-            assert_eq!((soft - 65536) >> 20, 8192 + stacks + 256);
             let with_jit = Worker::silent().open(&open_with_jit(memory_mb));
             let data = guest + stacks + 256 + 32;
             assert_eq!(with_jit.limits("Max data size"), mib(data));
-            let (jit, _) = with_jit.limits("Max address space");
-            assert_eq!(jit - soft, 96 << 20);
             with_jit.close();
             let output = worker.run("awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo");
             let total: u32 = output.text().0.trim().parse().unwrap();
@@ -1205,7 +1200,7 @@ mod linked {
                 ("Max file size", 0),
                 ("Max processes", 0),
                 ("Max open files", 64),
-                ("Max stack size", 8 << 20),
+                ("Max stack size", 0),
                 // open の session_timeout_ms は 10 分。3 スレッド分と余裕
                 ("Max cpu time", 3 * 601 + 60),
             ] {

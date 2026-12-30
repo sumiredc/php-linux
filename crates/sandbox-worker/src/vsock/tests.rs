@@ -798,6 +798,8 @@ fn the_end_of_the_vm_wakes_every_waiter() {
 fn other_threads_race_with_a_hostile_kernel() {
     /// 開く接続の数。全てのスレッドの合計
     const CONNECTIONS: u32 = 2000;
+    /// まとまった読み書きが進んだ回数
+    const EXCHANGES: u32 = 200;
     const OUTSIDERS: u32 = 4;
     let next = |state: &mut u32| {
         *state ^= *state << 13;
@@ -873,7 +875,10 @@ fn other_threads_race_with_a_hostile_kernel() {
         let stop = Stop(&guest.host.handle);
         let mut state = 99;
         let start = Instant::now();
-        while opened.load(Ordering::Relaxed) < CONNECTIONS {
+        // 接続できた後の動きも、十分に通るまで続ける
+        while opened.load(Ordering::Relaxed) < CONNECTIONS
+            || exchanged.load(Ordering::Relaxed) < EXCHANGES
+        {
             assert!(start.elapsed() < 6 * TIMEOUT, "進まない");
             let random = next(&mut state);
             // 送る方が多いと、返事が溜まり続けて接続が片付かない
@@ -924,7 +929,5 @@ fn other_threads_race_with_a_hostile_kernel() {
             outsider.join().unwrap();
         }
     });
-    // 接続できた後の動きも、十分に通っている
-    assert!(exchanged.into_inner() > CONNECTIONS / 10);
     assert!(guest.host.handle.vsock().connections.is_empty());
 }

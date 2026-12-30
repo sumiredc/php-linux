@@ -5,6 +5,8 @@
 //!
 //! # 使わない物
 //!
+//! - `RLIMIT_AS`: アドレス空間が上限に近いと、カーネルは `mprotect` での `RLIMIT_DATA` の検査を省く。
+//!   実際のメモリは DATA で足りるため、下げない。引き継いだ値はそのままにする。
 //! - `PR_SET_PDEATHSIG`: 親プロセスではなく、起動した*スレッド*が終わると届く。ZTS や FrankenPHP では、
 //!   セッションが残っていてもスレッドが入れ替わりうる。PHP の終了は、通信路の切断で分かる。
 //! - `RLIMIT_MEMLOCK`、`RLIMIT_MSGQUEUE` など: 使わない機能なので、量を絞らず、seccomp で呼び出しごと
@@ -12,11 +14,11 @@
 //! - umask: ファイルを作らない。`RLIMIT_FSIZE` が 0 なので、作れても書けない。
 
 use std::ffi::{c_char, c_int, c_uint};
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::Duration;
-use std::{env, fs, io};
+use std::{env, fs, io, mem, ptr};
 
-use crate::memory::RESERVE_BYTES;
 use crate::vm::{TASK_BYTES, max_tasks};
 
 const MIB: u64 = 1024 * 1024;
@@ -24,8 +26,11 @@ const MIB: u64 = 1024 * 1024;
 /// 標準入出力 3、通信路、イメージ、`Event` 2 つ、vsock の接続ごとに 1 つ (最大 16) で 23。残りは余裕
 const OPEN_FILES: u64 = 64;
 
-/// メインスレッドのスタック。タスクは別のスタックで動くため、少しで足りる。Linux の既定値と同じ
-const STACK_BYTES: u64 = 8 * MIB;
+/// メインスレッドのスタックとして、先に使えるようにする量。タスクは別のスタックで動くため、少しで足りる
+const STACK_BYTES: usize = 1024 * 1024;
+
+/// ワーカー自身の期限から、カーネルが止めるまでの余裕
+const GRACE: Duration = Duration::from_secs(60);
 
 /// VM、control、deadline
 const THREADS: u64 = 3;
@@ -86,14 +91,14 @@ pub(crate) fn limit_resources(memory: &MemoryBudget, session: Duration) -> io::R
         ("NPROC", libc::RLIMIT_NPROC, 0),
         // 書き込める非共有メモリの量。予約しただけの領域は数えない
         ("DATA", libc::RLIMIT_DATA, memory.data()),
-        // DATA に入らない共有メモリなども含む、アドレス空間の全体
-        ("AS", libc::RLIMIT_AS, memory.address_space()),
-        // メインスレッドのスタックは DATA に入らない。`ulimit -s unlimited` を引き継ぐと、AS まで伸ばせてしまう
-        ("STACK", libc::RLIMIT_STACK, STACK_BYTES),
-        // 期限はワーカー自身が守るため、乗っ取られると働かない。PHP も終わっていれば、止める者がいなくなるので、
-        // CPU を使い続けることだけはカーネルに止めさせる。眠ったまま残る物には効かない
+        // メインスレッドのスタックは DATA に入らない。これ以上は伸ばせなくする
+        ("STACK", libc::RLIMIT_STACK, 0),
+        // 予備。先に kill_after が止める
         ("CPU", libc::RLIMIT_CPU, cpu_seconds(session)),
     ];
+    grow_stack();
+    // 期限はワーカー自身が守るため、乗っ取られると働かない。PHP も終わっていれば、止める者がいなくなる
+    kill_after(session + GRACE).map_err(failed("終了のタイマーを作れない"))?;
     for (name, resource, value) in limits {
         limit(resource, value).map_err(failed(&format!("RLIMIT_{name} をかけられない")))?;
     }
@@ -102,8 +107,41 @@ pub(crate) fn limit_resources(memory: &MemoryBudget, session: Duration) -> io::R
 
 /// 期限どおりに終わるワーカーが、使い切ることのない CPU 時間 (秒)
 fn cpu_seconds(session: Duration) -> u64 {
-    const MARGIN: u64 = 60;
-    THREADS * (session.as_secs() + 1) + MARGIN
+    THREADS * (session.as_secs() + 1) + GRACE.as_secs()
+}
+
+/// 今のスタックを [`STACK_BYTES`] まで伸ばす。
+#[inline(never)]
+fn grow_stack() {
+    let mut stack = [MaybeUninit::<u8>::uninit(); STACK_BYTES];
+    // 上から順に触る。離れた所に先に触れると、伸びないカーネルがある
+    for byte in stack.iter_mut().rev().step_by(4096) {
+        // SAFETY: 書き込める
+        unsafe { ptr::write_volatile(byte.as_mut_ptr(), 0) };
+    }
+}
+
+/// `after` の後に、カーネルがこのプロセスを SIGKILL で終わらせる。
+///
+/// seccomp の後は、止めることも延ばすこともできない (`timer_*` を許可しない)。時計は単調時計で、日時を変えても
+/// 影響しない。スリープの間は、ワーカーと同じく進まない。
+fn kill_after(after: Duration) -> io::Result<()> {
+    // SAFETY: event と at は、全て 0 でも正しい。timer は、成功したときだけ読む
+    unsafe {
+        let mut event: libc::sigevent = mem::zeroed();
+        event.sigev_notify = libc::SIGEV_SIGNAL;
+        event.sigev_signo = libc::SIGKILL;
+        let mut timer = mem::zeroed();
+        check(libc::timer_create(
+            libc::CLOCK_MONOTONIC,
+            &mut event,
+            &mut timer,
+        ))?;
+        let mut at: libc::itimerspec = mem::zeroed();
+        at.it_value.tv_sec = after.as_secs() as libc::time_t;
+        at.it_value.tv_nsec = after.subsec_nanos().into();
+        check(libc::timer_settime(timer, 0, &at, ptr::null_mut()))
+    }
 }
 
 /// ワーカーが使うメモリの内訳 (バイト)。PRD §5.3 の「ゲスト RAM + タスクのスタック + JIT のコード領域 +
@@ -113,36 +151,28 @@ pub(crate) struct MemoryBudget {
     guest: u64,
     /// タスクのスタック。上限の数まで作った場合
     stacks: u64,
-    /// アクセスできないまま予約したアドレス空間。ゲストの RAM もこの中にある
-    reserved: u64,
-    /// JIT のコード領域、表、ブロックの記録
+    /// JIT の表とブロックの記録。コード領域は共有メモリで、DATA に入らない
     jit: u64,
-    /// `jit` のうち、非共有で書き込める分
-    jit_data: u64,
 }
 
 impl MemoryBudget {
-    /// ワーカー自身のデータ、ヒープ、スレッドのスタック、実行ファイル。測定では、データが 20 MiB、
-    /// アドレス空間が 105 MiB (大半は malloc の予約) だった
+    /// ワーカー自身のデータ、ヒープ、スレッドのスタック、実行ファイル。測定では 20 MiB だった
     const FIXED: u64 = 256 * MIB;
 
     pub(crate) fn new(memory_mb: u32, jit: bool) -> Self {
-        let jit = |bytes: usize| if jit { bytes as u64 } else { 0 };
         Self {
             guest: u64::from(memory_mb) * MIB,
             stacks: (max_tasks(memory_mb) * TASK_BYTES) as u64,
-            reserved: RESERVE_BYTES as u64,
-            jit: jit(sandbox_jit::MEMORY_BYTES),
-            jit_data: jit(sandbox_jit::DATA_BYTES),
+            jit: if jit {
+                sandbox_jit::DATA_BYTES as u64
+            } else {
+                0
+            },
         }
     }
 
     fn data(&self) -> u64 {
-        self.guest + self.stacks + self.jit_data + Self::FIXED
-    }
-
-    fn address_space(&self) -> u64 {
-        self.reserved + self.stacks + self.jit + Self::FIXED
+        self.guest + self.stacks + self.jit + Self::FIXED
     }
 }
 
@@ -244,12 +274,15 @@ fn failed(what: &str) -> impl FnOnce(io::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
-    use std::{ptr, thread};
+    use std::thread;
+    use std::time::Instant;
 
     use super::*;
     use crate::handle::Handle;
     use crate::mapping::Mapping;
+    use crate::worker::seccomp::tests::{alone, confined};
 
     const CHILD: &str = "PHP_LINUX_TEST_LIMITS_CHILD";
 
@@ -288,11 +321,20 @@ mod tests {
         let budget = MemoryBudget {
             guest: 64 * MIB,
             stacks: 80 * MIB,
-            reserved: 1024 * MIB,
             jit: 0,
-            jit_data: 0,
         };
+        let inherited = limits(libc::RLIMIT_AS);
         limit_resources(&budget, Duration::from_millis(2500)).unwrap();
+        // 下げると、DATA の検査を省かれる
+        assert_eq!(limits(libc::RLIMIT_AS), inherited);
+        assert_eq!(limits(libc::RLIMIT_STACK), (0, 0));
+        // カーネルの中の番号は、プロセスごとに 0 から数える
+        let mut left: [i64; 4] = [0; 4]; // 間隔と、残りの秒とナノ秒
+        // SAFETY: left は struct itimerspec と同じ大きさ
+        let result = unsafe { libc::syscall(libc::SYS_timer_gettime, 0, left.as_mut_ptr()) };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        assert_eq!(left[..2], [0, 0]);
+        assert!((55..=62).contains(&left[2]), "{left:?}");
         // 3 スレッドの 3 秒ずつと、余裕の 60 秒
         assert_eq!(limits(libc::RLIMIT_CPU), (69, 69));
         // 引き継いだ上限より緩めない
@@ -320,18 +362,26 @@ mod tests {
         mapping.allow(0, len / 2).unwrap();
         let error = mapping.allow(0, len).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
-        drop(mapping);
-        // SAFETY: 場所を指定しない新しい割り当てで、触れない
-        let shared = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                budget.address_space() as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
-        };
-        assert_eq!(shared, libc::MAP_FAILED);
+    }
+
+    /// 全てのシグナルを止めて眠っていても、カーネルが終わらせる。
+    #[test]
+    fn a_sleeping_worker_is_killed() {
+        if !alone("worker::isolation::tests::a_sleeping_worker_is_killed") {
+            return;
+        }
+        let prepare = || kill_after(Duration::from_millis(300)).unwrap();
+        let start = Instant::now();
+        let status = confined(prepare, |()| {
+            // SAFETY: mask は sigfillset が初期化する
+            unsafe {
+                let mut mask = mem::zeroed();
+                libc::sigfillset(&mut mask);
+                libc::sigprocmask(libc::SIG_SETMASK, &mask, ptr::null_mut());
+                libc::poll(ptr::null_mut(), 0, 10_000);
+            }
+        });
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}");
+        assert!(start.elapsed() >= Duration::from_millis(300));
     }
 }
