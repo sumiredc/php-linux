@@ -11,3 +11,7 @@ publish.workspace = true
 # 機械語のメモリの確保に使う
 [dependencies]
 libc = "0.2"
+
+[features]
+# ファジングの対象 (fuzz/) に内部を見せる。製品のビルドでは有効にしない
+fuzzing = []

@@ -29,7 +29,7 @@ pub mod verify;
 pub const SPECULATION_BARRIER: [u32; 2] = [0xd503_3f9f, 0xd503_3fdf];
 
 /// ホストの同じ命令を使う拡張。LSE は、普通の読み書きを並べるため要らない (`translate/atomic.rs`)
-const NATIVE: Features = Features::from_bits(0b11_1101_1111);
+pub(crate) const NATIVE: Features = Features::from_bits(0b11_1101_1111);
 
 /// [`NATIVE`] のうち、ホストにある物。ない物は、変換せずに kwemu に任せ、検証器も通さない。
 ///
@@ -37,6 +37,10 @@ const NATIVE: Features = Features::from_bits(0b11_1101_1111);
 ///
 /// aarch64 でないホストでは、機械語を動かさずに形だけを確かめるため、全てあることにする
 pub fn extensions() -> Features {
+    #[cfg(feature = "fuzzing")]
+    if let Some(extensions) = crate::fuzzing::extensions() {
+        return extensions;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         static FOUND: std::sync::OnceLock<Features> = std::sync::OnceLock::new();
