@@ -79,19 +79,10 @@ impl Processor {
         if self.ssse3 && self.sse4_1 {
             return true;
         }
-        // どちらかがない CPU はほとんどない。要る命令の表を別に持たず、作ってみて確かめる
-        let mut builder = Builder::new(0, 1, false);
-        builder.asm.load(R9, field(state::VECTOR_REGISTERS));
-        builder.lane_arithmetic(*arithmetic);
-        let code = builder.asm.finish();
-        let mut at = 0;
-        while let Some(decoded) = crate::x86::decode::decode(&code, at) {
-            if !self.runs(&decoded.inst) {
-                return false;
-            }
-            at = decoded.end;
-        }
-        at == code.len()
+        self.can_run(|builder| {
+            builder.asm.load(R9, field(state::VECTOR_REGISTERS));
+            builder.lane_arithmetic(*arithmetic);
+        })
     }
 }
 

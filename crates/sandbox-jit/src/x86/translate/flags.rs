@@ -10,7 +10,8 @@
 
 use super::*;
 use crate::insn::{
-    Condition, Data, Float, LogicOp, Operand, Reg, Shift, SignOp, SystemRegister, SystemValue,
+    Condition, Data, Float, FloatLaneUnary, FloatVector, LogicOp, Operand, Reg, Shift, SignOp,
+    SystemRegister, SystemValue,
 };
 
 // C は x86 の引き算の CF (ARM の逆) で持つ
@@ -131,6 +132,12 @@ fn flags_use(insn: &Insn) -> Use {
                 Use::Lost
             }
         }
+        // 他は、スカラーと同じく、途中で kwemu に任せることがある
+        Insn::FloatVector(FloatVector::Unary {
+            op: FloatLaneUnary::Sign(_),
+            ..
+        })
+        | Insn::Crypto(_) => Use::Lost,
         _ => Use::Stored,
     }
 }

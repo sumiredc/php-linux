@@ -8,6 +8,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
+use super::crypto;
 use super::program::{FIRST_SLOT, PC};
 use crate::block::{Stub, Translation};
 use crate::state;
@@ -658,6 +659,18 @@ impl Cpu {
                 src,
             } => {
                 self.xmm[dst as usize] = widened(signed, from, self.xmm[src as usize]);
+            }
+            Inst::Aes { op, dst, src } => {
+                let (state, key) = (self.xmm[dst as usize], self.xmm[src as usize]);
+                self.xmm[dst as usize] = crypto::aes(op, state, key);
+            }
+            Inst::CarrylessMultiply { dst, src } => {
+                let (a, b) = (self.xmm[dst as usize], self.xmm[src as usize]);
+                self.xmm[dst as usize] = crypto::carryless(a, b);
+            }
+            Inst::Sha256 { op, dst, src } => {
+                let (a, b) = (self.xmm[dst as usize], self.xmm[src as usize]);
+                self.xmm[dst as usize] = crypto::sha256(op, a, b, self.xmm[0]);
             }
             Inst::Float { .. }
             | Inst::MultiplyAdd { .. }

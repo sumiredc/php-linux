@@ -60,6 +60,13 @@ pub const PACKED: [(PackedOp, Lane); 26] = {
         (PackedOp::Multiply, Doubleword),
     ]
 };
+const AES: [AesOp; 4] = [
+    AesOp::Encrypt,
+    AesOp::EncryptLast,
+    AesOp::DecryptLast,
+    AesOp::InverseMix,
+];
+const SHA256: [Sha256Op; 3] = [Sha256Op::Rounds, Sha256Op::Start, Sha256Op::Finish];
 const ALU: [AluOp; 8] = [Add, Or, Adc, Sbb, And, Sub, Xor, Cmp];
 const SHIFTS: [ShiftOp; 5] = [
     ShiftOp::RotateLeft,
@@ -268,6 +275,13 @@ fn float_forms(visit: &mut impl FnMut(Inst)) {
         }
         for (op, lane) in PACKED {
             visit(Packed { op, lane, dst, src });
+        }
+        for op in AES {
+            visit(Aes { op, dst, src });
+        }
+        visit(CarrylessMultiply { dst, src });
+        for op in SHA256 {
+            visit(Sha256 { op, dst, src });
         }
         for (signed, from) in [true, false]
             .into_iter()
@@ -951,6 +965,8 @@ fn float_encodings_match_another_assembler() {
     };
     let shuffle = |op, dst, src| Shuffle { op, dst, src };
     let packed = |op, lane, dst, src| Packed { op, lane, dst, src };
+    let aes = |op, dst, src| Aes { op, dst, src };
+    let sha256 = |op, dst, src| Sha256 { op, dst, src };
     let widen = |signed, from, dst, src| WidenPacked {
         signed,
         from,
@@ -1286,6 +1302,49 @@ fn float_encodings_match_another_assembler() {
             "660f3833c2",
             "pmovzxwd xmm0, xmm2",
         ),
+        (
+            aes(AesOp::Encrypt, Xmm0, Xmm1),
+            "660f38dcc1",
+            "aesenc xmm0, xmm1",
+        ),
+        (
+            aes(AesOp::EncryptLast, Xmm2, Xmm0),
+            "660f38ddd0",
+            "aesenclast xmm2, xmm0",
+        ),
+        (
+            aes(AesOp::DecryptLast, Xmm1, Xmm2),
+            "660f38dfca",
+            "aesdeclast xmm1, xmm2",
+        ),
+        (
+            aes(AesOp::InverseMix, Xmm0, Xmm2),
+            "660f38dbc2",
+            "aesimc xmm0, xmm2",
+        ),
+        (
+            CarrylessMultiply {
+                dst: Xmm2,
+                src: Xmm1,
+            },
+            "660f3a44d100",
+            "pclmulqdq xmm2, xmm1, 0",
+        ),
+        (
+            sha256(Sha256Op::Rounds, Xmm1, Xmm2),
+            "0f38cbca",
+            "sha256rnds2 xmm1, xmm2",
+        ),
+        (
+            sha256(Sha256Op::Start, Xmm0, Xmm1),
+            "0f38ccc1",
+            "sha256msg1 xmm0, xmm1",
+        ),
+        (
+            sha256(Sha256Op::Finish, Xmm2, Xmm0),
+            "0f38cdd0",
+            "sha256msg2 xmm2, xmm0",
+        ),
     ] {
         assert_eq!(bytes(inst), from_hex(hex), "{text}");
         assert_eq!(decode(&from_hex(hex), 0).unwrap().inst, inst, "{text}");
@@ -1530,6 +1589,29 @@ fn other_encodings_are_refused() {
         ("66480f3800c1", "pshufb の REX.W"),
         ("f30f60c1", "punpcklbw の F3"),
         ("c4e27900c1", "vpshufb xmm0, xmm0, xmm1"),
+        // 暗号
+        ("660f38dc00", "aesenc xmm0, [rax]"),
+        ("660f38db0439", "aesimc xmm0, [rcx + rdi]"),
+        ("660f38dcd8", "aesenc xmm3, xmm0"),
+        ("66480f38dcc1", "aesenc の REX.W"),
+        ("660f38dec1", "aesdec xmm0, xmm1"),
+        ("660f3adfc100", "aeskeygenassist xmm0, xmm1, 0"),
+        ("0f38dcc1", "aesenc の接頭辞なし"),
+        ("660f3a440000", "pclmulqdq xmm0, [rax], 0"),
+        ("660f3a44c101", "pclmulqdq xmm0, xmm1, 1"),
+        ("660f3a44c110", "pclmulqdq xmm0, xmm1, 16"),
+        ("660f3a44c102", "pclmulqdq の、使わないビット"),
+        ("0f38cb00", "sha256rnds2 xmm0, [rax]"),
+        ("0f38ccd8", "sha256msg1 xmm3, xmm0"),
+        ("410f38cdc1", "sha256msg2 xmm0, xmm9"),
+        ("480f38cbc1", "sha256rnds2 の REX.W"),
+        ("660f38cbc1", "sha256rnds2 の 66"),
+        ("0f38c8c1", "sha1nexte xmm0, xmm1"),
+        ("0f38c9c1", "sha1msg1 xmm0, xmm1"),
+        ("0f38cac1", "sha1msg2 xmm0, xmm1"),
+        ("0f3accc100", "sha1rnds4 xmm0, xmm1, 0"),
+        ("c4e271dcc2", "vaesenc xmm0, xmm1, xmm2"),
+        ("c4e37144c200", "vpclmulqdq xmm0, xmm1, xmm2, 0"),
         // STLR には使わない
         ("87040f", "xchg [rdi + rcx], eax"),
         ("4887040f", "xchg [rdi + rcx], rax"),
@@ -1587,6 +1669,8 @@ fn every_opcode_is_refused_or_exact() {
         &[0xf3, 0x0f],
         &[0x66, 0x0f, 0x38],
         &[0x66, 0x0f, 0x3a],
+        &[0x0f, 0x38],
+        &[0x0f, 0x3a],
     ] {
         for opcode in 0..=u8::MAX {
             for modrm in 0..=u8::MAX {
@@ -1886,6 +1970,9 @@ fn effects_match_the_processor() {
         (Shuffle { op: ShuffleOp::Bytes, dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
         (Packed { op: PackedOp::Add, lane: Lane::Byte, dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
         (WidenPacked { signed: true, from: Lane::Byte, dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
+        (Aes { op: AesOp::Encrypt, dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
+        (CarrylessMultiply { dst: Xmm0, src: Xmm1 }, "", "", None, "", "------"),
+        (Sha256 { op: Sha256Op::Rounds, dst: Xmm1, src: Xmm2 }, "", "", None, "", "------"),
         (StoreControl { mem: at }, "", "", Some((Write, B4)), "", "------"),
         (Jump { relative: 0 }, "", "", None, "", "------"),
         (Breakpoint, "", "", None, "", "------"),
@@ -1967,13 +2054,26 @@ fn xmm_effects_include_the_kept_parts() {
             XmmToGpr { src, .. } | DoubleToInteger { src, .. } => (vec![src], None),
             HalfToSingle { dst, src }
             | SingleToHalf { dst, src }
-            | WidenPacked { dst, src, .. } => (vec![src], Some(dst)),
+            | WidenPacked { dst, src, .. }
+            | Aes {
+                op: AesOp::InverseMix,
+                dst,
+                src,
+            } => (vec![src], Some(dst)),
             IntegerToFloat { dst, .. } => (vec![dst], Some(dst)),
             Float { dst, src, .. }
             | Shuffle { dst, src, .. }
             | Packed { dst, src, .. }
+            | Aes { dst, src, .. }
+            | CarrylessMultiply { dst, src }
             | ConvertFloat { dst, src, .. }
             | RoundFloat { dst, src, .. } => (vec![dst, src], Some(dst)),
+            Sha256 {
+                op: Sha256Op::Rounds,
+                dst,
+                src,
+            } => (vec![dst, src, Xmm0], Some(dst)),
+            Sha256 { dst, src, .. } => (vec![dst, src], Some(dst)),
             MultiplyAdd { dst, a, b, .. } => (vec![dst, a, b], Some(dst)),
             CompareFloat { a, b, .. } => (vec![a, b], None),
             _ => (vec![], None),

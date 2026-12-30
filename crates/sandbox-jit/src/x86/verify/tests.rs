@@ -1,6 +1,7 @@
 //! 拒否の例は、go-linux の `x86verify_holes_test.go` と `x86verify_test.go` のうち、整数、分岐、メモリの物を
 //! 全て移した (`LICENSE-go-linux`)。
 
+mod crypto;
 mod machine;
 mod mutants;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -2056,7 +2057,7 @@ fn holes_of_the_model_in_floats() {
     use Reason::{HostValue, ReservedRegister, StateAccess};
     type Body = fn(&mut Block);
     const DOUBLE: Precision = Precision::Double;
-    let cases: [(&str, Reason, Body); 33] = [
+    let cases: [(&str, Reason, Body); 42] = [
         ("書いていない XMM を読む", HostValue, |b| {
             b.read_xmm(Rax, Xmm2)
         }),
@@ -2157,6 +2158,39 @@ fn holes_of_the_model_in_floats() {
                 src: Xmm2,
             });
         }),
+        ("AES の状態", HostValue, |b| {
+            b.aes(AesOp::EncryptLast, Xmm2, Xmm0);
+        }),
+        ("AES の鍵", HostValue, |b| {
+            b.aes(AesOp::Encrypt, Xmm0, Xmm2)
+        }),
+        ("InvMixColumns の元", HostValue, |b| {
+            b.aes(AesOp::InverseMix, Xmm0, Xmm2);
+        }),
+        ("桁上がりのない積の先", HostValue, |b| {
+            b.emit(Inst::CarrylessMultiply {
+                dst: Xmm2,
+                src: Xmm0,
+            });
+        }),
+        ("桁上がりのない積の元", HostValue, |b| {
+            b.emit(Inst::CarrylessMultiply {
+                dst: Xmm0,
+                src: Xmm2,
+            });
+        }),
+        ("SHA256 の状態", HostValue, |b| {
+            b.sha256(Sha256Op::Rounds, Xmm2, Xmm1)
+        }),
+        ("SHA256 の状態の片方", HostValue, |b| {
+            b.sha256(Sha256Op::Rounds, Xmm1, Xmm2);
+        }),
+        ("SHA256 の入力の元", HostValue, |b| {
+            b.sha256(Sha256Op::Start, Xmm0, Xmm2)
+        }),
+        ("SHA256 の入力の先", HostValue, |b| {
+            b.sha256(Sha256Op::Finish, Xmm2, Xmm0);
+        }),
         ("片方の道だけで書いた XMM", HostValue, |b| {
             let over = b.label();
             b.test(W64, Rbx);
@@ -2223,13 +2257,20 @@ fn holes_of_the_model_in_floats() {
         });
         refused(name, &program, reason);
     }
+    // SHA256RNDS2 は、符号に現れない XMM0 も読む
+    let program = block(1, |b| {
+        b.emit(Inst::ClearXmm { reg: Xmm1 });
+        b.emit(Inst::ClearXmm { reg: Xmm2 });
+        b.sha256(Sha256Op::Rounds, Xmm1, Xmm2);
+    });
+    refused("SHA256 の 2 回分の入力", &program, HostValue);
 }
 
 /// CPU にない命令は、変換器が作っても動かさない。
 #[test]
 fn instructions_the_processor_lacks_are_refused() {
     type Body = fn(&mut Block);
-    let cases: [(Processor, Body); 7] = [
+    let cases: [(Processor, Body); 10] = [
         (
             Processor {
                 sse4_1: false,
@@ -2303,6 +2344,32 @@ fn instructions_the_processor_lacks_are_refused() {
                     src: Xmm0,
                 });
             },
+        ),
+        (
+            Processor {
+                aes: false,
+                ..Processor::ALL
+            },
+            |b| b.aes(AesOp::InverseMix, Xmm0, Xmm0),
+        ),
+        (
+            Processor {
+                pclmulqdq: false,
+                ..Processor::ALL
+            },
+            |b| {
+                b.emit(Inst::CarrylessMultiply {
+                    dst: Xmm0,
+                    src: Xmm0,
+                });
+            },
+        ),
+        (
+            Processor {
+                sha: false,
+                ..Processor::ALL
+            },
+            |b| b.sha256(Sha256Op::Rounds, Xmm0, Xmm0),
         ),
     ];
     for (processor, body) in cases {

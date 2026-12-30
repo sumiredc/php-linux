@@ -174,6 +174,8 @@ fn effect(pc: u64, word: u32, insn: Option<&Insn>, registers: &[u64; 32]) -> Eff
             Insn::Data(_)
             | Insn::Float(_)
             | Insn::Vector(_)
+            | Insn::FloatVector(_)
+            | Insn::Crypto(_)
             | Insn::Address { .. }
             | Insn::Branch { .. }
             | Insn::BranchIf { .. }

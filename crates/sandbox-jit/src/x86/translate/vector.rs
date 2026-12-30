@@ -392,7 +392,7 @@ impl Builder {
     }
 
     /// `src` の両方の半分を、`low` と `high` に入れる。`src` は壊れる
-    fn split_xmm(&mut self, low: Gpr, high: Gpr, src: Xmm) {
+    pub(super) fn split_xmm(&mut self, low: Gpr, high: Gpr, src: Xmm) {
         self.take_xmm(low, src);
         self.shuffle(ShuffleOp::JoinHigh, src, src);
         self.take_xmm(high, src);

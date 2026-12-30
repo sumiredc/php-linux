@@ -1,5 +1,4 @@
-//! A64 の命令の解読。整数、分岐、メモリ、スカラーの浮動小数点と、
-//! ベクトルの移動と整数の計算の命令だけを扱う。
+//! A64 の命令の解読。整数、分岐、メモリ、浮動小数点、ベクトル、暗号の拡張を扱う。
 //!
 //! go-linux の `internal/translate` の `decode.go` と `a64sem.go` を手本にした (`LICENSE-go-linux`)。
 //!
@@ -10,6 +9,8 @@ use crate::features::Features;
 use crate::insn::*;
 
 mod arithmetic;
+mod crypto;
+mod float_vector;
 mod vector;
 
 /// 命令を 1 つ解読する。
@@ -27,7 +28,9 @@ pub fn decode(word: u32, enabled: Features) -> Option<Insn> {
             .or_else(|| {
                 let arithmetic = arithmetic::arithmetic(word)?;
                 Some(Insn::Vector(Vector::Arithmetic(arithmetic)))
-            }),
+            })
+            .or_else(|| float_vector::float_vector(word).map(Insn::FloatVector))
+            .or_else(|| crypto::crypto(word).map(Insn::Crypto)),
         _ => None, // 未割り当て、SVE
     }?;
     enabled.contains(insn.features()).then_some(insn)

@@ -24,7 +24,7 @@ use Precision::{Double, Single};
 use Xmm::{Xmm0, Xmm1, Xmm2};
 
 /// FPCR
-const FLUSH_TO_ZERO: i32 = 1 << 24;
+pub(super) const FLUSH_TO_ZERO: i32 = 1 << 24;
 const ALTERNATIVE_HALF: i32 = 1 << 26;
 const ROUNDING: u32 = 22;
 
@@ -174,12 +174,15 @@ impl Builder {
                 rd,
                 rn,
                 rm,
-            } => self.arithmetic(double, op, (rd, rn, rm)),
+            } => {
+                self.require_clear(FLUSH_TO_ZERO);
+                self.arithmetic(double, op, vector(rn, 0), vector(rm, 0));
+                self.write_vector(rd);
+            }
             Float::SquareRoot { double, rd, rn } => {
                 self.require_clear(FLUSH_TO_ZERO);
-                self.load_float(Xmm0, double, rn);
-                self.operate(double, FloatOp::Sqrt, Xmm0, Xmm0);
-                self.store_float(double, rd);
+                self.square_root(double, vector(rn, 0));
+                self.write_vector(rd);
             }
             Float::MultiplyAdd {
                 double,
@@ -191,18 +194,10 @@ impl Builder {
                 ra,
             } => {
                 self.require_clear(FLUSH_TO_ZERO);
-                self.load_float(Xmm0, double, ra);
-                self.load_float(Xmm1, double, rn);
-                self.load_float(Xmm2, double, rm);
-                self.asm.emit(Inst::MultiplyAdd {
-                    precision: precision(double),
-                    negate_product,
-                    negate_addend,
-                    dst: Xmm0,
-                    a: Xmm1,
-                    b: Xmm2,
-                });
-                self.store_tiny(double, rd);
+                let negate = (negate_product, negate_addend);
+                let [rn, rm, ra] = [rn, rm, ra].map(|reg| vector(reg, 0));
+                self.multiply_add(double, negate, rn, rm, ra);
+                self.write_vector(rd);
             }
             Float::Compare {
                 double,
@@ -227,7 +222,11 @@ impl Builder {
                     builder.compare(double, signal, rn, Some(rm));
                 });
             }
-            Float::Convert { from, to, rd, rn } => self.convert(from, to, rd, rn),
+            Float::Convert { from, to, rd, rn } => {
+                self.require_convertible(from, to);
+                self.convert(from, to, vector(rn, 0));
+                self.write_vector(rd);
+            }
             Float::Round {
                 double,
                 rounding,
@@ -236,28 +235,8 @@ impl Builder {
                 rn,
             } => {
                 self.require_clear(FLUSH_TO_ZERO);
-                self.load_float(Xmm0, double, rn);
-                if rounding == Rounding::NearestAway {
-                    // 無限大では、引き算が例外を起こす
-                    self.require_below(double, f64::INFINITY);
-                    self.round_away(double);
-                    // 0 の符号は丸めで変わるため、元の値から取る
-                    self.asm.emit(Inst::XmmToGpr {
-                        width: width(double),
-                        dst: Rax,
-                        src: Xmm1,
-                    });
-                    self.read_vector(Rdx, double, rn);
-                    self.asm.set(Rcx, sign_bit(double));
-                    self.asm.alu(AluOp::Or, Rax, Rcx);
-                    self.asm.alu(AluOp::Xor, Rax, Rcx);
-                    self.asm.alu(AluOp::And, Rdx, Rcx);
-                    self.asm.alu(AluOp::Or, Rax, Rdx);
-                    self.write_vector(rd);
-                } else {
-                    self.round(double, rounding, exact, Xmm0);
-                    self.store_float(double, rd);
-                }
+                self.round_value(double, rounding, exact, vector(rn, 0));
+                self.write_vector(rd);
             }
             Float::ToInteger {
                 double,
@@ -269,15 +248,11 @@ impl Builder {
                 rn,
             } => {
                 self.require_clear(FLUSH_TO_ZERO);
-                self.convert_to_integer(double, rounding, (unsigned, sf), fraction, rn);
+                let source = vector(rn, 0);
+                self.convert_to_integer(double, rounding, (unsigned, sf), fraction, source);
                 match rd {
                     IntegerRegister::General(rd) => self.write_width(width(sf), rd, Rax),
-                    IntegerRegister::Vector(rd) => {
-                        if !sf {
-                            self.zero_extend(Rax);
-                        }
-                        self.write_vector(rd);
-                    }
+                    IntegerRegister::Vector(rd) => self.write_vector(rd),
                 }
             }
             Float::FromInteger {
@@ -293,7 +268,7 @@ impl Builder {
                     IntegerRegister::Vector(rn) => self.read_vector(Rax, sf, rn),
                 }
                 self.convert_from_integer(double, (unsigned, sf), fraction);
-                self.store_number(double, rd);
+                self.write_vector(rd);
             }
             Float::ToJavaScript { rd, rn } => self.java_script_integer(rd, rn),
         }
@@ -301,11 +276,15 @@ impl Builder {
 
     /// 下位の `double` か 32 ビットを、ゼロ拡張して読む。フラグは変えない
     fn read_vector(&mut self, dst: Gpr, double: bool, reg: u8) {
+        self.read_float(dst, double, vector(reg, 0));
+    }
+
+    fn read_float(&mut self, dst: Gpr, double: bool, mem: Mem) {
         self.asm.emit(Inst::Load {
             size: if double { Size::B8 } else { Size::B4 },
             extend: Extend::Zero,
             dst,
-            mem: vector(reg, 0),
+            mem,
         });
     }
 
@@ -316,7 +295,7 @@ impl Builder {
         self.asm.store(vector(reg, 1), Rdx);
     }
 
-    fn zero_extend(&mut self, reg: Gpr) {
+    pub(super) fn zero_extend(&mut self, reg: Gpr) {
         self.asm.emit(Inst::Move {
             width: Width::W32,
             dst: reg,
@@ -334,14 +313,14 @@ impl Builder {
     }
 
     /// RAX の符号を変える。RCX を使う
-    fn negate(&mut self, double: bool) {
+    pub(super) fn negate(&mut self, double: bool) {
         self.asm.set(Rcx, sign_bit(double));
         self.asm.alu(AluOp::Xor, Rax, Rcx);
     }
 
     /// RDX を使う
-    fn load_float(&mut self, dst: Xmm, double: bool, reg: u8) {
-        self.read_vector(Rdx, double, reg);
+    pub(super) fn load_float(&mut self, dst: Xmm, double: bool, mem: Mem) {
+        self.read_float(Rdx, double, mem);
         self.asm.emit(Inst::GprToXmm {
             width: width(double),
             dst,
@@ -349,7 +328,7 @@ impl Builder {
         });
     }
 
-    fn operate(&mut self, double: bool, op: FloatOp, dst: Xmm, src: Xmm) {
+    pub(super) fn operate(&mut self, double: bool, op: FloatOp, dst: Xmm, src: Xmm) {
         self.asm.emit(Inst::Float {
             precision: precision(double),
             op,
@@ -358,7 +337,7 @@ impl Builder {
         });
     }
 
-    fn compare_xmm(&mut self, double: bool, signal: bool, a: Xmm, b: Xmm) {
+    pub(super) fn compare_xmm(&mut self, double: bool, signal: bool, a: Xmm, b: Xmm) {
         self.asm.emit(Inst::CompareFloat {
             precision: precision(double),
             signal,
@@ -379,7 +358,7 @@ impl Builder {
     }
 
     /// FPCR の `bits` のどれかが 1 なら任せる。FPCR に書くとブロックが終わるため、続けて動く命令では 1 度でよい
-    fn require_clear(&mut self, bits: i32) {
+    pub(super) fn require_clear(&mut self, bits: i32) {
         if self.known_clear & bits == bits {
             return;
         }
@@ -393,13 +372,9 @@ impl Builder {
         self.known_clear |= bits;
     }
 
-    /// XMM0 の絶対値が `limit` 以上か、NaN なら任せる。`limit` は `double` での値。RAX と RCX を使う
-    fn require_below(&mut self, double: bool, limit: f64) {
-        self.asm.emit(Inst::XmmToGpr {
-            width: width(double),
-            dst: Rax,
-            src: Xmm0,
-        });
+    /// `reg` の絶対値が `limit` 以上か、NaN なら任せる。`limit` は `double` での値。RAX と RCX を使う
+    pub(super) fn require_below(&mut self, double: bool, reg: Xmm, limit: f64) {
+        self.take_float(double, reg);
         self.asm.shift_by(width(double), ShiftOp::Left, Rax, 1);
         let limit = if double {
             magnitude(limit)
@@ -417,35 +392,25 @@ impl Builder {
         self.step_if(Cond::Parity);
     }
 
-    /// XMM0 が NaN でなければ、`rd` に書く
-    fn store_float(&mut self, double: bool, rd: u8) {
-        self.require_number(double, Xmm0);
-        self.store_number(double, rd);
-    }
-
-    fn store_number(&mut self, double: bool, rd: u8) {
+    /// `src` を RAX に、ゼロ拡張して入れる
+    pub(super) fn take_float(&mut self, double: bool, src: Xmm) {
         self.asm.emit(Inst::XmmToGpr {
             width: width(double),
             dst: Rax,
-            src: Xmm0,
+            src,
         });
-        self.write_vector(rd);
     }
 
-    /// 小さすぎて丸めることのある演算の、[`Builder::store_float`]
-    fn store_tiny(&mut self, double: bool, rd: u8) {
+    /// XMM0 が NaN なら任せ、違えば RAX に入れる
+    pub(super) fn take_number(&mut self, double: bool) {
         self.require_number(double, Xmm0);
-        self.tiny_result(double);
-        self.write_vector(rd);
+        self.take_float(double, Xmm0);
     }
 
-    /// XMM0 を RAX に入れ、絶対値が正規化数の最小値なら任せる。RCX と RDX を使う
-    fn tiny_result(&mut self, double: bool) {
-        self.asm.emit(Inst::XmmToGpr {
-            width: width(double),
-            dst: Rax,
-            src: Xmm0,
-        });
+    /// 小さすぎて丸めることのある演算の、[`Builder::take_number`]。絶対値が正規化数の最小値のときも任せる。
+    /// RCX と RDX を使う
+    fn take_tiny(&mut self, double: bool) {
+        self.take_number(double);
         self.asm.copy(Rcx, Rax);
         self.asm.shift_by(width(double), ShiftOp::Left, Rcx, 1);
         if double {
@@ -458,9 +423,11 @@ impl Builder {
         self.step_if(Cond::Equal);
     }
 
-    fn arithmetic(&mut self, double: bool, op: BinaryOp, (rd, rn, rm): (u8, u8, u8)) {
-        self.require_clear(FLUSH_TO_ZERO);
-        let larger = matches!(op, BinaryOp::Maximum | BinaryOp::MaximumNumber);
+    // ここから先の計算は、V レジスタか要素を番地で受け取り、結果を RAX にゼロ拡張して入れる。FPCR は、先に
+    // require_clear で確かめる。RAX、RCX、RDX、RSI の他の汎用レジスタは変えない
+
+    /// RSI も使う
+    pub(super) fn arithmetic(&mut self, double: bool, op: BinaryOp, rn: Mem, rm: Mem) {
         match op {
             BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide => {
                 self.load_float(Xmm0, double, rn);
@@ -474,45 +441,101 @@ impl Builder {
                 };
                 self.operate(double, op, Xmm0, Xmm1);
                 if tiny {
-                    self.store_tiny(double, rd);
+                    self.take_tiny(double);
                 } else {
-                    self.store_float(double, rd);
+                    self.take_number(double);
                 }
             }
             BinaryOp::MultiplyNegate => {
                 self.load_float(Xmm0, double, rn);
                 self.load_float(Xmm1, double, rm);
                 self.operate(double, FloatOp::Mul, Xmm0, Xmm1);
-                self.require_number(double, Xmm0);
-                self.tiny_result(double);
+                self.take_tiny(double);
                 self.negate(double);
-                self.write_vector(rd);
             }
             BinaryOp::Maximum
             | BinaryOp::Minimum
             | BinaryOp::MaximumNumber
             | BinaryOp::MinimumNumber => {
-                self.read_vector(Rax, double, rn);
-                self.read_vector(Rcx, double, rm);
-                for (dst, src) in [(Xmm0, Rax), (Xmm1, Rcx)] {
-                    self.asm.emit(Inst::GprToXmm {
-                        width: width(double),
-                        dst,
-                        src,
-                    });
-                }
-                // 等しいのは、同じビットか、+0 と -0 のとき
-                self.asm.copy(Rsi, Rax);
-                let both = if larger { AluOp::And } else { AluOp::Or };
-                self.asm.alu(both, Rsi, Rcx);
-                self.compare_xmm(double, false, Xmm0, Xmm1);
-                self.step_if(Cond::Parity);
-                let other = if larger { Cond::Below } else { Cond::Above };
-                self.move_if(other, Rax, Rcx);
-                self.move_if(Cond::Equal, Rax, Rsi);
-                self.write_vector(rd);
+                self.read_float(Rax, double, rn);
+                self.read_float(Rcx, double, rm);
+                self.extreme(double, op);
             }
         }
+    }
+
+    /// RAX と RCX の、大きい方か小さい方。RSI も使う
+    pub(super) fn extreme(&mut self, double: bool, op: BinaryOp) {
+        let larger = matches!(op, BinaryOp::Maximum | BinaryOp::MaximumNumber);
+        for (dst, src) in [(Xmm0, Rax), (Xmm1, Rcx)] {
+            self.asm.emit(Inst::GprToXmm {
+                width: width(double),
+                dst,
+                src,
+            });
+        }
+        // 等しいのは、同じビットか、+0 と -0 のとき
+        self.asm.copy(Rsi, Rax);
+        let both = if larger { AluOp::And } else { AluOp::Or };
+        self.asm.alu(both, Rsi, Rcx);
+        self.compare_xmm(double, false, Xmm0, Xmm1);
+        self.step_if(Cond::Parity);
+        let other = if larger { Cond::Below } else { Cond::Above };
+        self.move_if(other, Rax, Rcx);
+        self.move_if(Cond::Equal, Rax, Rsi);
+    }
+
+    pub(super) fn square_root(&mut self, double: bool, rn: Mem) {
+        self.load_float(Xmm0, double, rn);
+        self.operate(double, FloatOp::Sqrt, Xmm0, Xmm0);
+        self.take_number(double);
+    }
+
+    /// `negate` は、積と `ra` の符号を変えるか
+    pub(super) fn multiply_add(
+        &mut self,
+        double: bool,
+        negate: (bool, bool),
+        rn: Mem,
+        rm: Mem,
+        ra: Mem,
+    ) {
+        self.load_float(Xmm0, double, ra);
+        self.load_float(Xmm1, double, rn);
+        self.load_float(Xmm2, double, rm);
+        self.fuse(double, negate);
+        self.take_tiny(double);
+    }
+
+    /// XMM0 = ±XMM0 ± XMM1 × XMM2
+    pub(super) fn fuse(&mut self, double: bool, (negate_product, negate_addend): (bool, bool)) {
+        self.asm.emit(Inst::MultiplyAdd {
+            precision: precision(double),
+            negate_product,
+            negate_addend,
+            dst: Xmm0,
+            a: Xmm1,
+            b: Xmm2,
+        });
+    }
+
+    pub(super) fn round_value(&mut self, double: bool, rounding: Rounding, exact: bool, rn: Mem) {
+        self.load_float(Xmm0, double, rn);
+        if rounding != Rounding::NearestAway {
+            self.round(double, rounding, exact, Xmm0);
+            return self.take_number(double);
+        }
+        // 無限大では、引き算が例外を起こす
+        self.require_below(double, Xmm0, f64::INFINITY);
+        self.round_away(double);
+        // 0 の符号は丸めで変わるため、元の値から取る
+        self.take_float(double, Xmm1);
+        self.read_float(Rdx, double, rn);
+        self.asm.set(Rcx, sign_bit(double));
+        self.asm.alu(AluOp::Or, Rax, Rcx);
+        self.asm.alu(AluOp::Xor, Rax, Rcx);
+        self.asm.alu(AluOp::And, Rdx, Rcx);
+        self.asm.alu(AluOp::Or, Rax, Rdx);
     }
 
     /// `rn` と `rm` (なければ 0.0) を比べ、ホストのフラグを [`Kind::Sub`] の NZCV にする。
@@ -520,9 +543,9 @@ impl Builder {
     /// UCOMISD のフラグは、小さい、等しい、大きいで決まるが、NaN のときと NZCV への対応が、整数の引き算と違う。
     /// 1 と 0 の引き算に直す。NaN なら PF が立ち、決まった値を入れる。
     fn compare(&mut self, double: bool, signal: bool, rn: u8, rm: Option<u8>) {
-        self.load_float(Xmm0, double, rn);
+        self.load_float(Xmm0, double, vector(rn, 0));
         match rm {
-            Some(rm) => self.load_float(Xmm1, double, rm),
+            Some(rm) => self.load_float(Xmm1, double, vector(rm, 0)),
             None => self.asm.emit(Inst::ClearXmm { reg: Xmm1 }),
         }
         self.asm.set(Rax, 0);
@@ -539,13 +562,17 @@ impl Builder {
         self.asm.patch_here(done);
     }
 
-    fn convert(&mut self, from: Format, to: Format, rd: u8, rn: u8) {
+    /// FPCR が、[`Builder::convert`] で扱えない設定なら任せる
+    pub(super) fn require_convertible(&mut self, from: Format, to: Format) {
         let half = from == Format::Half || to == Format::Half;
         self.require_clear(if half {
             FLUSH_TO_ZERO | ALTERNATIVE_HALF
         } else {
             FLUSH_TO_ZERO
         });
+    }
+
+    pub(super) fn convert(&mut self, from: Format, to: Format, rn: Mem) {
         let convert = |from, dst, src| Inst::ConvertFloat { from, dst, src };
         match (from, to) {
             (Format::Half, _) => {
@@ -553,7 +580,7 @@ impl Builder {
                     size: Size::B2,
                     extend: Extend::Zero,
                     dst: Rdx,
-                    mem: vector(rn, 0),
+                    mem: rn,
                 });
                 self.asm.emit(Inst::GprToXmm {
                     width: Width::W32,
@@ -567,12 +594,12 @@ impl Builder {
                 if to == Format::Double {
                     self.asm.emit(convert(Single, Xmm0, Xmm0));
                 }
-                self.store_float(to == Format::Double, rd);
+                self.take_number(to == Format::Double);
             }
             (Format::Single, Format::Double) => {
                 self.load_float(Xmm0, false, rn);
                 self.asm.emit(convert(Single, Xmm0, Xmm0));
-                self.store_float(true, rd);
+                self.take_number(true);
             }
             (_, Format::Half) => {
                 let double = from == Format::Double;
@@ -603,12 +630,11 @@ impl Builder {
                 self.asm.alu_immediate_32(AluOp::And, Rcx, 0x7fff);
                 self.asm.alu_immediate_32(AluOp::Cmp, Rcx, 0x0400);
                 self.step_if(Cond::Equal);
-                self.write_vector(rd);
             }
             _ => {
                 self.load_float(Xmm0, true, rn);
                 self.asm.emit(convert(Double, Xmm0, Xmm0));
-                self.store_tiny(false, rd);
+                self.take_tiny(false);
             }
         }
     }
@@ -650,14 +676,14 @@ impl Builder {
         self.operate(double, FloatOp::Add, Xmm1, Xmm2);
     }
 
-    /// `rn` を整数に丸めて RAX に入れる。収まらなければ任せる
-    fn convert_to_integer(
+    /// 収まらなければ任せる
+    pub(super) fn convert_to_integer(
         &mut self,
         double: bool,
         rounding: Rounding,
         (unsigned, sf): (bool, bool),
         fraction: u8,
-        rn: u8,
+        rn: Mem,
     ) {
         self.load_float(Xmm0, double, rn);
         if !double {
@@ -669,7 +695,7 @@ impl Builder {
         }
         if fraction != 0 {
             // 掛けて溢れるのは、どの整数にも収まらない値だけ
-            self.require_below(true, 2_f64.powi(100));
+            self.require_below(true, Xmm0, 2_f64.powi(100));
             self.load_constant(Xmm1, 2_f64.powi(fraction.into()));
             self.operate(true, FloatOp::Mul, Xmm0, Xmm1);
         }
@@ -680,8 +706,7 @@ impl Builder {
         };
         if rounding == Rounding::Zero && !unsigned {
             self.asm.emit(to_integer(width(sf), Xmm0));
-            self.require_not_least(sf);
-            return;
+            return self.require_not_least(sf);
         }
         // 丸めた値が収まると分かるまでは、値が変わったことを MXCSR に残さない
         if rounding == Rounding::NearestAway {
@@ -730,8 +755,13 @@ impl Builder {
         });
     }
 
-    /// RAX の整数を XMM0 の値にする
-    fn convert_from_integer(&mut self, double: bool, (unsigned, sf): (bool, bool), fraction: u8) {
+    /// RAX の整数から
+    pub(super) fn convert_from_integer(
+        &mut self,
+        double: bool,
+        (unsigned, sf): (bool, bool),
+        fraction: u8,
+    ) {
         if !sf {
             if unsigned {
                 self.zero_extend(Rax);
@@ -772,11 +802,12 @@ impl Builder {
             }
             self.operate(double, FloatOp::Mul, Xmm0, Xmm1);
         }
+        self.take_float(double, Xmm0);
     }
 
     fn java_script_integer(&mut self, rd: Reg, rn: u8) {
         self.require_clear(FLUSH_TO_ZERO);
-        self.load_float(Xmm0, true, rn);
+        self.load_float(Xmm0, true, vector(rn, 0));
         self.asm.emit(Inst::DoubleToInteger {
             width: Width::W32,
             dst: Rax,

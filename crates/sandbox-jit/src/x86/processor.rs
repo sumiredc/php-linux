@@ -9,6 +9,11 @@ pub struct Processor {
     pub sse4_1: bool,
     pub fma: bool,
     pub f16c: bool,
+    /// AES-NI
+    pub aes: bool,
+    pub pclmulqdq: bool,
+    /// SHA-NI
+    pub sha: bool,
 }
 
 impl Processor {
@@ -17,6 +22,9 @@ impl Processor {
         sse4_1: true,
         fma: true,
         f16c: true,
+        aes: true,
+        pclmulqdq: true,
+        sha: true,
     };
 
     /// 1 回目に CPUID を呼び、後は覚えた値を返す。システムコールは使わない。
@@ -33,6 +41,9 @@ impl Processor {
             sse4_1: std::arch::is_x86_feature_detected!("sse4.1"),
             fma: std::arch::is_x86_feature_detected!("fma") && vex,
             f16c: std::arch::is_x86_feature_detected!("f16c") && vex,
+            aes: std::arch::is_x86_feature_detected!("aes"),
+            pclmulqdq: std::arch::is_x86_feature_detected!("pclmulqdq"),
+            sha: std::arch::is_x86_feature_detected!("sha"),
         };
         #[cfg(not(target_arch = "x86_64"))]
         Self::ALL
@@ -48,6 +59,9 @@ impl Processor {
             Inst::RoundFloat { .. } | Inst::WidenPacked { .. } => self.sse4_1,
             Inst::MultiplyAdd { .. } => self.fma,
             Inst::HalfToSingle { .. } | Inst::SingleToHalf { .. } => self.f16c,
+            Inst::Aes { .. } => self.aes,
+            Inst::CarrylessMultiply { .. } => self.pclmulqdq,
+            Inst::Sha256 { .. } => self.sha,
             _ => true,
         }
     }

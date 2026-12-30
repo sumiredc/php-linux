@@ -529,6 +529,14 @@ impl Block {
         self.emit(Inst::Packed { op, lane, dst, src });
     }
 
+    pub fn aes(&mut self, op: AesOp, dst: Xmm, src: Xmm) {
+        self.emit(Inst::Aes { op, dst, src });
+    }
+
+    pub fn sha256(&mut self, op: Sha256Op, dst: Xmm, src: Xmm) {
+        self.emit(Inst::Sha256 { op, dst, src });
+    }
+
     pub fn multiply_add(&mut self, dst: Xmm, a: Xmm, b: Xmm) {
         self.emit(Inst::MultiplyAdd {
             precision: Precision::Double,

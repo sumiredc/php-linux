@@ -23,8 +23,9 @@ use crate::vm::{Config, Exit, Halt, Vm};
 mod random_words;
 
 use random_words::{
-    FLOATS, MemoryWord, Random, Registers, any_arithmetic_word, any_float_word, any_vector_word,
-    any_word, float_control, float_integer, float_value, integer_word, lanes_value, memory_word,
+    CRYPTO, FLOAT_VECTORS, FLOATS, MemoryWord, Random, Registers, any_arithmetic_word,
+    any_crypto_word, any_float_vector_word, any_float_word, any_vector_word, any_word,
+    float_control, float_integer, float_lanes, float_value, integer_word, lanes_value, memory_word,
     vector_value,
 };
 
@@ -535,7 +536,7 @@ fn an_exclusive_loop_runs_only_in_machine_code() {
 /// 有効でない拡張の命令は変換せず、kwemu が違法な命令にする。他の排他アクセスは、機械語で動く。
 #[test]
 fn disabled_extensions_are_illegal() {
-    const WORDS: [u32; 10] = [
+    const WORDS: [u32; 16] = [
         0x9ac3_4c41, // crc32x w1, w2, x3
         0x1ac3_5041, // crc32cb w1, w2, w3
         0xf823_0086, // ldadd x3, x6, [x4]
@@ -545,6 +546,12 @@ fn disabled_extensions_are_illegal() {
         0x1e7e_0086, // fjcvtzs w6, d4
         0x4e83_9486, // sdot v6.4s, v4.16b, v3.16b
         0x2fa3_e086, // udot v6.2s, v4.8b, v3.4b[1]
+        0x4e28_6886, // aesmc v6.16b, v4.16b
+        0x4ee3_e086, // pmull2 v6.1q, v4.2d, v3.2d
+        0x5e03_1086, // sha1p q6, s4, v3.4s
+        0x5e28_2886, // sha256su0 v6.4s, v4.4s
+        0xce63_8486, // sha512h2 q6, q4, v3.2d
+        0xce23_0886, // bcax v6.16b, v4.16b, v3.16b, v2.16b
         0xc85f_7c86, // ldxr x6, [x4]
     ];
     for (options, enabled) in [("", true), (" kw.isa=armv8", false)] {
@@ -563,14 +570,25 @@ fn disabled_extensions_are_illegal() {
                     }
                     all
                 });
-                let runs = ENABLED.get() || index == 9;
+                let runs = ENABLED.get() || index == WORDS.len() - 1;
                 let kind = lab.word(lab.cpu + EVENT_KIND) as u32;
                 assert_eq!(kind, if runs { KIND_SYSCALL } else { ILLEGAL }, "{word:#x}");
                 // 前の NOP と後の SVC は、いつも変換する。aarch64 では、浮動小数点とベクトルをまだ変換しない (#64)
-                let float = (6..9).contains(&index) && cfg!(target_arch = "aarch64");
-                let expected = match (runs, float) {
-                    (true, false) => 9,
-                    (true, true) => 6,
+                let float = (6..WORDS.len() - 1).contains(&index);
+                let translates = match word {
+                    _ if float && cfg!(target_arch = "aarch64") => false,
+                    // ホストにも、同じ拡張が要る物
+                    #[cfg(target_arch = "x86_64")]
+                    0x4e28_6886 => is_x86_feature_detected!("aes"),
+                    #[cfg(target_arch = "x86_64")]
+                    0x4ee3_e086 => is_x86_feature_detected!("pclmulqdq"),
+                    #[cfg(target_arch = "x86_64")]
+                    0x5e28_2886 => is_x86_feature_detected!("sha"),
+                    _ => true,
+                };
+                let expected = match (runs, translates) {
+                    (true, true) => 9,
+                    (true, false) => 6,
                     (false, _) => 3,
                 };
                 assert_eq!(translated, expected, "{word:#x}");
@@ -1009,6 +1027,61 @@ fn every_vector_arithmetic_form_matches_kwemu() {
     });
 }
 
+/// ベクトルの浮動小数点の全ての形。どの要素も普通の値なら、機械語だけで動く。
+#[test]
+fn every_float_vector_form_matches_kwemu() {
+    check(|lab| {
+        lab.reset();
+        let random = &mut Random(0x60);
+        let registers = float_vector_registers;
+        let rounds = float_rounds();
+        let counts = run_forms(lab, random, rounds, any_float_vector_word, registers);
+        let stats = lab.stats();
+        println!("{stats:?}、形ごと {counts:?}");
+        assert_eq!(stats.refused, 0);
+        assert_eq!(counts.len(), FLOAT_VECTORS.len());
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("sse4.1")
+            && is_x86_feature_detected!("avx")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+        {
+            for (form, (tried, whole)) in counts {
+                assert!(
+                    whole * 100 > tried * 20,
+                    "{form}: {tried} 回のうち {whole} 回"
+                );
+            }
+        }
+        lab.finish();
+    });
+}
+
+/// 暗号の全ての形。どの値でも、機械語だけで動く。
+#[test]
+fn every_crypto_form_matches_kwemu() {
+    check(|lab| {
+        lab.reset();
+        let random = &mut Random(0x61);
+        let rounds = 1 + float_rounds().div_ceil(4);
+        let counts = run_forms(lab, random, rounds, any_crypto_word, vector_registers);
+        let stats = lab.stats();
+        println!("{stats:?}、形ごと {counts:?}");
+        assert_eq!(stats.refused, 0);
+        assert_eq!(counts.len(), CRYPTO.len());
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("aes")
+            && is_x86_feature_detected!("pclmulqdq")
+            && is_x86_feature_detected!("sha")
+        {
+            for (form, (tried, whole)) in counts {
+                assert_eq!(whole, tried, "{form}");
+            }
+        }
+        lab.finish();
+    });
+}
+
 /// `any` の語を、1 つずつと、続けて動かす。1 つずつの物は、形の番号ごとに、試した数と、kwemu に任せずに済んだ数を返す
 fn run_forms(
     lab: &Lab,
@@ -1080,18 +1153,52 @@ fn edges_of_floats_match_kwemu() {
         // scvtf s0, x1。倍精度に丸めてから単精度に丸めると、違う値になる
         (0x9e22_0020, 0, 0, 0x0200_0002_0000_0001, NEAREST),
     ];
+    /// ベクトルの命令と、V1 と V2 のどちらの半分にも入れる値。2 つの丸め方で動かす
+    const VECTOR_EDGES: [(u32, u64, u64); 17] = [
+        // 同じことが、fmul v0.4s, v1.4s, v2.4s、fcvtn v0.2s, v1.2d、
+        // fcvtn v0.4h, v1.4s、scvtf v0.2d, v1.2d と ucvtf でも起こる
+        (0x6e22_dc20, 0x3f80_0000_007f_ffff, 0x4000_0000_bf80_0001),
+        (0x0e61_6820, 0x380f_ffff_f000_0000, 0),
+        (0x0e21_6820, 0x3f80_0000_387f_ffef, 0),
+        (0x4e61_d820, 0x0200_0002_0000_0001, 0),
+        (0x6e61_d820, 0xffff_ffff_ffff_fbff, 0),
+        // 無限大と 0 の、fmulx v0.4s、frecps、frsqrts
+        (0x4e22_dc20, 0x7f80_0000_ff80_0000, 0x8000_0000_0000_0000),
+        (0x4e22_fc20, 0x7f80_0000_3f80_0000, 0x0000_0000_3f80_0001),
+        (0x4ea2_fc20, 0x7f80_0000_3f80_0000, 0x0000_0000_3f80_0001),
+        // 0.5 のすぐ下の、fcvtas v0.2d と frinta v0.2d。0.5 を足すと 1 になってしまう
+        (0x4e61_c820, 0x3fdf_ffff_ffff_ffff, 0),
+        (0x6e61_8820, 0x3fdf_ffff_ffff_ffff, 0),
+        // 小数部が 64 ビットの fcvtzs v0.2d。すぐ下は収まり、0.5 は飽和する
+        (0x4f40_fc20, 0x3fdf_ffff_ffff_ffff, 0),
+        (0x4f40_fc20, 0x3fe0_0000_0000_0000, 0),
+        // 小数部が 31 ビットの scvtf v0.4s
+        (0x4f21_e420, 0x7fff_ffff_8000_0000, 0),
+        // 片方の要素だけが特別な、fdiv v0.2s と fadd v0.2s、faddp v0.4s、fsqrt v0.4s
+        (0x2e22_fc20, 0x0000_0000_3f80_0000, 0x0000_0000_4040_0000),
+        (0x0e22_d420, 0x7fa0_0000_3f80_0000, 0x3f80_0000_3080_0000),
+        (0x6e22_d420, 0x7f7f_ffff_7f7f_ffff, 0x3f80_0000_3080_0000),
+        (0x6ea1_f820, 0xbf80_0000_4000_0000, 0),
+    ];
     check(|lab| {
         lab.reset();
         let random = &mut Random(0x5e);
-        let words: Vec<_> = EDGES.iter().flat_map(|edge| [edge.0, SVC]).collect();
+        let vectors = VECTOR_EDGES
+            .iter()
+            .flat_map(|&(word, v1, v2)| [NEAREST, UP].map(|control| (word, v1, v2, 0, control)));
+        let edges: Vec<_> = EDGES.into_iter().chain(vectors).collect();
+        let words: Vec<_> = edges.iter().flat_map(|edge| [edge.0, SVC]).collect();
         lab.code(0, 0, &words);
         lab.flush();
-        for (number, (_, v1, v2, x1, control)) in (0..).zip(EDGES) {
+        for (number, (_, v1, v2, x1, control)) in (0..).zip(edges) {
             let pc = LOW + 8 * number;
             let mut regs = random_registers(random, pc);
             set_register(&mut regs, 1, x1);
             for (at, value) in [(VECTORS + 16, v1), (VECTORS + 32, v2)] {
-                regs[at as usize..at as usize + 8].copy_from_slice(&value.to_le_bytes());
+                // 上位の要素も同じ値にする
+                for half in regs[at as usize..][..16].as_chunks_mut().0 {
+                    *half = value.to_le_bytes();
+                }
             }
             for (at, value) in [(FPCR, control), (FPSR, 0)] {
                 regs[at as usize..at as usize + 4].copy_from_slice(&value.to_le_bytes());
@@ -1131,7 +1238,12 @@ fn every_float_encoding_matches_kwemu() {
             lab.flush();
             for number in 0..words.len() as u64 {
                 let pc = LOW + 8 * number;
-                compare_floats(lab, pc, &float_registers(random, pc), 1000);
+                let registers = if random.below(2) == 0 {
+                    float_registers
+                } else {
+                    float_vector_registers
+                };
+                compare_floats(lab, pc, &registers(random, pc), 1000);
             }
         }
         assert_eq!(lab.stats().refused, 0);
@@ -1250,6 +1362,31 @@ fn float_registers(random: &mut Random, pc: u64) -> Vec<u8> {
     let status = if random.below(2) == 0 { 0 } else { status };
     for (at, value) in [(FPCR, float_control(random)), (FPSR, status)] {
         regs[at as usize..at as usize + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    regs
+}
+
+/// 半分は、どの要素も普通の値で、FPCR も丸め方だけを変える。残りの半分には、特別な値と FZ なども混ぜる
+fn float_vector_registers(random: &mut Random, pc: u64) -> Vec<u8> {
+    let mut regs = float_registers(random, pc);
+    let calm = random.below(2) == 0;
+    let signs = random.below(2) == 0;
+    let common = float_lanes(random, calm, signs);
+    for half in regs[VECTORS as usize..][..512].as_chunks_mut().0 {
+        let value = match random.below(8) {
+            0 => common,
+            // どれか 1 つの要素だけが特別な値
+            1 if !calm => common ^ 1 << random.below(64),
+            _ => {
+                let calm = calm || random.below(2) == 0;
+                float_lanes(random, calm, signs)
+            }
+        };
+        *half = value.to_le_bytes();
+    }
+    if calm {
+        let control = random.below(4) << 22;
+        regs[FPCR as usize..][..4].copy_from_slice(&control.to_le_bytes());
     }
     regs
 }

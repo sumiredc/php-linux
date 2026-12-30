@@ -81,6 +81,9 @@ impl Decoded {
             | Inst::Shuffle { .. }
             | Inst::Packed { .. }
             | Inst::WidenPacked { .. }
+            | Inst::Aes { .. }
+            | Inst::CarrylessMultiply { .. }
+            | Inst::Sha256 { .. }
             | Inst::StoreControl { .. } => Flow::Next,
         }
     }
@@ -604,6 +607,7 @@ impl Decoder<'_> {
                 }
             }
             0x2e | 0x2f => self.compare_float(Precision::Single, opcode)?,
+            0x38 => self.sha()?,
             0x57 => {
                 self.narrow()?;
                 let (reg, same) = self.xmm_pair()?;
@@ -658,7 +662,7 @@ impl Decoder<'_> {
                     })
                 }
                 0x2e | 0x2f => self.compare_float(Precision::Double, opcode),
-                0x3a => self.round_float(),
+                0x3a => self.with_immediate(),
                 0x60 => self.shuffle(ShuffleOp::InterleaveBytes),
                 0x61 => self.shuffle(ShuffleOp::InterleaveWords),
                 0x62 => self.shuffle(ShuffleOp::InterleaveDoublewords),
@@ -667,6 +671,10 @@ impl Decoder<'_> {
                 0x38 => match self.byte()? {
                     0 => self.shuffle(ShuffleOp::Bytes),
                     opcode @ (0x20 | 0x23 | 0x30 | 0x33) => self.widen_packed(opcode),
+                    0xdb => self.aes(AesOp::InverseMix),
+                    0xdc => self.aes(AesOp::Encrypt),
+                    0xdd => self.aes(AesOp::EncryptLast),
+                    0xdf => self.aes(AesOp::DecryptLast),
                     opcode => self.packed(extended_packed_op(opcode)?),
                 },
                 _ => self.packed(packed_op(opcode)?),
@@ -749,9 +757,34 @@ impl Decoder<'_> {
         })
     }
 
-    fn round_float(&mut self) -> Option<Inst> {
+    fn aes(&mut self, op: AesOp) -> Option<Inst> {
+        self.narrow()?;
+        let (dst, src) = self.xmm_pair()?;
+        Some(Inst::Aes { op, dst, src })
+    }
+
+    /// 0x0f 0x38 に続く、接頭辞のない命令
+    fn sha(&mut self) -> Option<Inst> {
+        let op = match self.byte()? {
+            0xcb => Sha256Op::Rounds,
+            0xcc => Sha256Op::Start,
+            0xcd => Sha256Op::Finish,
+            _ => return None,
+        };
+        self.narrow()?;
+        let (dst, src) = self.xmm_pair()?;
+        Some(Inst::Sha256 { op, dst, src })
+    }
+
+    /// 66 0x0f 0x3a に続く、即値のある命令
+    fn with_immediate(&mut self) -> Option<Inst> {
         self.narrow()?;
         let precision = match self.byte()? {
+            0x44 => {
+                let (dst, src) = self.xmm_pair()?;
+                // どちらも下位の半分だけを使う
+                return (self.byte()? == 0).then_some(Inst::CarrylessMultiply { dst, src });
+            }
             0x0a => Precision::Single,
             0x0b => Precision::Double,
             _ => return None,

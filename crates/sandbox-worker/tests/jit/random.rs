@@ -346,6 +346,118 @@ pub static ARITHMETIC: LazyLock<Vec<Form>> = LazyLock::new(|| {
     forms
 });
 
+/// ベクトルの浮動小数点の計算と、そのスカラーの形。要素は単精度か倍精度
+pub static FLOAT_VECTORS: LazyLock<Vec<Form>> = LazyLock::new(|| {
+    const Q: u32 = 1 << 30;
+    const U: u32 = 1 << 29;
+    /// 要素の大きさの上位のビット。ここでは、別の演算になる
+    const A: u32 = 1 << 23;
+    const DOUBLE: u32 = 1 << 22;
+    /// Q の位置も 1 になる
+    const SCALAR: u32 = 0x5000_0000;
+    const PAIR: &[Field] = &[Rd, Rn];
+    const THREE: &[Field] = &[Rd, Rn, Rm];
+    let mut forms = Vec::new();
+    // 単精度と、128 ビットだけの倍精度。`scalar` があれば、その自由なビットで、スカラーの形も
+    let mut add = |bits: u32, free: u32, scalar: Option<u32>, registers| {
+        forms.push(form(bits, free | Q, registers));
+        forms.push(form(bits | Q | DOUBLE, free, registers));
+        if let Some(free) = scalar {
+            forms.push(form(bits | SCALAR, free | DOUBLE, registers));
+        }
+    };
+
+    // FMAXNM、FMINNM、FMAXNMP、FMINNMP と、FMAX など。FMLA と FMLS
+    add(0x0e20_c400, U | A, None, THREE);
+    add(0x0e20_f400, U | A, None, THREE);
+    add(0x0e20_cc00, A, None, THREE);
+    // FADD、FSUB、FADDP、FABD、FMULX、FMUL、FDIV、FRECPS、FRSQRTS
+    add(0x0e20_d400, A, None, THREE);
+    add(0x2e20_d400, 0, None, THREE);
+    add(0x2ea0_d400, 0, Some(0), THREE);
+    add(0x0e20_dc00, 0, Some(0), THREE);
+    add(0x2e20_dc00, 0, None, THREE);
+    add(0x2e20_fc00, 0, None, THREE);
+    add(0x0e20_fc00, A, Some(A), THREE);
+    // FCMEQ、FCMGE と FCMGT、FACGE と FACGT
+    add(0x0e20_e400, 0, Some(0), THREE);
+    add(0x2e20_e400, A, Some(A), THREE);
+    add(0x2e20_ec00, A, Some(A), THREE);
+
+    // 0 との比較 (FCMLT は U が 0 だけ)、FABS、FNEG、FSQRT
+    add(0x0ea0_c800, U | 0x1000, Some(U | 0x1000), PAIR);
+    add(0x0ea0_e800, 0, Some(0), PAIR);
+    add(0x0ea0_f800, U, None, PAIR);
+    add(0x2ea1_f800, 0, None, PAIR);
+    // FRINTN、FRINTP、FRINTM、FRINTZ と、FRINTA、FRINTX と FRINTI
+    add(0x0e21_8800, A | 0x1000, None, PAIR);
+    add(0x2e21_8800, 0, None, PAIR);
+    add(0x2e21_9800, A, None, PAIR);
+    // FCVTNS、FCVTPS、FCVTMS、FCVTZS と、FCVTAS、SCVTF。符号なしも。スカラーの形は FLOATS にある
+    add(0x0e21_a800, U | A | 0x1000, None, PAIR);
+    add(0x0e21_c800, U, None, PAIR);
+    add(0x0e21_d800, U, None, PAIR);
+
+    // 要素を指定する FMLA と FMLS、FMUL、FMULX。倍精度では、L が 0
+    const HIGH: u32 = 1 << 11;
+    for (bits, free) in [(0x0f80_1000, 0x4000), (0x0f80_9000, U)] {
+        forms.push(form(bits, free | Q | HIGH | 1 << 21, THREE));
+        forms.push(form(bits | Q | DOUBLE, free | HIGH, THREE));
+        forms.push(form(bits | SCALAR, free | HIGH | 1 << 21, THREE));
+        forms.push(form(bits | SCALAR | DOUBLE, free | HIGH, THREE));
+    }
+    // FMAXNMV と FMINNMV、FMAXV と FMINV。スカラーの FMAXNMP など、FADDP
+    forms.push(form(0x6e30_c800, A, PAIR));
+    forms.push(form(0x6e30_f800, A, PAIR));
+    forms.push(form(0x7e30_c800, A | DOUBLE, PAIR));
+    forms.push(form(0x7e30_f800, A | DOUBLE, PAIR));
+    forms.push(form(0x7e30_d800, DOUBLE, PAIR));
+    // FCVTN と FCVTL。半精度も
+    forms.push(form(0x0e21_6800, Q | DOUBLE | 0x1000, PAIR));
+    // 小数部のビット数がある、SCVTF と FCVTZS
+    for (bits, free) in [(0x0f20_0000, 0x1f << 16), (0x4f40_0000, 0x3f << 16)] {
+        for op in [0xe400, 0xfc00] {
+            let vector = if bits & Q == 0 { Q } else { 0 };
+            forms.push(form(bits | op, free | U | vector, PAIR));
+            forms.push(form(bits | op | SCALAR, free | U, PAIR));
+        }
+    }
+    forms
+});
+
+/// 暗号の拡張
+pub const CRYPTO: &[Form] = &[
+    // AESE、AESD、AESMC、AESIMC
+    form(0x4e28_4800, 0x0000_3000, &[Rd, Rn]),
+    // PMULL と PMULL2
+    form(0x0ee0_e000, 0x4000_0000, &[Rd, Rn, Rm]),
+    // SHA1C と SHA1P、SHA1M、SHA1SU0、SHA1H と SHA1SU1
+    form(0x5e00_0000, 0x0000_1000, &[Rd, Rn, Rm]),
+    form(0x5e00_2000, 0x0000_1000, &[Rd, Rn, Rm]),
+    form(0x5e28_0800, 0x0000_1000, &[Rd, Rn]),
+    // SHA256H と SHA256H2、SHA256SU1、SHA256SU0
+    form(0x5e00_4000, 0x0000_1000, &[Rd, Rn, Rm]),
+    form(0x5e00_6000, 0, &[Rd, Rn, Rm]),
+    form(0x5e28_2800, 0, &[Rd, Rn]),
+    // SHA512H と SHA512H2、SHA512SU1 と RAX1、SHA512SU0
+    form(0xce60_8000, 0x0000_0400, &[Rd, Rn, Rm]),
+    form(0xce60_8800, 0x0000_0400, &[Rd, Rn, Rm]),
+    form(0xcec0_8000, 0, &[Rd, Rn]),
+    // EOR3 と BCAX、XAR
+    form(0xce00_0000, 0x0020_0000, &[Rd, Rn, Rm, Ra]),
+    form(0xce80_0000, 0x0000_fc00, &[Rd, Rn, Rm]),
+];
+
+/// [`FLOAT_VECTORS`] の番号と語
+pub fn any_float_vector_word(random: &mut Random) -> (Option<usize>, u32) {
+    any_of(&FLOAT_VECTORS, random)
+}
+
+/// [`CRYPTO`] の番号と語
+pub fn any_crypto_word(random: &mut Random) -> (Option<usize>, u32) {
+    any_of(CRYPTO, random)
+}
+
 /// 1 命令ずつ確かめるための、[`VECTORS`] の番号と語
 pub fn any_vector_word(random: &mut Random) -> (Option<usize>, u32) {
     any_of(VECTORS, random)
@@ -439,8 +551,19 @@ pub fn float_control(random: &mut Random) -> u32 {
 
 /// V レジスタの下位 64 ビット。倍精度、単精度、半精度のどれかの、結果が変わりやすい値を多くする
 pub fn float_value(random: &mut Random) -> u64 {
-    // 指数と仮数のビット数
     let (exponent, fraction) = [(11, 52), (8, 23), (5, 10)][random.below(5) as usize % 3];
+    let value = special_float(random, exponent, fraction);
+    // 残りの上位は、読まれない
+    let used = 1 + exponent + fraction;
+    if used == 64 {
+        value
+    } else {
+        value | random.next() << used
+    }
+}
+
+/// 指数と仮数がこのビット数の値。残りの上位は 0 にする
+fn special_float(random: &mut Random, exponent: u32, fraction: u32) -> u64 {
     let bias = (1 << (exponent - 1)) - 1;
     let most = 2 * bias + 1;
     let power: i64 = match random.below(12) {
@@ -472,14 +595,30 @@ pub fn float_value(random: &mut Random) -> u64 {
         _ => random.next() & all,
     };
     let sign = u64::from(random.below(2));
-    let value = sign << (exponent + fraction) | (power as u64) << fraction | low;
-    // 残りの上位は、読まれない
-    let used = 1 + exponent + fraction;
-    if used == 64 {
-        value
-    } else {
-        value | random.next() << used
+    sign << (exponent + fraction) | (power as u64) << fraction | low
+}
+
+/// 浮動小数点のベクトルの 64 ビット。要素のどれか 1 つでも特別な値なら kwemu に任せるため、`calm` なら、どの要素も
+/// 普通の値にする。`signs` は、負の値も入れるか
+pub fn float_lanes(random: &mut Random, calm: bool, signs: bool) -> u64 {
+    let (exponent, fraction) = [(11, 52), (8, 23), (8, 23), (5, 10)][random.below(4) as usize];
+    let bits = 1 + exponent + fraction;
+    let mut value = 0;
+    for at in (0..64).step_by(bits as usize) {
+        let lane = if calm {
+            let bias = (1_u64 << (exponent - 1)) - 1;
+            let sign = u64::from(signs) & random.next();
+            // 0.125 以上 512 未満
+            let power = bias - 3 + u64::from(random.below(12));
+            // 整数や、丸めが要らない値も入れる
+            let low = random.next() >> (64 - fraction) & (u64::MAX << random.below(fraction));
+            sign << (exponent + fraction) | power << fraction | low
+        } else {
+            special_float(random, exponent, fraction)
+        };
+        value |= lane << at;
     }
+    value
 }
 
 /// 浮動小数点に変える整数。丸めが要る値を多くする
@@ -865,6 +1004,22 @@ pub fn vector(groups: u32) -> String {
 pub fn arithmetic(groups: u32) -> String {
     with_vectors("arithmetic", &ARITHMETIC, groups, Random(0x59), |random| {
         (lanes_value(random), lanes_value(random))
+    })
+}
+
+/// [`integer`] と同じ形の、ベクトルの浮動小数点の命令列。
+pub fn float_vector(groups: u32) -> String {
+    let random = Random(0x60);
+    with_vectors("float-vector", &FLOAT_VECTORS, groups, random, |random| {
+        let calm = random.below(4) > 0;
+        [(); 2].map(|()| float_lanes(random, calm, true)).into()
+    })
+}
+
+/// [`integer`] と同じ形の、暗号の命令列。
+pub fn crypto(groups: u32) -> String {
+    with_vectors("crypto", CRYPTO, groups, Random(0x61), |random| {
+        (random.next(), random.next())
     })
 }
 
