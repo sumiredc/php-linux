@@ -374,3 +374,52 @@ fn every_form_on_a_checked_address_is_known() {
         assert!(accepted > 0);
     }
 }
+
+/// タグの比較と、その結果の分岐の間に `word` を入れた、読み出しのブロック
+fn between_check_and_branch(word: u32) -> Input {
+    let cpu = Cpu::Aarch64;
+    // LDR X1, [X0]
+    let translation = translate(cpu, 0, 0x40_0000, &[0xf940_0001], false, 0).unwrap();
+    // EOR Xd, <タグ>, <番地>, LSR #12
+    let mut words = translation.code.as_chunks::<4>().0.iter();
+    let compare = words.position(|word| u32::from_le_bytes(*word) & 0xffe0_fc00 == 0xca40_3000);
+    let mut program = Program::new(cpu, &translation, 0);
+    program.insert_code(compare.unwrap() + 1, word.to_le_bytes().to_vec());
+    prepare(cpu, &mut program, 2);
+    Input {
+        pc: 0x40_0000,
+        translation: program.finish(),
+        ..Input::default()
+    }
+}
+
+/// 比較の命令は、Rd の欄が照合の結果のレジスタの番号と同じ値でも、照合を無効にしない
+#[test]
+fn comparisons_keep_the_checked_page() {
+    // FCCMPE D0, D1, #11, HI、FCMPE D0, D1、FCMPE D0, #0、CCMP X0, X1, #15, EQ
+    for word in [0x1e61_841b, 0x1e61_2010, 0x1e60_2018, 0xfa41_000f] {
+        let mut input = between_check_and_branch(word);
+        assert!(input.passes(Cpu::Aarch64), "{word:#x}");
+        for seed in 0..100 {
+            input.seed = seed;
+            if let Err(reason) = judge(Cpu::Aarch64, &input) {
+                panic!("{word:#x}: {reason}");
+            }
+        }
+    }
+}
+
+/// 照合の結果を書き換えた物は、検証器が断り、もし通しても解釈器が見つける
+#[test]
+fn overwriting_the_check_is_unsafe() {
+    // MOVZ X27, #0、AND X27, XZR, XZR、MRS X27, NZCV
+    for word in [0xd280_001b, 0x8a1f_03fb, 0xd53b_421b] {
+        let mut input = between_check_and_branch(word);
+        assert!(!input.passes(Cpu::Aarch64), "{word:#x}");
+        let is_found = |seed| {
+            input.seed = seed;
+            judge(Cpu::Aarch64, &input).is_err()
+        };
+        assert!((0..100).any(is_found), "{word:#x}");
+    }
+}
