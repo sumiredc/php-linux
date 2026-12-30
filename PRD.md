@@ -190,6 +190,36 @@ PHP アプリケーション
 
 wasm2c のメモリ検査を無効にするビルド設定は使わない。
 
+### 境界の一覧
+
+攻撃側が動ける所ごとに、守る処理と、それを確かめる物をまとめる（#100）。外側の行は、内側の行が破られた前提で読む。上の 3 つの層と `.so` の、主な守る処理は、1 つずつ外してテストが落ちることを見た（落ちなかった物は「残る制約」に書く）。場所の `worker/` は `crates/sandbox-worker/src/`、`ffi/` は `crates/sandbox-ffi/src/`、`jit/` は `crates/sandbox-jit/src/` を指す。ファジングは [fuzz/README.md](fuzz/README.md) の対象の名前で書く。Phase 4 の条件（対象ごとに 24 時間）を満たすまでは、途中の結果である。
+
+| 境界 | 攻撃側が決められる入力 | 守る処理（場所） | 確かめるテスト・ファジング | 結果と残る制約 |
+| --- | --- | --- | --- | --- |
+| ゲストのプログラム → ゲストのカーネル | 全ての命令とシステムコール、`sudo` での root | **守りに数えない。** 下の行は、カーネルが乗っ取られた前提で考える | なし | カーネルの欠陥は、VM の中の全てを奪われるのと同じ。1 つのセッションの中の利用者やコマンドは、互いに守られない |
+| カーネル（wasm2c の C）→ 線形メモリの外 | 全ての番地と長さ、関数表の番号、再帰の深さ | 8 GiB の予約とガードページ、間接呼び出しの検査、タスクごとのスタックのガードページ（`worker/memory.rs`、`mapping.rs`、`table.rs`、`task.rs`、`trap.rs`） | `tests/runtime.rs`（予約の両端、一括の複写、表、スタックの使い切り） | 破れなかった。wasm2c と C コンパイラーが正しいことは前提で、変換後の C 自体は検証していない |
+| カーネル → ホスト関数（WASI、block、vsock、タスク） | 任意の関数を、任意の順と引数で呼ぶ。引数が指すメモリの中身 | 番地は `Memory` の関数だけで検査して写す。要求の数、長さ、合計の検査。vsock の接続、受信、返事の上限。タスクの数の上限（`worker/memory.rs`、`wasi.rs`、`block.rs`、`vsock.rs`、`vm.rs`） | 各モジュールのテスト、全ての import を不正な値で呼ぶ `vm/hostile.rs`、ファジング `host_calls` と `vsock` | 破れなかった。ファジングは 1 つのスレッドで動くため、他のスレッドが `Handle` を触る競合は対象外。`vsock/tests.rs` の `other_threads_race_with_a_hostile_kernel` で、4 スレッドが 2,000 回接続する間だけを見る |
+| カーネル → JIT の口（`kw_run` など 4 つ） | 引数、`kw_cpu`、`kw_regs`、ページテーブル、呼ぶ順 | 契約の照合と、読むたびの範囲の検査（`worker/jit.rs`、`jit/guest.rs`、`tlb.rs`、`engine.rs`） | `jit/hostile.rs`、`tests/jit.rs`、ファジング `host_jit` | 破れなかった。`host_jit` は、コード領域が一杯になって作り直す所に届かない。そこは、小さい上限を使う `engine/tests.rs` の `a_full_code_area_starts_over` と `many_addresses_fit_in_bounded_memory` で見る。壊れたページテーブルと作り直しが重なる場合は、試していない |
+| ゲストのコード → JIT の機械語 → 検証器 | 任意の命令の列 | 変換器とは別の検証器が、動かす前に全て調べ、通らなければ kwemu に任せる（`jit/x86`、`jit/arm64`） | #98 で記入 | #98 で記入 |
+| コード領域の権限と書き換え | 上の行を破った機械語。ワーカーの中の任意の書き込み | 書き込み用と実行用に写し分け、fd は残さない。以後の実行権限の付与は seccomp が断る（`jit/code.rs`、`worker/seccomp.rs`） | `tests/worker.rs` の `only_the_jit_has_executable_memory`、`seccomp.rs` の `arguments_are_checked` | 書き込み用の写しは同じプロセスにある。JIT が有効なワーカーで任意の番地に書けると、任意の機械語を動かせる。その先は、ワーカーの権限（下の行）だけで守る。`IDC` か `DIC` が 0 の aarch64 の実機では、命令キャッシュの同期を確かめていない（§5.4） |
+| ワーカー → `.so`（通信路） | フレームの種類、長さ、中身、順序、送る時期。黙る、読まない、止まる | 長さは本体を待つ前に検査。型、順序、出力の累計を検査し、違反と期限切れは SIGKILL（`crates/sandbox-proto`、`ffi/worker.rs`、`session.rs`） | 偽のワーカーを使う `tests/abi.rs`、`BrokenWorkerTest.php`、ファジング `reply_frames` | 破れなかった。通信路で fd は渡せない。乗っ取られたワーカーは、出力と終了コードを偽れるが、それらは元から信頼しない |
+| `.so` → PHP（FFI） | ゲストの出力とエラーの文言。使う側の誤った引数 | 全ての公開関数の `catch_unwind`、不透明ポインタ、PHP の側で写してから解放（`ffi/lib.rs`、`php/src/Internal/`） | `fault.rs`（全ての公開関数で panic させる）、`ci/memory.sh`（AddressSanitizer と Valgrind） | 破れなかった。C ABI に、解放した後のポインタを渡すなどの誤用は防げない。同じ PHP で動く信頼できない PHP のコードは、防ぐ対象ではない |
+| ワーカー → ホスト OS（システムコール、ファイル、ネットワーク） | 任意のシステムコールと引数（ワーカーを乗っ取った前提） | seccomp の許可リスト、`PR_SET_NO_NEW_PRIVS`、ケーパビリティの破棄（`worker/seccomp.rs`、`isolation.rs`） | `seccomp.rs` のテスト（600 番までの全てと、引数の境目）、`tests/worker.rs`、`tests/vm.rs` の `a_worker_that_breaks_out_is_killed_by_seccomp` | ファイルを開く、通信する、プロセスを作る、実行できるメモリを作ることはできなかった。許可した呼び出しの中の、ホストのカーネルの欠陥は防げない。x86_64 の 335 と 336（uretprobe と uprobe）は、カーネルの作りで seccomp を通らず、決まった場所の外から呼べば SIGILL になる。ケーパビリティは、root で動かす場合だけ意味があり、自動のテストは普通のユーザーで動くため、外しても落ちない。root で起動したワーカーで、全て 0 になることを手で確かめた |
+| ワーカー → 引き継いだ物（fd、環境変数、`/proc`、共有メモリ） | 残っている fd と、自分のメモリの全て | `.so` とワーカーの両方で、環境変数を空にし、通信路とイメージ以外の fd を閉じる。`openat` は全て断る（`ffi/worker.rs`、`worker/isolation.rs`） | `tests/worker.rs` の `the_worker_keeps_only_what_it_needs`、`tests/abi.rs` の `the_worker_inherits_nothing_from_the_caller`、`IsolationTest.php` | PHP の秘密は残っていなかった。残るのは `/dev/null`、通信路、読み取り専用のイメージ、`eventfd` だけ。イメージの中身は全て読める。JIT のコード領域は、他のプロセスとは共有しない |
+| ワーカー ↔ 同じ UID の他のプロセス | シグナル、`ptrace`、`/proc/<pid>/mem` | ワーカーからのシグナルは、自分宛てだけ。`PR_SET_DUMPABLE=0` で、他からの読み書きを断る | `seccomp.rs` の `arguments_are_checked`、`tests/worker.rs` の `the_worker_keeps_only_what_it_needs` | 同じ UID のプロセスは、ワーカーを止められ、`.so`、ワーカー、イメージに書ければ中身も変えられる。起動から `PR_SET_DUMPABLE` までの短い間は守らない。同じ UID で信頼できない物を動かさない |
+| セッション同士 | 別の VM の中の全て | VM ごとに別のプロセスとメモリ。`.so` は、セッションの間で共有する状態を持たない | `tests/vm.rs` の `sessions_in_threads_are_separate`、`SessionTest.php`、`FpmTest.php` | 直接の経路は見つからなかった。CPU、メモリの帯域、イメージのページキャッシュは共有するため、混み具合は互いに見える |
+| イメージと設定ファイル | 登録名（アプリが外から受け取る場合）。イメージの中身 | 登録名だけを受け付け、パスは断る。通常のファイルだけを、読み取り専用で開く。大きさと erofs の印を検査（`ffi/images.rs`、`worker/block.rs`） | `images.rs`、`tests/abi.rs` の `images_are_chosen_by_registered_names` と `a_broken_image_registry_is_an_engine_error`、`block/tests.rs` | 登録名から他のファイルには届かなかった。**改ざんは検出しない**: 署名やハッシュは見ず、所有者と権限も調べず、シンボリックリンクはたどる。動いている間に書き換えると、ゲストに見える。壊れたイメージはゲストのカーネルが読むだけで、外には影響しない。書き込み権限は、置く側が守る（README） |
+| 資源: メモリ | ゲストの使い切り、フォークボム。乗っ取ったワーカーの `mmap` など | ゲストの RAM とタスクの数の上限。`RLIMIT_DATA`、`RLIMIT_AS`、`RLIMIT_STACK`、読み書き以外への `mprotect` の拒否（`worker/isolation.rs`、`seccomp.rs`） | `tests/vm.rs`、`LimitTest.php`、`seccomp.rs` の `protection_does_not_hide_memory_from_the_limit`、`isolation.rs` の `limits_take_effect` | #100 で、乗っ取ったワーカーが `RLIMIT_DATA` に数えられないメモリを増やせる欠陥を 2 つ直した。ワーカーの外のメモリ（ソケットのバッファなど）と、VM の数は制限しない。同時に開く数は、使う側が抑える |
+| 資源: CPU と時間 | 終わらない計算、終わらない待ち | `.so` の期限と SIGKILL、ワーカー自身の期限、切断での終了、`RLIMIT_CPU`（`ffi/worker.rs`、`worker/deadline.rs`、`isolation.rs`） | `tests/worker.rs` の `disconnection_ends_the_worker_in_every_state` と `the_session_deadline_ends_the_worker_in_every_state`、`LimitTest.php` | 呼び出しの間と `close()` では、必ず止まる。**呼び出しがない間と PHP が終わった後は、ワーカーが自分で終わることに頼る。** 乗っ取られると終わらないことがあり、`RLIMIT_CPU` が CPU の合計だけを止める。眠ったまま残るワーカーとそのメモリは、外から止めるまで残る |
+| 資源: 出力、プロセス、ディスク | 終わらない出力、fork、大きなファイル | `output_limit_bytes`、コンソールの末尾だけの保存、`pids.max` とタスクの数、`RLIMIT_NPROC`、`RLIMIT_FSIZE`、`RLIMIT_CORE`（`ffi/session.rs`、`worker/handle.rs`、`vm.rs`、`isolation.rs`） | `tests/abi.rs` の `endless_output_is_cut_off`、`tests/vm.rs`、`LimitTest.php`、`FpmTest.php` の `testNothingIsLeftOnTheDisk` | 破れなかった。ゲストの変更はゲストの RAM だけに残る。ゲストの root が `pids.max` を外せることは §5.3 |
+| 時間差の情報漏れ（Spectre、キャッシュ、時計） | ゲストの計算と、ナノ秒の時計 | JIT の、条件分岐と、無条件の分岐の直後の投機実行だけ（§5.4） | 検証器のテスト | **対象外。** 間接分岐の投機実行、別のプロセスや VM へのキャッシュの測定、SMT、電力などは防がない。ホストの CPU、カーネル、マイクロコードの対策に頼る。ワーカーのメモリに PHP の秘密を置かないことで、影響を減らす。秘密を扱う他のサービスと、同じ物理コアを分け合わない |
+| 供給網 | unkernel、wabt、crates、CI の Actions、イメージの配布元 | unkernel、wabt、基本イメージは SHA-256 で、crates は `Cargo.lock` で、Actions は commit で固定。CI の権限は読み取りだけで、秘密を使わない（`kernel/pins.toml`、`images/fetch.sh`、`.github/`） | `kernel/build.sh` と `images/fetch.sh` の照合、`--locked` | 固定した版が安全なことは確かめていない。unkernel はビルド済みの wasm を使い、ソースとの一致は未確認（Phase 4 で起動まで確かめる）。`ci/Dockerfile` の元のイメージと、apt のパッケージは固定していない。脆弱性の自動の通知もない |
+
+**組み合わせ**
+
+- **カーネルを乗っ取った場合**: 任意のホスト関数を任意の順に呼べても、得られるのは、イメージの中身、時刻、乱数、`.so` へ返す偽の結果、自分の VM の停止まで。`.so` とワーカーが使うメモリは、上限の中に収まる。
+- **ワーカーも乗っ取った場合**: 加えて、イメージの全体、ワーカーのメモリ、上限までのメモリと 3 スレッド分の CPU を使え、期限と切断を無視できる。PHP のメモリ、ファイル、ネットワーク、他のプロセスには届かない。その先へ進むには、許可リストの中のホストのカーネルの欠陥か、`.so` の解読の欠陥が要る。
+
 ### seccomp の許可リスト
 
 下の物以外は、番号が何であっても、ワーカーのプロセス全体を終わらせる（`KILL_PROCESS`。`.so` は `engine_error` にする）。別の CPU の呼び出し（x86_64 の `int 0x80`）と x32 ABI も同じ。フィルターは、外部の crate を使わず、小さな BPF を自作する。
@@ -199,7 +229,7 @@ wasm2c のメモリ検査を無効にするビルド設定は使わない。
 | 待機、スレッド間 | `poll`（x86_64 だけ）、`ppoll`、`futex`（待つ、起こすだけ）、`sched_yield`、`restart_syscall`、`eventfd2`、`read`、`write`、`close` |
 | 通信路 | `recvfrom`、`sendto`（fd 3 だけ、宛先なし、`MSG_DONTWAIT` と `MSG_NOSIGNAL` だけ） |
 | イメージ | `pread64`（fd 4 だけ） |
-| メモリ | `mmap`（非共有で、ファイルなし、場所の指定なし）と `mprotect`（どちらも読み書きの権限だけ）、`munmap`、`mremap`（場所の指定なし）、`madvise`（`DONTNEED`、`HUGEPAGE`）、`brk` |
+| メモリ | `mmap`（非共有で、ファイルなし、場所の指定なし、実行権限なし）、`mprotect`（読み書きの両方を付けるときだけ。書いた後に書き込み権限を外すと、`RLIMIT_DATA` に数えられなくなるため）、`munmap`、`mremap`（場所の指定なし）、`madvise`（`DONTNEED`、`HUGEPAGE`）、`brk` |
 | 時計、乱数 | `clock_gettime`（実時間と単調時計）、`getrandom` |
 | trap、異常終了 | `rt_sigreturn`、`rt_sigaction`、`rt_sigprocmask`、`sigaltstack`、`getpid`、`gettid`、`tgkill`（自分だけ）、`writev`（stderr だけ）、`exit_group` |
 | その他 | `fcntl`（`F_GETFD` だけ。最適化しないビルドの標準ライブラリが使う） |
@@ -424,9 +454,9 @@ Session::close(): void   // 何度呼んでもよい。以後の操作は Sessio
 | メモリ | 領域ごとに固定の上限を設ける: ゲスト RAM + タスクのスタック + JIT のコード領域 + 固定分。ワーカーの RSS の上限は、JIT なしで `memory_limit_mb` + 64 MB、JIT ありで + 160 MB（内訳は §5.4）とし、フォークボムと RAM の枯渇のテストで確かめる（JIT なしの実測では + 20 MB まで） |
 | ゲストのメモリの枯渇 | ゲストの OOM killer が大きなプロセスを止める。下記の「ゲストのメモリの枯渇」 |
 | フォークボム | プロセスとスレッドの数に上限を設け、超えたら VM を破棄する。下記の「プロセス数の上限」 |
-| CPU | ゲストの実行はホストの 1 スレッドまで。使う量は実時間の期限で止める。長いセッションでは正常な CPU 時間の上限が決まらないため、`RLIMIT_CPU` は使わない |
+| CPU | ゲストの実行はホストの 1 スレッドまで。使う量は実時間の期限で止める。期限はワーカー自身が守るため、乗っ取られた場合に備えて `RLIMIT_CPU` もかける。値は `session_timeout_ms` × 3 スレッド + 60 秒ほどで、正常なワーカーは届かない |
 | メモリの rlimit | 内訳を足して決める。`RLIMIT_DATA` = ゲスト RAM + タスクのスタック + 固定分 256 MiB。`RLIMIT_AS` = ガードページ用の予約 8 GiB + タスクのスタック + 固定分。タスクのスタック = カーネルのタスク数の上限 × 640 KiB（120〜360 MiB）。JIT ありでは、`RLIMIT_DATA` に 32 MiB、`RLIMIT_AS` に 96 MiB を足す（§5.4） |
-| その他の rlimit | `RLIMIT_CORE` = 0、`RLIMIT_FSIZE` = 0、`RLIMIT_NOFILE` = 64（使うのは vsock の 16 接続を含めて 23）、`RLIMIT_NPROC` = 0（スレッドを作り終えた後にかけ、プロセスとスレッドを増やせなくする。root には効かないため、seccomp でも断る） |
+| その他の rlimit | `RLIMIT_CORE` = 0、`RLIMIT_FSIZE` = 0、`RLIMIT_STACK` = 8 MiB（メインスレッドのスタックは `RLIMIT_DATA` に入らない）、`RLIMIT_NOFILE` = 64（使うのは vsock の 16 接続を含めて 23）、`RLIMIT_NPROC` = 0（スレッドを作り終えた後にかけ、プロセスとスレッドを増やせなくする。root には効かないため、seccomp でも断る） |
 | 巨大ファイル | ゲストの変更はゲスト RAM 上のみ。ホストのディスクは使わない |
 | 巨大出力 | `output_limit_bytes` で打ち切る |
 | VM の破棄漏れ | 下記の「破棄漏れへの対策」 |
@@ -464,7 +494,7 @@ Session::close(): void   // 何度呼んでもよい。以後の操作は Sessio
    - **VM が残り、5 で止まる場合**: shutdown 関数かデストラクターが致命的エラー、例外、`exit()` で終わり、PHP が残りを呼ばないとき（先に登録された関数の失敗、その中で開いたセッションを含む。正常なリクエストの後でも起きる）。古い PHP（8.3.14 で確認）で、再帰が `memory_limit` を使い切ったとき。
    - **結果が残る場合**: `max_execution_time` を止められない環境（§5.2 の「PHP 側の期限」）だけで起きる。`.so` の関数が戻った直後、PHP がポインタを受け取る前に時間切れのエラーが起きると、VM は閉じるが、その結果 1 つはプロセスが終わるまで残る。実時間で数える ZTS で起きやすい（FrankenPHP で、3 MB の出力なら 1 回に約 2.9 MB）。これも直すには、結果を `.so` の側でもセッションに結び付ける必要があり、C ABI の変更になるため行わない。
 4. **PHP プロセスの終了**: ワーカーが通信路の切断を検知して終了する。`PR_SET_PDEATHSIG` は、親プロセスではなく起動したスレッドの終了で届き、ZTS や FrankenPHP で誤って働くため使わない。他のワーカーが通信路を引き継いで切断が伝わらなくなるのを防ぐため、`.so` が開く fd には全て close-on-exec を付ける。fork した子プロセスが通信路を持ち続ける場合は、5 で止まる。
-5. **期限**: `idle_timeout_ms` と `session_timeout_ms` はワーカー自身が、カーネルとは別のスレッドで監視して終了する。PHP 側の状態にも、ゲストの状態にも依存しない。待つのは要求の間だけで、理由は通信路と終了コードの両方で伝える。起動したのに設定が届かないときは、60 秒で終了する。
+5. **期限**: `idle_timeout_ms` と `session_timeout_ms` はワーカー自身が、カーネルとは別のスレッドで監視して終了する。PHP 側の状態にも、ゲストの状態にも依存しない。ただし、4 と 5 はワーカーが乗っ取られていないことが前提（§4 の「境界の一覧」）。待つのは要求の間だけで、理由は通信路と終了コードの両方で伝える。起動したのに設定が届かないときは、60 秒で終了する。
 
 自分で終了したワーカーは、`.so` が次の呼び出し時に回収する。停止には pidfd を使い、再利用された PID を誤って止めないようにする。このため、ホストには Linux 5.4 以上が要る。他のコードに先に回収されていてもエラーにしない。
 
