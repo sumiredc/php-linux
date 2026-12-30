@@ -573,17 +573,18 @@ fn disabled_extensions_are_illegal() {
                 let runs = ENABLED.get() || index == WORDS.len() - 1;
                 let kind = lab.word(lab.cpu + EVENT_KIND) as u32;
                 assert_eq!(kind, if runs { KIND_SYSCALL } else { ILLEGAL }, "{word:#x}");
-                // 前の NOP と後の SVC は、いつも変換する。aarch64 では、浮動小数点とベクトルをまだ変換しない (#64)
-                let float = (6..WORDS.len() - 1).contains(&index);
+                // 前の NOP と後の SVC は、いつも変換する
                 let translates = match word {
-                    _ if float && cfg!(target_arch = "aarch64") => false,
                     // ホストにも、同じ拡張が要る物
+                    #[cfg(target_arch = "aarch64")]
+                    _ => host_runs(word),
                     #[cfg(target_arch = "x86_64")]
                     0x4e28_6886 => is_x86_feature_detected!("aes"),
                     #[cfg(target_arch = "x86_64")]
                     0x4ee3_e086 => is_x86_feature_detected!("pclmulqdq"),
                     #[cfg(target_arch = "x86_64")]
                     0x5e28_2886 => is_x86_feature_detected!("sha"),
+                    #[cfg(target_arch = "x86_64")]
                     _ => true,
                 };
                 let expected = match (runs, translates) {
@@ -596,6 +597,41 @@ fn disabled_extensions_are_illegal() {
             lab.finish();
         });
         assert_eq!(exit, Exit::Halt(Halt::Halt));
+    }
+}
+
+/// aarch64 のホストが、拡張の要る `word` を持つか
+#[cfg(target_arch = "aarch64")]
+fn host_runs(word: u32) -> bool {
+    use std::arch::is_aarch64_feature_detected as has;
+    match word {
+        0x9ac3_4c41 | 0x1ac3_5041 => has!("crc"),
+        // FZ での動きが違う CPU は、kwemu に任せる。このテストは、そこまでは見分けない
+        0x1e7e_0086 => has!("jsconv"),
+        0x4e83_9486 | 0x2fa3_e086 => has!("dotprod"),
+        0x4e28_6886 => has!("aes"),
+        0x4ee3_e086 => has!("pmull"),
+        0x5e03_1086 | 0x5e28_2886 => has!("sha2"),
+        0xce63_8486 | 0xce23_0886 => has!("sha3"),
+        _ => true,
+    }
+}
+
+/// 1 つの形の拡張もないのと同じなら 0 回、あれば全てを、機械語だけで動かす。aarch64 のホストは、どの値でも同じ命令を使う
+#[cfg(target_arch = "aarch64")]
+fn assert_all_native(counts: BTreeMap<usize, (u32, u32)>) {
+    use std::arch::is_aarch64_feature_detected as has;
+    let complete = has!("aes")
+        && has!("pmull")
+        && has!("sha2")
+        && has!("sha3")
+        && has!("dotprod")
+        && has!("jsconv");
+    for (form, (tried, whole)) in counts {
+        assert!(
+            whole == tried || !complete && whole == 0,
+            "{form}: {tried} 回のうち {whole} 回"
+        );
     }
 }
 
@@ -957,6 +993,8 @@ fn every_float_form_matches_kwemu() {
         println!("{stats:?}、形ごと {counts:?}");
         assert_eq!(stats.refused, 0);
         assert_eq!(counts.len(), FLOATS.len());
+        #[cfg(target_arch = "aarch64")]
+        assert_all_native(counts);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("sse4.1")
             && is_x86_feature_detected!("avx")
@@ -994,6 +1032,8 @@ fn every_vector_form_matches_kwemu() {
         println!("{stats:?}、形ごと {counts:?}");
         assert_eq!(stats.refused, 0);
         assert_eq!(counts.len(), random_words::VECTORS.len());
+        #[cfg(target_arch = "aarch64")]
+        assert_all_native(counts);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("ssse3") {
             for (form, (tried, whole)) in counts {
@@ -1017,6 +1057,8 @@ fn every_vector_arithmetic_form_matches_kwemu() {
         println!("{stats:?}、形ごと {counts:?}");
         assert_eq!(stats.refused, 0);
         assert_eq!(counts.len(), random_words::ARITHMETIC.len());
+        #[cfg(target_arch = "aarch64")]
+        assert_all_native(counts);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("ssse3") && is_x86_feature_detected!("sse4.1") {
             for (form, (tried, whole)) in counts {
@@ -1040,6 +1082,8 @@ fn every_float_vector_form_matches_kwemu() {
         println!("{stats:?}、形ごと {counts:?}");
         assert_eq!(stats.refused, 0);
         assert_eq!(counts.len(), FLOAT_VECTORS.len());
+        #[cfg(target_arch = "aarch64")]
+        assert_all_native(counts);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("sse4.1")
             && is_x86_feature_detected!("avx")
@@ -1069,6 +1113,8 @@ fn every_crypto_form_matches_kwemu() {
         println!("{stats:?}、形ごと {counts:?}");
         assert_eq!(stats.refused, 0);
         assert_eq!(counts.len(), CRYPTO.len());
+        #[cfg(target_arch = "aarch64")]
+        assert_all_native(counts);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("aes")
             && is_x86_feature_detected!("pclmulqdq")
@@ -1080,6 +1126,32 @@ fn every_crypto_form_matches_kwemu() {
         }
         lab.finish();
     });
+}
+
+/// ホストに拡張がなければ、その命令だけを kwemu に任せ、同じ値になる。
+#[test]
+fn missing_host_extensions_match_kwemu() {
+    let settings = JitSettings {
+        absent: JitFeatures::from_bits(u64::MAX),
+        ..JitSettings::FIRST_RUN
+    };
+    let exit = boot(settings, |lab| {
+        lab.reset();
+        let random = &mut Random(0x64);
+        let crypto = run_forms(lab, random, 2, any_crypto_word, vector_registers);
+        assert_eq!(crypto.len(), CRYPTO.len());
+        assert!(crypto.values().all(|(_, whole)| *whole == 0), "{crypto:?}");
+        let others = run_forms(lab, random, 2, any_arithmetic_word, arithmetic_registers);
+        let native = others.values().filter(|(_, whole)| *whole > 0).count();
+        assert!(
+            native < others.len() && native * 2 > others.len(),
+            "{others:?}"
+        );
+        run_forms(lab, random, 2, any_float_word, float_registers);
+        assert_eq!(lab.stats().refused, 0);
+        lab.finish();
+    });
+    assert_eq!(exit, Exit::Halt(Halt::Halt));
 }
 
 /// `any` の語を、1 つずつと、続けて動かす。1 つずつの物は、形の番号ごとに、試した数と、kwemu に任せずに済んだ数を返す
@@ -1251,9 +1323,6 @@ fn every_float_encoding_matches_kwemu() {
     });
 }
 
-/// LD1〜LD4 と ST1〜ST4 を変換するホストか。aarch64 では #64 で足す
-const TRANSLATES_STRUCTURES: bool = cfg!(target_arch = "x86_64");
-
 /// 構造体の読み書きの符号の、レジスタの欄を除く全て。違法な命令も、番地が使えないときの状態も一致する。
 #[test]
 fn every_structure_encoding_matches_kwemu() {
@@ -1296,7 +1365,7 @@ fn every_structure_encoding_matches_kwemu() {
         println!("{:?}、機械語だけ {native}", lab.stats());
         assert_eq!(lab.stats().refused, 0);
         // 正しい符号は、およそ 4 つに 1 つ。半分の番地は、必ず使える
-        assert!(!TRANSLATES_STRUCTURES || native > 1000);
+        assert!(native > 1000);
         lab.finish();
     });
 }
@@ -1565,7 +1634,7 @@ fn compare_from(
 }
 
 /// 読み書きの全ての形を、番地と権限を変えて 1 つずつ動かす。番地と値が同じレジスタの物も試す。終えた命令は、
-/// ページをまたぐ物、コードに書く物、書き戻すレジスタに読み込む物と、aarch64 での構造体の他は、機械語で動く。
+/// ページをまたぐ物、コードに書く物、書き戻すレジスタに読み込む物の他は、機械語で動く。
 #[test]
 fn every_memory_form_matches_kwemu() {
     check(|lab| {
@@ -1633,8 +1702,7 @@ fn every_memory_form_matches_kwemu() {
                 let crosses = first % 4096 + word.bytes > 4096;
                 let code = word.store && target < LOW + 8 * 4096;
                 let kwemu = after.kwemu - stats.kwemu;
-                let untranslated = word.structure && !TRANSLATES_STRUCTURES;
-                let allowed = crosses || code || word.overlaps || untranslated;
+                let allowed = crosses || code || word.overlaps;
                 assert!(kwemu == 0 || allowed, "{}", name());
                 overlaps += u64::from(word.overlaps && seen.kind == KIND_SYSCALL);
                 native += u64::from(kwemu == 0 && seen.kind == KIND_SYSCALL);

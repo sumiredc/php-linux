@@ -1,7 +1,7 @@
 //! 全てのブロックで使う共通コード ([`Stub`]) と、Rust からの出入口、機械語を書いた後の同期。
 //!
 //! go-linux の `internal/translate` の `stubs_unix_arm64.go`、`enter_arm64.s`、`arena_unix_arm64.go` を手本にした
-//! (`LICENSE-go-linux`)。浮動小数点に使う物はまだない (#64)。
+//! (`LICENSE-go-linux`)。
 //!
 //! # 機械語の決まり
 //!
@@ -9,10 +9,13 @@
 //! | --- | --- |
 //! | [`STATE`] (X25) | 基準 ([`crate::state::BASE`])。書かない |
 //! | [`BUDGET`] (X26) | 命令数の残り (符号付き)。入るときは 0 以上 |
-//! | [`registers::home`] のレジスタ | 同じ番号のゲストのレジスタ |
+//! | [`registers::home`] のレジスタ | ゲストのレジスタ |
 //! | NZCV | ゲストの NZCV |
 //! | [`SCRATCH`] (X16、X17、X24、X27) | 作業用。ブロックの始まりでは不定と見なす |
-//! | X18、X28、X29、SP | 触らない (共通コードは、戻り番地だけを SP から読み書きする) |
+//! | V0〜V7 | 1 命令の間だけの作業用。ブロックの始まりでは不定と見なす ([`super::registers::VECTORS`]) |
+//! | FPCR | ゲストの値。機械語は書かない |
+//! | FPSR | 入ってから起きた例外と飽和 |
+//! | X18、SP | 触らない (共通コードは、戻り番地だけを SP から読み書きする) |
 //!
 //! ホストのレジスタにあるゲストの値は、入るときに [`crate::state::State`] から読み、[`Stub::Exit`] で書く。どこで戻っても
 //! [`Stub::Exit`] を通るため、実行ループが見るときの `State` は、いつも正しい。
@@ -24,8 +27,11 @@
 //!
 //! [`enter`] で入り、[`Stub::Exit`] の RET だけで戻る。
 //!
-//! - 呼び出し規約が保存を求めるレジスタは、[`enter`] が全て守る。V レジスタと FPCR、FPSR には触らない。
-//! - スタックは [`enter`] の 112 バイトだけを使う。
+//! - 呼び出し規約が保存を求めるレジスタは、[`enter`] が全て守る。V8〜V15 には触らない。
+//! - ホストの FPCR と FPSR も [`enter`] が守る。機械語が動く間だけ、[`state::FP_HOST`] の値を FPCR に入れ、FPSR を 0 に
+//!   する。出たときの FPSR は、同じ欄に書く。機械語から戻る道はどれも [`enter`] に戻るため、残ることはない。FPCR への
+//!   書き込みは遅い CPU があるため、値が同じなら書かない。
+//! - スタックは [`enter`] の 128 バイトだけを使う。
 //! - 機械語から関数は呼ばない。kwemu もタスクの切り替えも、戻った後に Rust から行う。そのため、タスクが中断や
 //!   trap で捨てられるときに、スタックに機械語のフレームが残っていることはない。
 //! - 機械語の中のアクセス違反と例外は、変換器か検証器の不具合で、ゲストの正しい動作では起きない。ワーカーは
@@ -34,7 +40,7 @@
 use std::mem::offset_of;
 
 use super::asm::{Assembler, aimed, link_words, shifted};
-use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE};
+use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE, home};
 use super::*;
 use crate::block::{ExitReason, Stub, StubRef, Translation};
 use crate::insn::{
@@ -66,27 +72,28 @@ impl Common {
 }
 
 /// 組で読み書きする、[`registers::home`] のレジスタ
-const PAIRS: [(u8, u8); 11] = [
-    (0, 1),
-    (2, 3),
-    (4, 5),
-    (6, 7),
-    (8, 9),
-    (10, 11),
-    (12, 13),
-    (14, 15),
-    (19, 20),
-    (21, 22),
-    // 隣の欄は、ホストのレジスタに置かない X24 なので、1 つずつ読み書きする
-    (23, 30),
+const PAIRS: [(Reg, Reg); 12] = [
+    (Reg::X(0), Reg::X(1)),
+    (Reg::X(2), Reg::X(3)),
+    (Reg::X(4), Reg::X(5)),
+    (Reg::X(6), Reg::X(7)),
+    (Reg::X(8), Reg::X(9)),
+    (Reg::X(10), Reg::X(11)),
+    (Reg::X(12), Reg::X(13)),
+    (Reg::X(14), Reg::X(15)),
+    (Reg::X(19), Reg::X(20)),
+    (Reg::X(21), Reg::X(22)),
+    (Reg::X(29), Reg::X(30)),
+    // 欄が離れているので、1 つずつ読み書きする
+    (Reg::X(23), Reg::Sp),
 ];
 
 impl Assembler {
     /// ゲストのレジスタを、状態との間で全て移す。
     fn move_guest(&mut self, op: AccessOp) {
         for (first, second) in PAIRS {
-            let (first, second) = (Reg::X(first), Reg::X(second));
             let [at, next] = [first, second].map(|reg| state::register(reg).expect("XZR ではない"));
+            let [first, second] = [first, second].map(|reg| home(reg).expect("置く所がある"));
             if next == at + 8 {
                 let pair = DataRegisters::GeneralPair(first, second);
                 self.access(op, 3, pair, STATE, at);
@@ -342,8 +349,8 @@ pub fn number_link(code: &mut [u8], at: usize, index: u32) -> bool {
 ///
 /// 機械語が使う汎用レジスタを全て消すのは、Rust が残した値 (書き込み用の写しの番地など) を機械語に渡さないため。
 /// ゲストのレジスタは入口で読み込むが、CPU が分岐を予測して先にブロックを動かしても、Rust の値をゲストの値として
-/// 使わせない。X17 には、入口の番地だけが残り、入口が消す。X18 と X29 と V レジスタは消さないが、検証器は、どれを
-/// 使う命令も通さない。
+/// 使わせない。X17 には、入口の番地だけが残り、入口が消す。X18 と V レジスタは消さないが、検証器は、X18 を使う
+/// 命令も、ブロックの中で書く前の V レジスタを読む命令も通さない。
 ///
 /// # Safety
 ///
@@ -355,13 +362,25 @@ pub fn number_link(code: &mut [u8], at: usize, index: u32) -> bool {
 pub unsafe extern "C" fn enter(entry: u64, block: u64, base: u64, budget: i64) -> i64 {
     std::arch::naked_asm!(
         // [SP] は、入口が戻り番地を置く所
-        "sub sp, sp, #112",
+        "sub sp, sp, #128",
         "stp x29, x30, [sp, #16]",
         "stp x19, x20, [sp, #32]",
         "stp x21, x22, [sp, #48]",
         "stp x23, x24, [sp, #64]",
         "stp x25, x26, [sp, #80]",
         "stp x27, x28, [sp, #96]",
+        // ホストの FPCR と FPSR
+        "mrs x4, fpcr",
+        "mrs x5, fpsr",
+        "stp x4, x5, [sp, #112]",
+        "ldr x6, [x2, #{fp_host}]",
+        "cmp x4, x6",
+        "b.eq 2f",
+        "msr fpcr, x6",
+        "2:",
+        "cbz x5, 3f",
+        "msr fpsr, xzr",
+        "3:",
         "mov x17, x0",
         "mov x16, x1",
         "mov x25, x2",
@@ -390,7 +409,21 @@ pub unsafe extern "C" fn enter(entry: u64, block: u64, base: u64, budget: i64) -
         "mov x24, xzr",
         "mov x27, xzr",
         "mov x28, xzr",
+        "mov x29, xzr",
         "blr x17",
+        // X25 は、機械語が書かない
+        "mrs x6, fpsr",
+        "ldr x7, [x25, #{fp_host}]",
+        "str x6, [x25, #{fp_host}]",
+        "ldp x4, x5, [sp, #112]",
+        "cmp x4, x7",
+        "b.eq 4f",
+        "msr fpcr, x4",
+        "4:",
+        "cmp x5, x6",
+        "b.eq 5f",
+        "msr fpsr, x5",
+        "5:",
         "mov x0, x26",
         "ldp x27, x28, [sp, #96]",
         "ldp x25, x26, [sp, #80]",
@@ -398,8 +431,9 @@ pub unsafe extern "C" fn enter(entry: u64, block: u64, base: u64, budget: i64) -
         "ldp x21, x22, [sp, #48]",
         "ldp x19, x20, [sp, #32]",
         "ldp x29, x30, [sp, #16]",
-        "add sp, sp, #112",
+        "add sp, sp, #128",
         "ret",
+        fp_host = const state::FP_HOST,
     )
 }
 
@@ -424,18 +458,28 @@ pub unsafe extern "C" fn enter(entry: u64, block: u64, base: u64, budget: i64) -
 /// どちらも、`len` バイトを読めること。
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn publish(writable: *const u8, executable: *const u8, len: usize) {
-    use std::arch::asm;
     let cache: u64;
     // SAFETY: 読むだけ
-    unsafe { asm!("mrs {}, ctr_el0", out(reg) cache, options(nomem, nostack, preserves_flags)) };
-    let lines = |start: *const u8, log2_words: u64| {
-        let line = 4_usize << (log2_words & 0xf);
-        let start = start as usize;
-        (start & !(line - 1)..start + len).step_by(line)
+    unsafe {
+        std::arch::asm!("mrs {}, ctr_el0", out(reg) cache, options(nomem, nostack, preserves_flags))
     };
+    #[cfg(test)]
+    let cache = cache & !tests::IGNORED_COHERENCE.get();
+    // SAFETY: この関数と同じ
+    unsafe { publish_with(cache, writable, executable, len) };
+}
+
+/// `CTR_EL0` が `cache` の CPU としての [`publish`]。IDC と DIC を 0 にしても、余分な保守をするだけで正しい。
+///
+/// # Safety
+///
+/// [`publish`] と同じ。行の大きさは、この CPU の物であること。
+#[cfg(target_arch = "aarch64")]
+unsafe fn publish_with(cache: u64, writable: *const u8, executable: *const u8, len: usize) {
+    use std::arch::asm;
     let (data_is_coherent, instructions_are) = (cache >> 28 & 1 == 1, cache >> 29 & 1 == 1);
     if !data_is_coherent {
-        for at in lines(writable, cache >> 16) {
+        for at in lines(writable, len, cache >> 16) {
             // SAFETY: 読める行の、値を変えない保守
             unsafe { asm!("dc cvau, {}", in(reg) at, options(nostack, preserves_flags)) };
         }
@@ -443,13 +487,21 @@ pub unsafe fn publish(writable: *const u8, executable: *const u8, len: usize) {
     // SAFETY: 待つだけ
     unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
     if !instructions_are {
-        for at in lines(executable, cache) {
+        for at in lines(executable, len, cache) {
             // SAFETY: 読める行の、値を変えない保守
             unsafe { asm!("ic ivau, {}", in(reg) at, options(nostack, preserves_flags)) };
         }
     }
     // SAFETY: 待つだけ
     unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
+}
+
+/// `start` から `len` バイトに掛かる、キャッシュの行の番地。`log2_words` の下位 4 ビットは、`CTR_EL0` の行の大きさ
+#[cfg(target_arch = "aarch64")]
+fn lines(start: *const u8, len: usize, log2_words: u64) -> impl Iterator<Item = usize> {
+    let line = 4_usize << (log2_words & 0xf);
+    let start = start as usize;
+    (start & !(line - 1)..start + len).step_by(line)
 }
 
 /// [`publish`] の前に、このスレッドの CPU が先に読み込んだ古い命令を捨てる。書いた後、機械語に入る前に、動かすスレッドで呼ぶ。

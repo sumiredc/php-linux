@@ -9,8 +9,8 @@
 use std::cell::Cell;
 use std::io;
 
+pub use sandbox_jit::{Features as JitFeatures, Settings as JitSettings, Stats as JitStats};
 use sandbox_jit::{Flush, Guest, contract};
-pub use sandbox_jit::{Settings as JitSettings, Stats as JitStats};
 
 use crate::host::call_c;
 use crate::memory::Memory;

@@ -522,27 +522,33 @@ fn pointers_stay_within_the_checked_bytes() {
         };
         assert_eq!(body(&check(entry, 8, used)), Err(*reason), "{name}");
     }
-    // 書き戻す形、符号の拡張、順序付き、ベクトル、排他、LSE は、どれも作らない
-    for (word, reason) in [
-        (0xf840_8623, Access),              // ldr x3, [x17], #8
-        (0xf840_8e23, Access),              // ldr x3, [x17, #8]!
-        (0xa8c1_0223, Access),              // ldp x3, x0, [x17], #16
-        (0xf878_ca23, Access),              // ldr x3, [x17, w24, sxtw]
-        (0xf878_4a23, Access),              // ldr x3, [x17, w24, uxtw]
-        (0xc8df_fe23, Access),              // ldar x3, [x17]
-        (0xc89f_fe23, Access),              // stlr x3, [x17]
-        (0x3dc0_0223, Access),              // ldr q3, [x17]
-        (0xad40_0223, Access),              // ldp q3, q0, [x17]
-        (0x5800_0003, Access),              // ldr x3, .
-        (0xc85f_7e23, Reason::Undecodable), // ldxr x3, [x17]
-        (0xc803_7e23, Reason::Undecodable), // stxr w3, x3, [x17]
+    // 書き戻す形、符号の拡張、順序付き、排他、LSE は、どれも作らない。
+    // ベクトルも、照合した大きさまで、V0〜V7 で、書いた物だけを保存する
+    for (word, expected) in [
+        (0xf840_8623, Err(Access)),                 // ldr x3, [x17], #8
+        (0xf840_8e23, Err(Access)),                 // ldr x3, [x17, #8]!
+        (0xa8c1_0223, Err(Access)),                 // ldp x3, x0, [x17], #16
+        (0xf878_ca23, Err(Access)),                 // ldr x3, [x17, w24, sxtw]
+        (0xf878_4a23, Err(Access)),                 // ldr x3, [x17, w24, uxtw]
+        (0xc8df_fe23, Err(Access)),                 // ldar x3, [x17]
+        (0xc89f_fe23, Err(Access)),                 // stlr x3, [x17]
+        (0x3dc0_0223, Ok(())),                      // ldr q3, [x17]
+        (0x6d40_0223, Ok(())),                      // ldp d3, d0, [x17]
+        (0x3cf8_6a23, Err(GuestAccess)),            // ldr q3, [x17, x24]
+        (0x3dc0_0628, Err(GuestAccess)),            // ldr q8, [x17, #16]
+        (0x3dc0_0228, Err(Reason::VectorRegister)), // ldr q8, [x17]
+        (0x3d80_0223, Err(Reason::VectorRegister)), // str q3, [x17]
+        (0xad40_0223, Err(GuestAccess)),            // ldp q3, q0, [x17]
+        (0x5800_0003, Err(Access)),                 // ldr x3, .
+        (0xc85f_7e23, Err(Reason::Undecodable)),    // ldxr x3, [x17]
+        (0xc803_7e23, Err(Reason::Undecodable)),    // stxr w3, x3, [x17]
     ] {
         let base = Edit::of(&[NOP, NOP, SVC], false);
         let mut edit = base.with(&check(WRITE, 16, &[point(), copy(X0, X0)]));
         let at = edit.find(2, encode(&copy(X0, X0)));
         edit.words[at] = word;
         let result = edit.check().map_err(|refusal| refusal.reason);
-        assert_eq!(result, Err(reason), "{:?}", raw(word));
+        assert_eq!(result, expected, "{:?}", raw(word));
     }
 }
 
@@ -580,6 +586,31 @@ fn vector_registers_are_reached_only_at_fixed_places() {
             with(&[indexed(op, 3, X3, (OFFSET, X0), 0)]),
             Err(VectorAccess)
         );
+        let vector = |at| {
+            Insn::Access(Access {
+                op,
+                size: 4,
+                data: DataRegisters::Vector(0),
+                address: AddressMode::Offset {
+                    base: OFFSET,
+                    offset: at,
+                },
+                aligned: false,
+            })
+        };
+        let fill = Insn::Access(Access {
+            op: LOAD,
+            size: 4,
+            data: DataRegisters::Vector(0),
+            address: AddressMode::Offset {
+                base: OFFSET,
+                offset: 0,
+            },
+            aligned: false,
+        });
+        assert_eq!(with(&[fill, vector(496)]), Ok(()));
+        assert_eq!(with(&[fill, vector(512)]), Err(VectorAccess));
+        assert_eq!(with(&[fill, vector(-1)]), Err(VectorAccess));
     }
     let cases: [(&str, Reason, &[Insn]); 8] = [
         (

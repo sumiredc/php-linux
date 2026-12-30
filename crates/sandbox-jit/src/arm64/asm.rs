@@ -11,7 +11,8 @@ use crate::insn::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
+mod vector;
 
 /// 機械語を順に作る。位置は、先頭からのバイト数
 #[derive(Default)]
@@ -198,6 +199,11 @@ impl Assembler {
         }));
     }
 
+    /// B〜Q の読み書き。`size` は、バイト数の log2
+    pub fn access_vector(&mut self, op: AccessOp, size: u8, register: u8, base: Reg, offset: i32) {
+        self.access(op, size, DataRegisters::Vector(register), base, offset);
+    }
+
     /// `rn` の `low` ビット目からの `width` ビットを取り出す。
     pub fn extract(&mut self, op: BitfieldOp, rd: Reg, rn: Reg, low: u32, width: u32) {
         self.data(Data::Bitfield {
@@ -343,6 +349,15 @@ pub fn encode(insn: &Insn) -> u32 {
             rt,
             register: SystemRegister::Flags,
         } => 0xd51b_4200 | number(rt),
+        Insn::ReadSystem {
+            rt,
+            value: SystemValue::Register(SystemRegister::Fpsr),
+        } => 0xd53b_4420 | number(rt),
+        Insn::Float(float) => vector::encode_float(float),
+        Insn::Vector(vector) => vector::encode_vector(vector),
+        Insn::FloatVector(vector) => vector::encode_float_vector(vector),
+        Insn::Crypto(crypto) => vector::encode_crypto(crypto),
+        Insn::Structure(structure) => vector::encode_structure(structure),
         Insn::Access(access) if !access.aligned => encode_access(access),
         _ => panic!("符号化できない命令: {insn:?}"),
     }
@@ -357,6 +372,66 @@ fn encode_access(access: Access) -> u32 {
         ..
     } = access;
     let invalid = || -> ! { panic!("符号化できない読み書き: {access:?}") };
+    // LDR と STR の、レジスタより前の欄と、距離の単位
+    let single = |word: u32, address: AddressMode| {
+        let place = match address {
+            AddressMode::Offset { base, offset } => {
+                let place = match offset {
+                    // LDUR、STUR
+                    -256..256 => 0x3800_0000 | field(offset, 9) << 12,
+                    // LDR、STR の、大きさを単位にした距離
+                    _ if offset > 0 && offset % (1 << size) == 0 && offset >> size < 1 << 12 => {
+                        0x3900_0000 | ((offset >> size) as u32) << 10
+                    }
+                    _ => invalid(),
+                };
+                place | number_or_sp(base) << 5
+            }
+            // [Xn, Xm] と [Xn, Xm, LSL #size]
+            AddressMode::Indexed {
+                base,
+                index,
+                extend:
+                    Extend {
+                        signed: false,
+                        size: 3,
+                    },
+                amount,
+            } if amount == 0 || amount == size => {
+                let index = number(index) << 16 | u32::from(amount > 0) << 12;
+                0x3820_6800 | index | number_or_sp(base) << 5
+            }
+            _ => invalid(),
+        };
+        word | place
+    };
+    match data {
+        // B〜Q の LDR、STR
+        DataRegisters::Vector(register) if size <= 4 => {
+            let load = match op {
+                AccessOp::Store => 0,
+                AccessOp::Load => 1,
+                _ => invalid(),
+            };
+            let word = u32::from(size & 3) << 30 | 1 << 26 | u32::from(size >> 2) << 23;
+            return single(word | load << 22, address) | u32::from(register);
+        }
+        // S〜Q の LDP、STP
+        DataRegisters::VectorPair(first, second) => {
+            let (AccessOp::Store | AccessOp::Load, 2..=4, AddressMode::Offset { base, offset }) =
+                (op, size, address)
+            else {
+                invalid()
+            };
+            if offset % (1 << size) != 0 {
+                invalid();
+            }
+            let word = 0x2d00_0000 | u32::from(size - 2) << 30 | field(offset >> size, 7) << 15;
+            let word = word | u32::from(op == AccessOp::Load) << 22 | number_or_sp(base) << 5;
+            return word | u32::from(second) << 10 | u32::from(first);
+        }
+        _ => {}
+    }
     let op = match (op, size) {
         (AccessOp::Store, 0..=3) => 0,
         (AccessOp::Load, 0..=3) => 1,
@@ -365,18 +440,8 @@ fn encode_access(access: Access) -> u32 {
         _ => invalid(),
     };
     match (data, address) {
-        (DataRegisters::General(rt), AddressMode::Offset { base, offset }) => {
-            let word = u32::from(size) << 30 | op << 22;
-            let place = match offset {
-                // LDUR、STUR
-                -256..256 => 0x3800_0000 | field(offset, 9) << 12,
-                // LDR、STR の、大きさを単位にした距離
-                _ if offset > 0 && offset % (1 << size) == 0 && offset >> size < 1 << 12 => {
-                    0x3900_0000 | ((offset >> size) as u32) << 10
-                }
-                _ => invalid(),
-            };
-            word | place | number_or_sp(base) << 5 | number(rt)
+        (DataRegisters::General(rt), _) => {
+            single(u32::from(size) << 30 | op << 22, address) | number(rt)
         }
         // LDP、STP、LDPSW
         (DataRegisters::GeneralPair(rt, rt2), AddressMode::Offset { base, offset })
@@ -389,23 +454,6 @@ fn encode_access(access: Access) -> u32 {
             };
             let word = 0x2900_0000 | form << 30 | load << 22 | field(offset >> size, 7) << 15;
             word | number(rt2) << 10 | number_or_sp(base) << 5 | number(rt)
-        }
-        // [Xn, Xm] と [Xn, Xm, LSL #size]
-        (
-            DataRegisters::General(rt),
-            AddressMode::Indexed {
-                base,
-                index,
-                extend:
-                    Extend {
-                        signed: false,
-                        size: 3,
-                    },
-                amount,
-            },
-        ) if amount == 0 || amount == size => {
-            let word = 0x3820_6800 | u32::from(size) << 30 | op << 22 | number(index) << 16;
-            word | u32::from(amount > 0) << 12 | number_or_sp(base) << 5 | number(rt)
         }
         _ => invalid(),
     }

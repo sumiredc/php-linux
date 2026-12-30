@@ -11,10 +11,13 @@
 //!   書き込みの照合を通った番地は、読んでもよい。条件分岐の予測が外れて先へ進んだ間も、番地は「TLB にあるページ
 //!   (空きなら 0) + 4096 未満 + 照合した大きさ」に収まる。
 //! - ベクトルレジスタには、[`state::VECTOR_REGISTERS`] から決まった距離の、V0〜V31 に収まる番地だけで触る。
-//!   ホストの V レジスタを使う命令は通さない。そのため、そこに残った値はゲストに届かない。
+//! - ホストの V レジスタは V0〜V7 だけを使い、このブロックで全体に書いた物だけを読む。そのため、Rust や前のブロックが
+//!   残した値はゲストに届かず、呼び出し側のために残す V8〜V15 も変わらない ([`vector`])。
+//! - FPCR と FPSR には書かない。ホストの値は [`super::stubs::enter`] が元に戻す。
+//! - ホストにない拡張の命令は通さない。
 //! - 他のメモリは、[`crate::state`] の表で許した欄と、割り込みのワードだけを触る。
 //! - ホストの番地と残りは、ゲストのレジスタ、フラグ、分岐の条件に入らない。
-//! - X18、X25 (状態)、X28、X29、SP を書かず、X25 の他は読みもしない。残りは、課金と払い戻しだけで変わる。
+//! - X18、X25 (状態)、SP を書かず、X25 の他は読みもしない。残りは、課金と払い戻しだけで変わる。
 //! - 先頭で必ず課金し、足りなければ何もせずに戻る。どの繰り返しも先頭を通り、割り込みを確かめ、1 回につき 1 以上減る。
 //!   他のブロックへも、同じページの前方の他は、割り込みを確かめてから進む。
 //! - 無条件の分岐の直後は [`SPECULATION_BARRIER`] で、投機実行がそのまま先へ進んでも止まる。
@@ -35,7 +38,7 @@
 //!   メモリだけを指し、書けるページは読める。機械語が動く間は変えない
 //! - [`state::INTERRUPT_WORD`] は、読める 4 バイトを指す。[`state::VECTOR_REGISTERS`] は、ゲストの V0〜V31 だけの
 //!   512 バイトを指す。[`state::COUNTER`] に番地を入れない
-//! - ブロックに入るとき、[`STATE`] と [`BUDGET`] を置き、[`home`] のレジスタと NZCV にゲストの値を置く
+//! - ブロックに入るとき、[`STATE`] と [`BUDGET`] を置き、[`home`] と NZCV にゲストの値を置く
 //! - 入るときの残りは 0 以上。負の数から引くと、あふれて正になり、残りがあると見なされうる
 //!
 //! # 仕組み
@@ -60,7 +63,7 @@
 use std::mem::{offset_of, size_of};
 use std::ops::Range;
 
-use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE, home};
+use super::registers::{ARGUMENT, BUDGET, REASON, SCRATCH, STATE, holds_guest, home};
 use super::*;
 use crate::block::{ExitReason, MAX_CODE, MAX_INSNS, Stub, Translation};
 use crate::decode::decode;
@@ -72,6 +75,7 @@ use crate::state::{self, TLB_SETS, TLB_WAYS, TlbEntry};
 
 #[cfg(test)]
 mod tests;
+mod vector;
 
 /// 1 度に照合できる大きさ。DC ZVA の 64 バイトが最大
 const MAX_CHECKED: u64 = 64;
@@ -116,6 +120,8 @@ pub enum Reason {
     ReservedRegister,
     /// ゲストの値でない物を、計算、保存、分岐の条件に使う
     HostValue,
+    /// 使ってはならない V レジスタか、全体を書く前に読む
+    VectorRegister,
     /// 許していない状態の欄か、変換器が作らない形のアクセス
     Access,
     /// TLB の照合が決まった形でない
@@ -150,7 +156,18 @@ pub fn verify(
     metered: bool,
     links: Range<u32>,
 ) -> Result<(), Refusal> {
-    Verifier::new(pc, translation, metered, links)?.run()
+    verify_for(extensions(), pc, translation, metered, links)
+}
+
+/// ホストの拡張が `host` のときの [`verify()`]
+fn verify_for(
+    host: Features,
+    pc: u64,
+    translation: &Translation,
+    metered: bool,
+    links: Range<u32>,
+) -> Result<(), Refusal> {
+    Verifier::new(host, pc, translation, metered, links)?.run()
 }
 
 /// ゲストの値の番号。同じ番号なら、同じ値
@@ -270,8 +287,10 @@ impl Guest {
 /// ある語の直前の状態
 #[derive(Clone, Copy, Debug)]
 struct State {
-    /// X0〜X30。[`home`] のレジスタは、いつも [`Value::Guest`]
+    /// X0〜X30。[`holds_guest`] のレジスタは、いつも [`Value::Guest`]
     registers: [Value; 31],
+    /// 全体を書いた、ホストの V レジスタ
+    vectors: vector::Written,
     /// この語が課金で、直後に残りの試験が要る
     charged: Option<usize>,
     /// この語の課金で、残りが足りなかった。[`Stub::Budget`] で戻る他はない
@@ -287,7 +306,7 @@ struct State {
 /// `reg` の欄。触ってはならないレジスタなら Err
 fn place_of(reg: Reg) -> Checked<usize> {
     match reg {
-        Reg::X(number) if home(reg) || SCRATCH.contains(&reg) => Ok(number.into()),
+        Reg::X(number) if holds_guest(reg) || SCRATCH.contains(&reg) => Ok(number.into()),
         _ => Err(Reason::ReservedRegister),
     }
 }
@@ -421,6 +440,7 @@ fn refuse<T>(index: usize, reason: Reason) -> Result<T, Refusal> {
 
 impl<'a> Verifier<'a> {
     fn new(
+        host: Features,
         pc: u64,
         translation: &'a Translation,
         metered: bool,
@@ -440,7 +460,7 @@ impl<'a> Verifier<'a> {
         let code: Vec<_> = code.iter().map(|word| u32::from_le_bytes(*word)).collect();
         let count = code.len();
         let stubs = read_stubs(translation, &code)?;
-        let words = read_words(&code, &stubs, extensions())?;
+        let words = read_words(&code, &stubs, host)?;
         let mut verifier = Self {
             pc,
             translation,
@@ -519,12 +539,13 @@ impl<'a> Verifier<'a> {
     fn entry(&mut self) -> State {
         let mut registers = [Value::Unknown; 31];
         for (number, value) in registers.iter_mut().enumerate() {
-            if home(Reg::X(number as u8)) {
+            if holds_guest(Reg::X(number as u8)) {
                 *value = Value::Guest(self.fresh());
             }
         }
         State {
             registers,
+            vectors: vector::Written::default(),
             charged: None,
             exhausted: None,
             quiet: false,
@@ -628,6 +649,7 @@ impl<'a> Verifier<'a> {
         for (old, new) in old.registers.iter_mut().zip(new.registers) {
             *old = merge.value(*old, new);
         }
+        old.vectors = old.vectors.common(new.vectors);
         old.quiet &= new.quiet;
         old.floor = old.floor.max(new.floor);
         old.insn = old.insn.filter(|_| old.insn == new.insn);
@@ -772,9 +794,13 @@ impl<'a> Verifier<'a> {
         let metered = self.translation.metered;
         let is = |value, expected| matches!(value, Value::Guest(Guest { known: Some(known), .. }) if known == expected);
         let correct = match stub {
-            // SVC はブロックの最後の命令。他の理由はホストの番地を渡すため、専用の共通コードが入れる
+            // ブロックの最後の命令の後に戻る。他の理由はホストの番地を渡すため、専用の共通コードが入れる
             Stub::Exit => {
-                is(state.value(REASON)?, ExitReason::Syscall as u64)
+                // SVC と、FPCR か FPSR への書き込み
+                let reason = state.value(REASON)?;
+                [ExitReason::Syscall, ExitReason::Control, ExitReason::Status]
+                    .into_iter()
+                    .any(|known| is(reason, known as u64))
                     && is(argument, self.pc.wrapping_add(4 * insns as u64))
                     && state.floor < insns
                     && (!metered || state.insn == Some(insns - 1))
@@ -816,13 +842,17 @@ impl<'a> Verifier<'a> {
             }
             Insn::ReadSystem {
                 rt,
-                value: SystemValue::Register(SystemRegister::Flags),
+                value: SystemValue::Register(SystemRegister::Flags | SystemRegister::Fpsr),
             } => state.write(rt, Value::Guest(self.fresh())),
             Insn::WriteSystem {
                 rt,
                 register: SystemRegister::Flags,
             } => state.guest(rt).map(|_| ()),
             Insn::Access(access) => self.access(access, state),
+            Insn::Structure(structure) => self.structure(structure, state),
+            Insn::Float(_) | Insn::Vector(_) | Insn::FloatVector(_) | Insn::Crypto(_) => {
+                self.vector(insn, state)
+            }
             _ => Err(Reason::Undecodable),
         }
     }
@@ -840,13 +870,10 @@ impl<'a> Verifier<'a> {
         };
         let load = op != AccessOp::Store;
         let whole = size == 3 && matches!(op, AccessOp::Load | AccessOp::Store);
-        let (first, second) = match data {
-            DataRegisters::General(first) => (first, None),
-            DataRegisters::GeneralPair(first, second) => (first, Some(second)),
-            DataRegisters::Vector(_) | DataRegisters::VectorPair(..) => {
-                return Err(Reason::Access);
-            }
-        };
+        let pair = matches!(
+            data,
+            DataRegisters::GeneralPair(..) | DataRegisters::VectorPair(..)
+        );
         // 書き戻す形と、pc からの距離の形は、どこにも使わない
         let (base, index, offset) = match address {
             AddressMode::Offset { base, offset } => (base, None, offset),
@@ -862,9 +889,12 @@ impl<'a> Verifier<'a> {
             } => (base, Some((index, amount)), 0),
             _ => return Err(Reason::Access),
         };
-        let bytes = i64::from(1 + u8::from(second.is_some())) << size;
+        let bytes = i64::from(1 + u8::from(pair)) << size;
         if base == STATE {
-            if !whole || second.is_some() {
+            let DataRegisters::General(first) = data else {
+                return Err(Reason::Access);
+            };
+            if !whole {
                 return Err(Reason::Access);
             }
             let Some((index, amount)) = index else {
@@ -879,15 +909,15 @@ impl<'a> Verifier<'a> {
         }
         match state.value(base)? {
             Value::InterruptPointer => {
-                let word = op == AccessOp::Load && size == 2 && offset == 0;
-                if !word || second.is_some() || index.is_some() {
+                let word = op == AccessOp::Load && size == 2 && offset == 0 && index.is_none();
+                let (true, DataRegisters::General(first)) = (word, data) else {
                     return Err(Reason::Access);
-                }
+                };
                 return state.write(first, Value::Interrupt);
             }
             Value::Set { of } => {
                 let place = tlb_place(offset).filter(|_| load && whole && index.is_none());
-                let (Some(place), Some(second)) = (place, second) else {
+                let (Some(place), DataRegisters::GeneralPair(first, second)) = (place, data) else {
                     return Err(Reason::TlbCheck);
                 };
                 state.write(first, Value::Tag { of, place })?;
@@ -915,6 +945,15 @@ impl<'a> Verifier<'a> {
             }
             _ => return Err(Reason::GuestAccess),
         }
+        let (first, second) = match data {
+            DataRegisters::General(first) => (first, None),
+            DataRegisters::GeneralPair(first, second) => (first, Some(second)),
+            // 読むと、残りの上位は 0 になる
+            DataRegisters::Vector(first) => return state.vectors.transfer(load, [first]),
+            DataRegisters::VectorPair(first, second) => {
+                return state.vectors.transfer(load, [first, second]);
+            }
+        };
         for reg in [Some(first), second].into_iter().flatten() {
             if load {
                 let value = Value::Guest(self.fresh());
@@ -934,7 +973,10 @@ impl<'a> Verifier<'a> {
         let guest = is(state::THREAD_POINTER)
             || is(state::MONITOR_ADDRESS)
             || is(state::MONITOR_SIZE)
-            || slots.any(|reg| !home(reg) && state::register(reg).is_some_and(is));
+            || is(state::FP_CONTROL)
+            || is(state::FP_STATUS)
+            || is(state::SECOND_HITS)
+            || slots.any(|reg| home(reg).is_none() && state::register(reg).is_some_and(is));
         if !load {
             return if guest {
                 state.guest(rt).map(|_| ())

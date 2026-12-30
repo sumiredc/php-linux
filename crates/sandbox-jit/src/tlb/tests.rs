@@ -192,6 +192,33 @@ fn sets_hold_two_pages() {
     assert_eq!(lab.found(LOW + 2 * NEXT), [true, false]);
 }
 
+/// 当たる物をもう一度入れようとすると、2 つ目なら順だけを変え、次に戻るまでの数を入れ直す。
+#[test]
+fn hot_second_ways_come_first() {
+    let mut lab = Lab::new();
+    let set = state::tlb_set(LOW >> PAGE_BITS);
+    assert!(lab.fill(LOW, 8, true));
+    assert!(lab.fill(LOW + NEXT, 8, true));
+    let [first, second] = lab.state.tlb[set];
+    for (address, write, expected) in [
+        (LOW, false, [second, first]),
+        (LOW, true, [second, first]),
+        (LOW + NEXT, true, [first, second]),
+    ] {
+        lab.state.second_hits = u64::MAX;
+        assert!(lab.fill(address, 8, write));
+        assert_eq!(lab.state.tlb[set], expected);
+        assert_eq!(lab.state.second_hits, SECOND_HITS);
+    }
+    // 触れる向きが違えば、順を変えるだけでは済まない
+    lab.map(0, 0, RW ^ PTE_WRITE);
+    lab.tlb.flush(lab.state, Flush::All);
+    assert!(lab.fill(LOW, 8, false) && lab.fill(LOW + 1, 1, false));
+    lab.state.tlb[set].swap(0, 1);
+    assert!(!lab.fill(LOW, 8, true));
+    assert_eq!(lab.found(LOW), [true, false]);
+}
+
 #[test]
 fn flushes_drop_what_they_cover() {
     let page = |at: u64| LOW + 4096 * at;

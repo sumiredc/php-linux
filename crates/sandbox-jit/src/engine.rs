@@ -42,7 +42,7 @@
 //!
 //! x86_64 では、ゲストの丸めは、入るたびに FPCR から MXCSR に入れる。起きた例外は MXCSR のフラグに残し、出た後に FPSR に足す。
 //! Rust と C のコードには、[`crate::x86::stubs::enter`] が、いつも元の MXCSR に戻して返す。FPCR と FPSR に書く
-//! 命令では、一度ここに戻る。aarch64 は、浮動小数点をまだ変換しない (#64)。
+//! 命令では、一度ここに戻る。aarch64 では、[`crate::arm64::stubs::enter`] が、ホストの FPCR と FPSR を同じように入れ替えて戻す。
 //!
 //! # 出来事
 //!
@@ -74,6 +74,12 @@ const WORTHWHILE: u64 = 1 << 26;
 const PATIENCE: u32 = 256;
 /// 控えるのをやめるまでに動かす命令の数。kwemu で 10 秒ほど。後で動く普通のプログラムも、それまでは遅い
 const CALM: u64 = 1 << 27;
+
+/// 残りが途中で尽きるブロックの、1 命令ごとに引く版を、何回目に作るか。それまでは kwemu で済ませる。
+///
+/// 尽きるのは `kw_run` 1 回につき 1 度で、残りは [`MAX_INSNS`] より少ない。aarch64 では、作るのに約 15 µs、kwemu で
+/// 済ませるのに約 0.5 µs かかり、多くのブロックでは 1、2 度しか起きない
+const METERED_FROM: u8 = if cfg!(target_arch = "aarch64") { 33 } else { 1 };
 
 pub struct Engine {
     pub area: CodeArea,
@@ -447,7 +453,12 @@ impl Engine {
                 metered: Metered::Made(metered),
             } => return Plan::Block(metered),
             Code::Whole {
-                metered: Metered::Unmade,
+                metered: Metered::Unmade(times),
+            } if times + 1 < METERED_FROM && self.translate_from > 1 => {
+                self.blocks.set_metered(index, Metered::Unmade(times + 1));
+            }
+            Code::Whole {
+                metered: Metered::Unmade(_),
             } => {
                 let words = self.versions.words(version, run.pc);
                 return self.translate_metered(index, &words.as_slice()[..insns.into()], run);
@@ -482,7 +493,7 @@ impl Engine {
             Ok(placed) => (
                 placed.code,
                 Code::Whole {
-                    metered: Metered::Unmade,
+                    metered: Metered::Unmade(0),
                 },
             ),
             Err(Unplaced::Full) => return self.reset(run),

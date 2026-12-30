@@ -1,5 +1,6 @@
 //! 共通コードと出入口を、手書きの短いブロックで動かす。
 
+use std::cell::Cell;
 use std::io::{self, Write};
 use std::mem::offset_of;
 use std::ptr;
@@ -185,9 +186,8 @@ fn guest_registers_go_in_and_out() {
         let tpidr = state::THREAD_POINTER;
         block.asm.store(SCRATCH[2], STATE, tpidr);
         if change {
-            for number in 0..31 {
-                let reg = Reg::X(number);
-                if registers::home(reg) {
+            for reg in (0..31).map(Reg::X).chain([Reg::Sp]) {
+                if let Some(reg) = registers::home(reg) {
                     block.asm.add_sub(false, reg, reg, one);
                 }
             }
@@ -203,7 +203,8 @@ fn guest_registers_go_in_and_out() {
         assert_eq!(state.thread_pointer, 0x9000_0000);
         assert_eq!(state.flags, if change { 0 } else { 0x9000_0000 });
         for (index, value) in state.registers.iter().enumerate() {
-            let changed = change && index < 31 && registers::home(Reg::X(index as u8));
+            let reg = [Reg::X(index as u8), Reg::Sp][index / 31];
+            let changed = change && registers::home(reg).is_some();
             assert_eq!(*value, guest(index) + u64::from(changed), "X{index}");
         }
     }
@@ -225,7 +226,7 @@ fn the_callers_values_do_not_reach_a_block() {
             "stp x27, x28, [sp, #80]",
             "mov x4, #0x5ec2",
             "mov x16, x4", "mov x17, x4", "mov x24, x4", "mov x25, x4",
-            "mov x26, x4", "mov x27, x4", "mov x28, x4",
+            "mov x26, x4", "mov x27, x4", "mov x28, x4", "mov x29, x4",
             "bl {enter}",
             "ldp x27, x28, [sp, #80]",
             "ldp x25, x26, [sp, #64]",
@@ -241,7 +242,7 @@ fn the_callers_values_do_not_reach_a_block() {
     let mut machine = Machine::new();
     let mut block = Block::default();
     // X16 はブロックの番地。X25 と X26 は決まった値
-    let seen = [16, 17, 24, 25, 26, 27, 28];
+    let seen = [16, 17, 24, 25, 26, 27];
     for (index, reg) in seen.into_iter().enumerate() {
         block.asm.store(Reg::X(reg), STATE, 128 + 8 * index as i32);
     }
@@ -258,7 +259,7 @@ fn the_callers_values_do_not_reach_a_block() {
     // 欄は reserved の中
     let start = (state::BASE + 128 - offset_of!(State, reserved)) / 8;
     let state = machine.area.state();
-    let expected = [code, 0, 0, base, BUDGET_GIVEN as u64, 0, 0];
+    let expected = [code, 0, 0, base, BUDGET_GIVEN as u64, 0];
     assert_eq!(state.reserved[start..start + seen.len()], expected);
     state.reserved.fill(0);
 }
@@ -267,8 +268,8 @@ fn the_callers_values_do_not_reach_a_block() {
 #[test]
 fn registers_are_cleared_right_before_the_call() {
     // SAFETY: enter は、これより長い
-    let code = unsafe { std::slice::from_raw_parts((enter as *const u32).add(11), 25) };
-    let cleared = (0..16).chain(19..25).chain(27..29);
+    let code = unsafe { std::slice::from_raw_parts((enter as *const u32).add(20), 26) };
+    let cleared = (0..16).chain(19..25).chain(27..30);
     // MOV Xn, XZR と BLR X17
     let expected: Vec<_> = cleared
         .map(|n| 0xaa1f_03e0 | n)
@@ -324,7 +325,9 @@ fn the_callers_registers_are_preserved() {
     }
     let mut machine = Machine::new();
     let mut block = Block::default();
-    let used = (0..31).map(Reg::X).filter(|reg| registers::home(*reg));
+    let used = (0..31)
+        .map(Reg::X)
+        .filter(|reg| registers::holds_guest(*reg));
     for reg in used.chain(SCRATCH) {
         block.asm.set(reg, 0xdead_beef_dead_beef);
     }
@@ -560,6 +563,35 @@ fn rewritten_code_runs_at_once() {
     let (idc, dic) = (cache >> 28 & 1, cache >> 29 & 1);
     let line = format!("CTR_EL0 {cache:#x}: IDC {idc}、DIC {dic}\n");
     io::stderr().write_all(line.as_bytes()).unwrap();
+    rewrite();
+}
+
+thread_local! {
+    /// `CTR_EL0` のうち、0 と見なすビット
+    pub(super) static IGNORED_COHERENCE: Cell<u64> = const { Cell::new(0) };
+}
+
+/// IDC と DIC が 0 の CPU と見なし、DC CVAU と IC IVAU の道を必ず動かす。CI の CPU はどちらも 1 なので、これがないと動かない。
+///
+/// ただし、キャッシュが追従する CPU では、保守を忘れても失敗しない。行の範囲は [`every_line_is_maintained`] で確かめる
+#[test]
+fn rewritten_code_runs_with_cache_maintenance() {
+    IGNORED_COHERENCE.set(3 << 28);
+    rewrite();
+}
+
+#[test]
+fn every_line_is_maintained() {
+    let found = |start: usize, len| lines(start as *const u8, len, 4).collect::<Vec<_>>();
+    assert_eq!(found(0x1000, 64), [0x1000]);
+    assert_eq!(found(0x1000, 65), [0x1000, 0x1040]);
+    assert_eq!(found(0x103c, 8), [0x1000, 0x1040]);
+    assert_eq!(found(0x103c, 4), [0x1000]);
+    assert!(found(0x1000, 0).is_empty());
+}
+
+/// 同じ番地に、違うブロックを繰り返し置いて動かす。
+fn rewrite() {
     let mut machine = Machine::new();
     let mut previous = None;
     assert!(!machine.area.is_fresh());
@@ -578,5 +610,206 @@ fn rewritten_code_runs_at_once() {
             assert_eq!(machine.run(code), end(ExitReason::Syscall, round));
             assert!(!machine.area.is_fresh());
         }
+    }
+}
+
+/// 呼び出し側の、FPCR、FPSR、V8〜V15 の下位
+type Floats = [u64; 10];
+
+/// `floats` の値を置いて [`enter`] を呼び、戻った後の値を `floats` に書く。元の値は戻す。
+#[unsafe(naked)]
+unsafe extern "C" fn enter_with(
+    entry: u64,
+    block: u64,
+    base: u64,
+    budget: i64,
+    floats: *mut Floats,
+) -> i64 {
+    std::arch::naked_asm!(
+        "sub sp, sp, #112",
+        "stp x29, x30, [sp]",
+        "stp x19, x20, [sp, #16]",
+        "stp d8, d9, [sp, #32]",
+        "stp d10, d11, [sp, #48]",
+        "stp d12, d13, [sp, #64]",
+        "stp d14, d15, [sp, #80]",
+        "mrs x5, fpcr",
+        "mrs x6, fpsr",
+        "stp x5, x6, [sp, #96]",
+        "mov x19, x4",
+        "ldp x5, x6, [x19]",
+        "msr fpcr, x5",
+        "msr fpsr, x6",
+        "ldp d8, d9, [x19, #16]",
+        "ldp d10, d11, [x19, #32]",
+        "ldp d12, d13, [x19, #48]",
+        "ldp d14, d15, [x19, #64]",
+        "bl {enter}",
+        "mrs x5, fpcr",
+        "mrs x6, fpsr",
+        "stp x5, x6, [x19]",
+        "stp d8, d9, [x19, #16]",
+        "stp d10, d11, [x19, #32]",
+        "stp d12, d13, [x19, #48]",
+        "stp d14, d15, [x19, #64]",
+        "ldp x5, x6, [sp, #96]",
+        "msr fpcr, x5",
+        "msr fpsr, x6",
+        "ldp d14, d15, [sp, #80]",
+        "ldp d12, d13, [sp, #64]",
+        "ldp d10, d11, [sp, #48]",
+        "ldp d8, d9, [sp, #32]",
+        "ldp x19, x20, [sp, #16]",
+        "ldp x29, x30, [sp]",
+        "add sp, sp, #112",
+        "ret",
+        enter = sym enter,
+    )
+}
+
+const TOWARD_ZERO: u64 = 3 << 22;
+const FLUSH_TO_ZERO: u64 = 1 << 24;
+const INEXACT: u64 = 1 << 4;
+
+/// どの道で戻っても、呼び出し側の FPCR、FPSR、V8〜V15 は元のままで、ゲストの例外は [`state::FP_HOST`] に残る。
+#[test]
+fn the_callers_floats_are_preserved_on_every_way_out() {
+    let mut machine = Machine::new();
+    // V0〜V7 を壊し、1 / 3 の丸めの結果を X1 に、入ったときの FPSR を X3 に入れる
+    let work = |block: &mut Block| {
+        for word in [
+            0xd53b_4423_u32, // mrs x3, fpsr
+            0xd280_0024,     // mov x4, #1
+            0xd280_0065,     // mov x5, #3
+            0x9e62_0080,     // scvtf d0, x4
+            0x9e62_00a7,     // scvtf d7, x5
+            0x1e67_1801,     // fdiv d1, d0, d7
+            0x9e66_0021,     // fmov x1, d1
+        ] {
+            block
+                .asm
+                .emit(crate::decode::decode(word, Features::NONE).unwrap());
+        }
+    };
+    let pc = |block: &mut Block, pc| {
+        block.asm.set(ARGUMENT, pc);
+    };
+    /// 戻り方の名前、割り込みがあるか、理由
+    type Way<'a> = (&'a str, bool, ExitReason, &'a dyn Fn(&mut Block));
+    let plain = |reason| move |block: &mut Block| block.leave(reason, 0);
+    let (syscall, control, status) = (
+        plain(ExitReason::Syscall),
+        plain(ExitReason::Control),
+        plain(ExitReason::Status),
+    );
+    let through = |stub| {
+        move |block: &mut Block| {
+            pc(block, TARGET);
+            block.jump(stub);
+        }
+    };
+    let (budget, looped, miss, step, dispatch) = (
+        through(Stub::Budget),
+        through(Stub::LoopInterrupt),
+        through(Stub::Miss),
+        through(Stub::Step),
+        through(Stub::Dispatch),
+    );
+    let link = |block: &mut Block| block.link(TARGET);
+    let ways: [Way; 11] = [
+        ("SVC", false, ExitReason::Syscall, &syscall),
+        ("FPCR への書き込み", false, ExitReason::Control, &control),
+        ("FPSR への書き込み", false, ExitReason::Status, &status),
+        ("命令数", false, ExitReason::Budget, &budget),
+        ("輪の割り込み", false, ExitReason::LoopInterrupt, &looped),
+        ("TLB の外れ", false, ExitReason::Miss, &miss),
+        ("1 命令", false, ExitReason::Step, &step),
+        ("表にない pc", false, ExitReason::Lookup, &dispatch),
+        ("割り込み", true, ExitReason::Interrupt, &dispatch),
+        ("連結の先がない", false, ExitReason::Lookup, &link),
+        ("連結の先の割り込み", true, ExitReason::Interrupt, &link),
+    ];
+    let third = 1.0_f64 / 3.0;
+    for (name, interrupted, reason, leave) in ways {
+        let mut block = Block::default();
+        work(&mut block);
+        leave(&mut block);
+        let code = machine.place(block);
+        crate::arm64::stubs::synchronize();
+        let entry = machine.area.entry();
+        let base = ptr::from_mut(machine.area.state()) as u64 + state::BASE as u64;
+        for guest in [0, TOWARD_ZERO, 2 << 22, FLUSH_TO_ZERO] {
+            for host in [
+                [0, 0],
+                [TOWARD_ZERO, 0x1f],
+                [0, INEXACT],
+                [FLUSH_TO_ZERO, 1],
+            ] {
+                *machine.interrupt = u32::from(interrupted);
+                machine.area.state().fp_host = guest;
+                let before: Floats = std::array::from_fn(|at| match at {
+                    0 | 1 => host[at],
+                    _ => 0x0123_4567_89ab_cd00 + at as u64,
+                });
+                let mut after = before;
+                // SAFETY: run と同じ引数で、同期も済んでいる
+                unsafe { enter_with(entry, code, base, 9, &raw mut after) };
+                assert_eq!(after, before, "{name} {guest:#x} {host:x?}");
+                let state = machine.area.state();
+                assert_eq!(state.exit_reason, reason as u64, "{name}");
+                assert_eq!(state.fp_host, INEXACT, "{name} {guest:#x} {host:x?}");
+                let expected = third.to_bits();
+                assert_eq!(state.registers[1], expected, "{name} {guest:#x}");
+                assert_eq!(state.registers[3], 0, "{name}");
+            }
+        }
+        *machine.interrupt = 0;
+    }
+}
+
+/// ゲストの FPCR の、丸め方と FZ がホストで効く。例外で止まるビットなどは入れない。
+#[test]
+fn the_guests_control_is_used() {
+    use crate::arm64::translate::{collect_float_flags, set_rounding};
+    let mut machine = Machine::new();
+    let mut block = Block::default();
+    for word in [
+        0x9e67_0020_u32, // fmov d0, x1
+        0x9e67_0041,     // fmov d1, x2
+        0x1e61_2800,     // fadd d0, d0, d1
+        0x9e66_0003,     // fmov x3, d0
+    ] {
+        block
+            .asm
+            .emit(crate::decode::decode(word, Features::NONE).unwrap());
+    }
+    block.leave(ExitReason::Syscall, 0);
+    let code = machine.place(block);
+    let one = 1.0_f64.to_bits();
+    // 丸めの分かれる小さい数と、非正規化数
+    let (tiny, denormal) = (1e-30_f64.to_bits(), 1_u64);
+    let cases = [
+        (0, one, tiny, one, INEXACT),
+        (1 << 22, one, tiny, one + 1, INEXACT),
+        (2 << 22, one, tiny, one, INEXACT),
+        (TOWARD_ZERO, one, tiny, one, INEXACT),
+        (1 << 22, denormal, denormal, 2, 0),
+        (FLUSH_TO_ZERO, denormal, denormal, 0, 1 << 7),
+        // 全てのビット。上向きでも下向きでもない 0 への丸めと FZ
+        (u64::MAX, denormal, denormal, 0, 1 << 7),
+    ];
+    for (control, x1, x2, result, flags) in cases {
+        let state = machine.area.state();
+        state.registers[1] = x1;
+        state.registers[2] = x2;
+        state.fp_control = control;
+        state.fp_status = 1;
+        set_rounding(state);
+        assert_eq!(state.fp_host & !u64::from(crate::insn::FPCR_MASK), 0);
+        machine.run(code);
+        let state = machine.area.state();
+        collect_float_flags(state);
+        assert_eq!(state.registers[3], result, "{control:#x}");
+        assert_eq!(state.fp_status, flags | 1, "{control:#x}");
     }
 }

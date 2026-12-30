@@ -51,141 +51,133 @@ mod linked {
 
     const INSTRUCTIONS: &[Case] = &[
         Case {
-            kwemu_per_round: || common_kwemu(13, 0),
+            kwemu_per_round: || Some(0),
             ..Case::new("integer")
         },
         Case {
-            // ページをまたぐ読み書きが 3 つ。aarch64 では、ベクトルの即値と複写の 8 つも
-            kwemu_per_round: || vector_kwemu(5, 3, 8 + 3),
+            // ページをまたぐ読み書きが 3 つ
+            kwemu_per_round: || vector_kwemu(3),
             ..Case::new("memory")
         },
         Case {
             // 実行したページへの書き込みと、DC CVAU と IC IVAU が 2 つずつ
-            kwemu_per_round: || common_kwemu(3, 6),
+            kwemu_per_round: || Some(6),
             ..Case::new("branch")
         },
         Case {
-            kwemu_per_round: || common_kwemu(1, 0),
+            kwemu_per_round: || Some(0),
             ..Case::new("control")
         },
         Case {
             // 実行したページへの書き込み
-            kwemu_per_round: || common_kwemu(1, 6),
+            kwemu_per_round: || Some(6),
             ..Case::new("rewrite")
         },
         // カーネルが書いた後の動き方は、機械語の割合では決まらない
         Case::new("read"),
         Case {
-            // 有効な拡張か kwemu の版で値が変わる ID レジスタ 3 つと、aarch64 では、FPCR と FPSR の読み書き 14 個
-            kwemu_per_round: || common_kwemu(4, if TRANSLATES_FLOATS { 3 } else { 3 + 14 }),
+            // 有効な拡張か kwemu の版で値が変わる ID レジスタ 3 つ
+            kwemu_per_round: || Some(3),
             ..Case::new("system")
         },
         Case {
-            kwemu_per_round: || common_kwemu(8, 0),
+            kwemu_per_round: || Some(0),
             ..Case::new("atomic")
         },
         Case {
-            // FZ が 1 の 1 周分、NaN と範囲の外の値
-            kwemu_per_round: || float_kwemu(92),
+            // x86_64 では、FZ が 1 の 1 周分、NaN と範囲の外の値
+            kwemu_per_round: || float_kwemu(92, 0),
             ..Case::new("float")
         },
         Case {
-            // aarch64 では、読み書きの他のベクトルの命令
-            kwemu_per_round: || vector_kwemu(2, 0, 55),
+            kwemu_per_round: || vector_kwemu(0),
             ..Case::new("vector")
         },
         Case {
-            // ページをまたぐ読み書き。aarch64 では、構造体の読み書き 36 個と、ベクトルの命令 10 個の全て
-            kwemu_per_round: || vector_kwemu(4, 4, 36 + 10),
+            // ページをまたぐ読み書き
+            kwemu_per_round: || vector_kwemu(4),
             ..Case::new("structure")
         },
         Case {
             source: |_| random::integer(24),
             // 始めの値の読み込みのうち、ページをまたぐ LDP
-            kwemu_per_round: || common_kwemu(24, 2),
+            kwemu_per_round: || Some(2),
             ..Case::new("random-integer")
         },
         Case {
             source: |_| random::float(16),
-            // NaN、範囲の外の値、FZ
-            kwemu_per_round: || float_kwemu(45),
+            // x86_64 では、NaN、範囲の外の値、FZ
+            kwemu_per_round: || float_kwemu(45, 1),
             ..Case::new("random-float")
         },
         Case {
             source: |_| random::vector(16),
-            // 始めの値の読み込みの、ページをまたぐ LDP。aarch64 では、16 組の 10 個ずつと、FPCR への 2 回ずつの書き込みも
-            kwemu_per_round: || vector_kwemu(16, 1, 1 + 16 * (10 + 2)),
+            // 始めの値の読み込みの、ページをまたぐ LDP
+            kwemu_per_round: || vector_kwemu(1),
             ..Case::new("random-vector")
         },
         Case {
             source: |_| random::arithmetic(43),
-            // 始めの値の読み込みの、ページをまたぐ LDP。aarch64 では、random-vector と同じ物も
-            kwemu_per_round: || vector_kwemu(43, 3, 3 + 43 * (10 + 2)),
+            // 始めの値の読み込みの、ページをまたぐ LDP
+            kwemu_per_round: || vector_kwemu(3),
             ..Case::new("random-arithmetic")
         },
         Case {
             source: |_| random::float_vector(16),
-            // NaN などの特別な値、FZ
-            kwemu_per_round: || float_kwemu(45),
+            // x86_64 では、NaN などの特別な値、FZ
+            kwemu_per_round: || float_kwemu(45, 1),
             ..Case::new("random-float-vector")
         },
         Case {
             source: |_| random::crypto(4),
             // random-vector と同じ物
-            kwemu_per_round: || crypto_kwemu(4, 1, 1 + 4 * (10 + 2)),
+            kwemu_per_round: || crypto_kwemu(1),
             ..Case::new("random-crypto")
         },
     ];
 
-    /// ケースの `others` 個の他に kwemu で動く、どのケースにも共通の命令の数。
-    ///
-    /// 周の始めと終わりと、`checks` 個の CHECK のそれぞれで、FPCR と FPSR を読み書きする。aarch64 では、まだ変換しない
-    fn common_kwemu(checks: u64, others: u64) -> Option<u64> {
-        let common = if TRANSLATES_FLOATS { 0 } else { 2 + 2 * checks };
-        Some(common + others)
-    }
-
-    /// 浮動小数点を全て変換できるホストだけで確かめるケースの、kwemu で動いてよい命令の数
-    fn float_kwemu(insns: u64) -> Option<u64> {
+    /// 浮動小数点のあるケースで、kwemu で動いてよい命令の数。x86_64 は、特別な値を kwemu に任せる
+    fn float_kwemu(x86_64: u64, aarch64: u64) -> Option<u64> {
+        let insns = if cfg!(target_arch = "x86_64") {
+            x86_64
+        } else {
+            aarch64
+        };
         translates_floats().then_some(insns)
     }
 
-    /// 浮動小数点の、どの命令も変換するホストか。x86_64 でも、CPU か OS が対応しなければ、一部を kwemu に任せる
+    /// 浮動小数点の、どの命令も変換するホストか。CPU か OS が対応しなければ、一部を kwemu に任せる
     fn translates_floats() -> bool {
         #[cfg(target_arch = "x86_64")]
         return is_x86_feature_detected!("sse4.1")
             && is_x86_feature_detected!("avx")
             && is_x86_feature_detected!("fma")
             && is_x86_feature_detected!("f16c");
-        #[cfg(not(target_arch = "x86_64"))]
-        false
+        #[cfg(target_arch = "aarch64")]
+        std::arch::is_aarch64_feature_detected!("jsconv")
     }
 
-    /// ベクトルの命令があるケースの、[`common_kwemu`]。`others` に、x86_64 の数か、まだ変換しない aarch64 (#64) の数を渡す。
-    ///
-    /// x86_64 では、SSSE3 と SSE4.1 のないホストなら確かめない
-    fn vector_kwemu(checks: u64, x86_64: u64, aarch64: u64) -> Option<u64> {
+    /// ベクトルの命令があるケースの、kwemu で動いてよい命令の数。要る拡張のないホストなら確かめない
+    fn vector_kwemu(insns: u64) -> Option<u64> {
         #[cfg(target_arch = "x86_64")]
-        if !(is_x86_feature_detected!("ssse3") && is_x86_feature_detected!("sse4.1")) {
-            return None;
-        }
-        common_kwemu(checks, if TRANSLATES_FLOATS { x86_64 } else { aarch64 })
+        let translates = is_x86_feature_detected!("ssse3") && is_x86_feature_detected!("sse4.1");
+        #[cfg(target_arch = "aarch64")]
+        let translates = std::arch::is_aarch64_feature_detected!("dotprod");
+        translates.then_some(insns)
     }
 
-    /// 暗号の命令があるケースの、[`vector_kwemu`]。x86_64 では、AES-NI、PCLMULQDQ、SHA-NI のないホストなら確かめない
-    fn crypto_kwemu(checks: u64, x86_64: u64, aarch64: u64) -> Option<u64> {
+    /// 暗号の命令があるケースの、[`vector_kwemu`]
+    fn crypto_kwemu(insns: u64) -> Option<u64> {
         #[cfg(target_arch = "x86_64")]
-        if !(is_x86_feature_detected!("aes")
+        let translates = is_x86_feature_detected!("aes")
             && is_x86_feature_detected!("pclmulqdq")
-            && is_x86_feature_detected!("sha"))
-        {
-            return None;
-        }
-        common_kwemu(checks, if TRANSLATES_FLOATS { x86_64 } else { aarch64 })
+            && is_x86_feature_detected!("sha");
+        #[cfg(target_arch = "aarch64")]
+        let translates = std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("sha2")
+            && std::arch::is_aarch64_feature_detected!("sha3");
+        translates.then_some(insns)
     }
-
-    /// FPCR と FPSR の読み書きと、FMOV などを変換するホストか (#64)
-    const TRANSLATES_FLOATS: bool = cfg!(target_arch = "x86_64");
 
     impl Case {
         const fn new(name: &'static str) -> Self {

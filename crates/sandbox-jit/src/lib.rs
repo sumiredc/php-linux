@@ -37,6 +37,7 @@ use x86 as host;
 use std::cell::{Cell, RefCell};
 use std::io;
 
+pub use features::Features;
 pub use guest::Guest;
 
 /// VM 1 つの JIT。
@@ -71,15 +72,24 @@ pub enum Flush {
 pub struct Settings {
     /// 何回目の実行からブロックを変換するか。それまでは kwemu で動かす。1 なら初回から、0 なら変換しない
     pub translate_from: u32,
+    /// ホストの CPU にないことにする拡張。拡張のない CPU での動作を確かめる、テスト用の設定
+    pub absent: Features,
 }
 
 impl Settings {
     /// 初回の実行から変換する。1 度しか動かないコードも変換器に通す、テスト用の設定
-    pub const FIRST_RUN: Self = Self { translate_from: 1 };
+    pub const FIRST_RUN: Self = Self::from_run(1);
     /// 1、2 度しか動かないコードが多いため、変換の手間に見合う物だけを変換する。値は go-linux の x86_64 と同じ
-    pub const REPEATED: Self = Self { translate_from: 4 };
+    pub const REPEATED: Self = Self::from_run(4);
     /// 全て kwemu で動かす
-    pub const NEVER: Self = Self { translate_from: 0 };
+    pub const NEVER: Self = Self::from_run(0);
+
+    const fn from_run(translate_from: u32) -> Self {
+        Self {
+            translate_from,
+            absent: Features::NONE,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -180,7 +190,7 @@ impl Jit {
                 return Ok(false);
             };
             let mut engine = self.engine.borrow_mut();
-            engine.features = host::usable(features);
+            engine.features = host::usable(features).without(self.settings.absent);
             engine.flush(Flush::All);
         }
         Ok(true)

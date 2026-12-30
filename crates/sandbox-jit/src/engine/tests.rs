@@ -274,6 +274,25 @@ fn false_budgets_are_survived() {
     }
 }
 
+/// ブロックの途中で尽きるとき、aarch64 では、続けて起きるまで 1 命令ごとに引く版を作らない。どちらで動いても同じ所で止まる。
+#[test]
+fn rare_ends_are_left_to_kwemu() {
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    machine.engine.translate_from = 2;
+    machine.code(0, &[NOP, NOP, NOP, SVC]);
+    for _ in 0..3 {
+        machine.run(PC0, 100);
+    }
+    let kwemu = [(); 40].map(|()| {
+        let (actual, stats) = machine.counted(PC0, 2);
+        assert_eq!(actual, end(KIND_BUDGET, PC0 + 8, 0, 2));
+        stats.kwemu
+    });
+    let left = kwemu.iter().take_while(|count| **count == 2).count();
+    assert_eq!(left, usize::from(METERED_FROM - 1));
+    assert!(kwemu[left..].iter().all(|count| *count == 0), "{kwemu:?}");
+}
+
 /// 内容が変われば、フラッシュの後は新しい物が動く。元に戻れば、前の物を使う。
 #[test]
 fn changed_code_is_translated_again() {
@@ -391,16 +410,17 @@ fn a_full_code_area_starts_over() {
     assert!(machine.engine.area.next() - empty < 1024);
 }
 
-/// ホストに CRC32 の命令がなければ、その命令だけを kwemu に任せる。LSE は、ホストになくても変換する。
+/// ホストに CRC32 などの命令がなければ、その命令だけを kwemu に任せる。LSE は、ホストになくても変換する。
 #[test]
 fn missing_host_extensions_are_left_to_kwemu() {
     use crate::arm64::usable_with;
     const CRC32X: u32 = 0x9ac3_4c41; // crc32x w1, w2, x3
     let guest = Features::from_bits(u64::MAX);
-    assert_eq!(usable_with(guest, Features::CRC32), guest);
+    assert_eq!(usable_with(guest, guest), guest);
     let without = guest.without(Features::CRC32);
-    assert_eq!(usable_with(guest, Features::NONE), without);
-    assert!(without.contains(Features::LSE) && !without.contains(Features::CRC32));
+    assert_eq!(usable_with(guest, without), without);
+    assert!(usable_with(guest, Features::NONE).contains(Features::LSE));
+    assert!(!usable_with(guest, Features::NONE).contains(Features::AES));
     let mut machine = Machine::new(1, Limits::DEFAULT);
     machine.engine.features = without;
     machine.code(0, &[NOP, CRC32X, NOP, SVC]);
@@ -767,6 +787,30 @@ fn chained_loops_see_interrupts() {
         raise(0);
         assert_eq!(machine.run(end.pc, 100).left, 0);
     }
+}
+
+/// TLB の組の 2 つ目にばかり当たる輪は、少し後で 1 つ目に当たるようになる。x86_64 では、入れた順のままにする。
+#[test]
+fn hot_pages_move_to_the_first_way() {
+    let mut machine = Machine::new(3, Limits::DEFAULT);
+    machine.map(1, 1, LEAF);
+    machine.code(0, &[LOAD, b(-1)]);
+    machine.code(1024, &[7]);
+    machine.put(REGS + 8 * 8, PC0 + 4096);
+    machine.run(PC0, 100);
+    let page = (PC0 >> 12) + 1;
+    let set = &mut machine.engine.area.state().tlb[state::tlb_set(page)];
+    assert_eq!(set[0].read_tag, page);
+    set.swap(0, 1);
+    let (end, stats) = machine.counted(PC0, 10_000);
+    assert_eq!(
+        (end.kind, end.retired, stats.kwemu),
+        (KIND_BUDGET, 10_000, 0)
+    );
+    let way = usize::from(cfg!(not(target_arch = "aarch64")));
+    let set = machine.engine.area.state().tlb[state::tlb_set(page)];
+    assert_eq!(set[way].read_tag, page);
+    assert!(stats.entered <= 4, "{stats:?}");
 }
 
 /// 元に戻った内容は、1 ページにつき 1 度戻るだけで、変換し直さずに使える。

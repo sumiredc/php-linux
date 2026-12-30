@@ -1,3 +1,4 @@
+use super::super::usable;
 use super::super::verify::verify;
 use super::*;
 use crate::decode::decode;
@@ -31,9 +32,9 @@ impl Rng {
     }
 }
 
-/// 変換する命令の形 (決まったビット、その位置)。go-linux の `verify_test.go` の表から、浮動小数点とベクトルの計算を除き、
-/// 読み書きを足した物
-const FORMS: [(u32, u32); 45] = [
+/// 変換する命令の形 (決まったビット、その位置)。go-linux の `verify_test.go` の表に、
+/// 読み書きと、浮動小数点とベクトルの大きな枠を足した物
+const FORMS: [(u32, u32); 68] = [
     (0x1100_0000, 0x1f80_0000), // 足し算 (即値)
     (0x0b00_0000, 0x1f20_0000), // 足し算 (ずらしたレジスタ)
     (0x0b20_0000, 0x1fe0_0000), // 足し算 (拡張したレジスタ)
@@ -79,10 +80,35 @@ const FORMS: [(u32, u32); 45] = [
     (0x3820_8000, 0x3f20_fc00), // SWP
     (0xd50b_7420, 0xffff_ffe0), // DC ZVA
     (0xd503_305f, 0xffff_f0ff), // CLREX
+    (0xd53b_4400, 0xffff_ffc0), // MRS FPCR、FPSR
+    (0xd51b_4400, 0xffff_ffc0), // MSR FPCR、FPSR
+    (0x1e20_0000, 0x7fa0_0000), // スカラーの浮動小数点と、汎用レジスタとの変換
+    (0x1e00_0000, 0x7fa0_0000), // 固定小数点
+    (0x9e66_0000, 0xfff6_fc00), // FMOV (汎用レジスタ)
+    (0x1f00_0000, 0xff80_0000), // FMADD など
+    (0x0e20_0400, 0x9f20_0400), // 同じ大きさの 3 つ
+    (0x5e20_0400, 0xdf20_0400),
+    (0x0e20_0000, 0x9f20_0c00), // 広げる、狭める
+    (0x0e20_0800, 0x9f3e_0c00), // 1 つ
+    (0x5e20_0800, 0xdf3e_0c00),
+    (0x0e30_0800, 0x8f3e_0c00), // 横断
+    (0x0f00_0400, 0x9f80_0400), // 即値のシフトと、値
+    (0x5f00_0400, 0xdf80_0400),
+    (0x0f00_0000, 0x8f00_0400), // 要素を指定する
+    (0x0e00_0400, 0x9fe0_8400), // DUP など
+    (0x0e00_0000, 0xbf20_8c00), // TBL
+    (0x4e28_0800, 0x9f3e_0c00), // AES
+    (0x5e00_0000, 0xdf20_8c00), // SHA
+    (0xce00_0000, 0xff00_0000), // SHA512、SHA3
+    (0x0c00_0000, 0xbfbf_0000), // 構造体の全体
+    (0x0d00_0000, 0xbf9f_0000), // 1 つの要素
+    (0x0c80_0000, 0xbe80_0000), // 書き戻す形
 ];
 
-/// ゲストの、変換する拡張
-pub const EXTENSIONS: Features = Features::from_bits(1 << 4 | 1 << 5);
+/// 変換する拡張。このホストにない物は除く
+pub fn features() -> Features {
+    usable(Features::from_bits((1 << 10) - 1))
+}
 
 /// ホストのレジスタにない物と、31 番
 const SPILLED: [u32; 10] = [16, 17, 18, 24, 25, 26, 27, 28, 29, 31];
@@ -114,8 +140,8 @@ pub fn random_word(rng: &mut Rng) -> u32 {
 /// 変換できる命令。`last` の他は、ブロックを終えない
 pub fn random_insn(rng: &mut Rng, last: bool) -> Insn {
     loop {
-        let insn = decode(random_word(rng), EXTENSIONS);
-        let usable = |insn: &Insn| supports(insn) && (last || !insn.ends_block());
+        let insn = decode(random_word(rng), features());
+        let usable = |insn: &Insn| last || !insn.ends_block();
         if let Some(insn) = insn.filter(usable) {
             return insn;
         }
@@ -130,7 +156,7 @@ pub fn random_block(rng: &mut Rng) -> Vec<Insn> {
 }
 
 pub fn decoded(words: &[u32]) -> Vec<Insn> {
-    let decoded = words.iter().map(|word| decode(*word, EXTENSIONS));
+    let decoded = words.iter().map(|word| decode(*word, features()));
     decoded.map(Option::unwrap).collect()
 }
 
@@ -236,23 +262,46 @@ pub fn with_side_exit(
     builder.finish()
 }
 
-/// kwemu に任せる物は、理由と一緒に [`supports`] にある。
+/// ホストの V レジスタは、読む物だけを V0 から順に読み、結果の全体を書き戻す。
 #[test]
-fn other_instructions_are_left_to_kwemu() {
-    let rt = Reg::X(0);
-    let registers = [SystemRegister::Fpcr, SystemRegister::Fpsr];
-    let others = registers.into_iter().flat_map(|register| {
-        let value = SystemValue::Register(register);
-        [
-            Insn::WriteSystem { rt, register },
-            Insn::ReadSystem { rt, value },
-        ]
-    });
-    // fmov d0, x1、fadd d0, d1, d2、fcvtzs x0, d1、fcmp d1, d2
-    let floats = decoded(&[0x9e67_0020, 0x1e62_2820, 0x9e78_0020, 0x1e62_2020]);
-    for insn in others.chain(floats) {
-        assert!(!supports(&insn), "{insn:?}");
-    }
+fn vector_instructions_are_renamed() {
+    let body = |word: u32| {
+        let translation = translate(PC, &decoded(&[word]), false);
+        let words = translation.code.as_chunks::<4>().0.iter();
+        let words: Vec<_> = words.map(|word| u32::from_le_bytes(*word)).collect();
+        words[2..translation.links[0].at / 4].to_vec()
+    };
+    let file = 0xf840_0000 | (state::VECTOR_REGISTERS as u32 & 0x1ff) << 12 | 25 << 5 | 27;
+    let load = |host, guest: u32| {
+        // 近い距離は LDUR になる
+        if guest < 16 {
+            0x3cc0_0000 | guest << 16 | 27 << 5 | host
+        } else {
+            0x3dc0_0000 | guest << 10 | 27 << 5 | host
+        }
+    };
+    let store = |host, guest| load(host, guest) & !(1 << 22);
+    // add v31.4s, v9.4s, v20.4s
+    let expected = [file, load(0, 9), load(1, 20), 0x4ea1_8400, store(0, 31)];
+    assert_eq!(body(0x4eb4_853f), expected);
+    // add v9.4s, v9.4s, v9.4s
+    let expected = [file, load(0, 9), 0x4ea0_8400, store(0, 9)];
+    assert_eq!(body(0x4ea9_8529), expected);
+    // mla v31.4s, v9.4s, v20.4s は、前の値も読む
+    let expected = [
+        file,
+        load(0, 9),
+        load(1, 20),
+        load(2, 31),
+        0x4ea1_9402,
+        store(2, 31),
+    ];
+    assert_eq!(body(0x4eb4_953f), expected);
+    // tbl v2.16b, {v31.16b, v0.16b}, v0.16b は、番号が一周する
+    let expected = [file, load(0, 31), load(1, 0), 0x4e01_2000, store(0, 2)];
+    assert_eq!(body(0x4e00_23e2), expected);
+    // dup v3.16b, w1
+    assert_eq!(body(0x4e01_0c23), [file, 0x4e01_0c20, store(0, 3)]);
 }
 
 /// 1 つのブロックで一番長くなる物も、長さの上限と、課金の分岐 (TBNZ) の届く 32 KiB に収まる。
@@ -296,10 +345,9 @@ fn instructions_keep_their_words() {
     let load = |rt, guest: i32| 0xf840_0320 | ((guest * 8 - 256) as u32 & 0x1ff) << 12 | rt;
     let store = |rt, guest: i32| load(rt, guest) & !(1 << 22);
     // add sp, sp, #16
-    let expected = [load(16, 31), 0x9100_4210, store(16, 31)];
-    assert_eq!(body(0x9100_43ff), expected);
+    assert_eq!(body(0x9100_43ff), [0x9100_439c]);
     // madd x29, x28, x27, x28
-    let expected = [load(16, 28), load(17, 27), 0x9b11_4210, store(16, 29)];
+    let expected = [load(16, 28), load(17, 27), 0x9b11_421d];
     assert_eq!(body(0x9b1b_739d), expected);
     // 作業用のレジスタと同じ番号でも、状態に書く。add x16, x16, x17
     let expected = [load(16, 16), load(17, 17), 0x8b11_0210, store(16, 16)];
@@ -333,7 +381,7 @@ fn logical_immediates_survive() {
     };
     let code = translate(PC, &insns, false).code;
     let word = u32::from_le_bytes(*code[8..].first_chunk().unwrap());
-    let again = decode(word, EXTENSIONS);
+    let again = decode(word, features());
     let Some(Insn::Data(Data::Logic { operand: host, .. })) = again else {
         panic!("{again:?}");
     };

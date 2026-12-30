@@ -14,7 +14,7 @@
 //! | [`OFFSET`] (X24) | 最後のバイトの番地 | ページの中の位置 |
 //! | [`VALUE`] (X27) | タグの比較 | 運ぶ値 |
 //!
-//! ベクトルレジスタの値も、汎用レジスタで運ぶ。ホストの V レジスタを使わないので、検証器はその中身を追わなくてよい。
+//! ベクトルレジスタの値は、ホストの V レジスタで運ぶ ([`super::vector`])。
 
 use std::mem::offset_of;
 
@@ -39,12 +39,16 @@ pub(super) struct Check {
 }
 
 impl Check {
-    pub(super) fn write(address: Reg, bytes: i32) -> Self {
+    pub(super) fn new(address: Reg, bytes: i32, write: bool) -> Self {
         Self {
             address,
             bytes,
-            write: true,
+            write,
         }
+    }
+
+    pub(super) fn write(address: Reg, bytes: i32) -> Self {
+        Self::new(address, bytes, true)
     }
 }
 
@@ -65,11 +69,7 @@ impl Builder {
             DataRegisters::General(_) | DataRegisters::Vector(_) => 1,
             DataRegisters::GeneralPair(..) | DataRegisters::VectorPair(..) => 2,
         };
-        let check = Check {
-            address,
-            bytes: count << size,
-            write: op == AccessOp::Store,
-        };
+        let check = Check::new(address, count << size, op == AccessOp::Store);
         self.check_aligned(misaligned, check);
         match data {
             DataRegisters::General(reg) => {
@@ -81,19 +81,14 @@ impl Builder {
                 self.transfer_pair(op, size, (first, second));
                 self.write_back(mode, address);
             }
-            // 照合の後は何も失敗しない。ADDRESS を空けるため、番地を先に書き戻す。使う番地は PAGE にある
             DataRegisters::Vector(reg) => {
-                self.point();
+                self.transfer_vector(op, size, reg);
                 self.write_back(mode, address);
-                self.asm.load(OFFSET, STATE, state::VECTOR_REGISTERS);
-                self.transfer_vector(op, size, reg, 0);
             }
             DataRegisters::VectorPair(first, second) => {
                 self.point();
+                self.transfer_vectors(op, size, [first, second]);
                 self.write_back(mode, address);
-                self.asm.load(OFFSET, STATE, state::VECTOR_REGISTERS);
-                self.transfer_vector(op, size, first, 0);
-                self.transfer_vector(op, size, second, 1 << size);
             }
         }
     }
@@ -233,9 +228,17 @@ impl Builder {
         });
     }
 
-    /// [`Cold::SecondWay`] の中身
+    /// [`Cold::SecondWay`] の中身。2 つ目に続けて当たるなら、順を入れ替えるために [`Stub::Miss`] へ出る
+    /// ([`crate::state::State::second_hits`])
     pub(super) fn second_way(&mut self, check: Check, site: usize) {
         self.compare_tag(check, 1);
+        let missed = self.asm.jump_if_set(true, VALUE);
+        self.asm.load(VALUE, STATE, state::SECOND_HITS);
+        let one = Operand::Immediate(1);
+        self.asm.add_sub(true, VALUE, VALUE, one);
+        self.asm.store(VALUE, STATE, state::SECOND_HITS);
+        // TBZ では、長いブロックで届かない
+        self.asm.extract(BitfieldOp::Unsigned, VALUE, VALUE, 63, 1);
         let hit = self.asm.open(Insn::CompareBranch {
             sf: true,
             nonzero: false,
@@ -243,6 +246,7 @@ impl Builder {
             offset: 0,
         });
         self.asm.patch(hit, site);
+        self.asm.patch_here(missed);
         self.leave_at(site, Stub::Miss);
     }
 
@@ -258,7 +262,7 @@ impl Builder {
             let value = self.held(VALUE, reg);
             return self.asm.indexed(op, size, value, (PAGE, OFFSET), 0);
         }
-        let result = if stays(reg) { reg } else { VALUE };
+        let result = placed(reg).unwrap_or(VALUE);
         self.asm.indexed(op, size, result, (PAGE, OFFSET), 0);
         self.write(reg, result);
     }
@@ -272,42 +276,17 @@ impl Builder {
         }
         // 2 つとも同じレジスタへ読む LDP は、ホストでは結果が決まらない (排他の組だけがここに来る)
         if first == second {
-            let result = if stays(second) { second } else { VALUE };
+            let result = placed(second).unwrap_or(VALUE);
             let data = DataRegisters::General(result);
             self.asm.access(op, size, data, PAGE, 1 << size);
             return self.write(second, result);
         }
-        let [first_result, second_result] = [(first, VALUE), (second, OFFSET)]
-            .map(|(reg, scratch)| if stays(reg) { reg } else { scratch });
+        let [first_result, second_result] =
+            [(first, VALUE), (second, OFFSET)].map(|(reg, scratch)| placed(reg).unwrap_or(scratch));
         let pair = DataRegisters::GeneralPair(first_result, second_result);
         self.asm.access(op, size, pair, PAGE, 0);
         self.write(first, first_result);
         self.write(second, second_result);
-    }
-
-    /// V0 の番地は [`OFFSET`]、メモリの番地は [`PAGE`] にある。読むときは、レジスタの残りの上位を 0 にする
-    fn transfer_vector(&mut self, op: AccessOp, size: u8, reg: u8, at: i32) {
-        let register = (OFFSET, 16 * i32::from(reg));
-        let memory = (PAGE, at);
-        let (from, to) = if op == AccessOp::Store {
-            (register, memory)
-        } else {
-            (memory, register)
-        };
-        if size == 4 {
-            let halves = DataRegisters::GeneralPair(VALUE, ADDRESS);
-            self.asm.access(AccessOp::Load, 3, halves, from.0, from.1);
-            self.asm.access(AccessOp::Store, 3, halves, to.0, to.1);
-            return;
-        }
-        let value = DataRegisters::General(VALUE);
-        self.asm.access(AccessOp::Load, size, value, from.0, from.1);
-        if op == AccessOp::Store {
-            self.asm.access(op, size, value, to.0, to.1);
-        } else {
-            let whole = DataRegisters::GeneralPair(VALUE, Reg::Zr);
-            self.asm.access(AccessOp::Store, 3, whole, to.0, to.1);
-        }
     }
 
     /// DC ZVA。ホストの DC ZVA は、大きさがホストによって違うため使わない
@@ -333,12 +312,7 @@ impl Builder {
     /// 排他アクセスとアトミックの照合。`address` が `bytes` に揃っていなければ、kwemu に任せる
     pub(super) fn check_whole(&mut self, address: Reg, bytes: i32, write: bool) {
         let misaligned = self.misaligned(address, bytes);
-        let check = Check {
-            address,
-            bytes,
-            write,
-        };
-        self.check_aligned(misaligned, check);
+        self.check_aligned(misaligned, Check::new(address, bytes, write));
     }
 
     /// `rn` の下位 `1 << size` バイトを 64 ビットに拡張する。
