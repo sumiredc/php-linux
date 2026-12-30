@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fetch.sh がコンテナの中で動かす。
+# fetch.sh がコンテナの中で動かす。できた物の照合は、fetch.sh がホストで行う。
 set -euo pipefail
 export HOME=/tmp
 cd /materials
@@ -13,7 +13,12 @@ file() { # 名前 URL
     curl --fail --silent --show-error --location --proto '=https' --retry 20 --retry-all-errors --continue-at - \
       --speed-limit 50000 --speed-time 20 --output "$1.partial" "$2"
     got=$(sha256sum <"$1.partial" | cut -d' ' -f1)
-    [[ $got == "$want" ]] || { echo "$1: SHA-256 が違う (期待: $want, 実際: $got)" >&2; exit 1; }
+    if [[ $got != "$want" ]]; then
+      # 残すと、次の実行が壊れた物の続きから取ろうとする
+      rm -f "$1.partial"
+      echo "$1: SHA-256 が違う (期待: $want, 実際: $got)" >&2
+      exit 1
+    fi
     mv "$1.partial" "$1"
   fi
 }
@@ -48,6 +53,3 @@ repository linux.git https://git.kernel.org/pub/scm/linux/kernel/git/stable/linu
   5c986616994475d0e5f56f22dfddd2fadcd2c07b --depth 1
 repository llvm.git https://github.com/llvm/llvm-project.git llvmorg-22.1.8 \
   ca7933e47d3a3451d81e72ac174dcb5aa28b59d1 --depth 1
-
-echo 'SHA256SUMS との照合:'
-sha256sum --check --quiet /scripts/SHA256SUMS && echo OK
