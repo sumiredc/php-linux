@@ -132,6 +132,9 @@ final class WorkerModeTest extends TestCase
             self::assertCount(self::THREADS, array_unique(array_column($answers, 'worker')));
             // 4 秒以上かかる物が、全て 8 秒より短い間に収まるなら、その中央では全てが動いている。呼び出しの時刻が
             // 重なるだけでは、.so の中で順番を待っていても分からない
+            foreach ($answers as $answer) {
+                self::assertGreaterThanOrEqual(4e9, $answer['end'] - $answer['start']);
+            }
             $span = max(0, ...array_column($answers, 'end')) - min(PHP_INT_MAX, ...array_column($answers, 'start'));
             self::assertLessThan(8e9, $span, '同時に動いていない');
         }
@@ -171,6 +174,8 @@ final class WorkerModeTest extends TestCase
         yield 'close' => ['$session->close(); Kept::$session->close();', '', false, false];
         yield '閉じ忘れ' => ['', '', true, false];
         yield '例外' => ['throw new Exception("途中の失敗");', '途中の失敗', true, false];
+        yield 'Error' => ['strlen();', 'ArgumentCountError', true, false];
+        yield 'eval の構文エラー' => ['eval("}");', 'Parse error', true, false];
         yield 'exit' => ['exit;', '', false, true];
         yield '失敗の exit' => ['exit(1);', '', false, true];
         yield '大きな確保での memory_limit' => ['str_repeat("a", 1 << 30);', 'Allowed memory size', false, true];
@@ -182,7 +187,8 @@ final class WorkerModeTest extends TestCase
     }
 
     /**
-     * リクエストの中の変数だけにある VM は、いつも閉じる。static 変数に入れてしまった VM は、スクリプトの終わりに閉じる。
+     * リクエストの終わりに参照がなくなる VM は、どの終わり方でも閉じる。static 変数に入れてしまった VM は、スクリプトの
+     * 終わりに閉じる。
      */
     #[DataProvider('endings')]
     public function testEveryEndingClosesTheVm(string $end, string $expected, bool $keeps, bool $restarts): void
@@ -215,6 +221,44 @@ final class WorkerModeTest extends TestCase
         }
         self::assertSame([], $server->workers());
         self::assertTrue($server->isRunning());
+    }
+
+    /**
+     * README の `finally` で閉じる理由。残らなくなったら、README を直す。
+     */
+    public function testCyclicReferencesKeepTheVmUntilTheyAreCollected(): void
+    {
+        $server = $this->start(1);
+        self::assertSame('', $server->request(<<<'PHP'
+            $service = new stdClass();
+            $service->self = $service;
+            $service->session = PhpLinux\Sandbox::open();
+            PHP));
+        self::assertSame('', $server->request(''));
+        self::assertCount(1, $server->workers());
+        self::assertSame('', $server->request('gc_collect_cycles();'));
+        self::assertSame([], $server->workers());
+    }
+
+    /**
+     * PHP-FPM では正しい閉じ方が、worker モードでは、リクエストのたびに VM を増やす。
+     */
+    public function testShutdownFunctionsPileUpUntilTheScriptEnds(): void
+    {
+        $server = $this->start(1);
+        for ($i = 1; $i <= 3; $i++) {
+            self::assertSame('', $server->request(<<<'PHP'
+                $session = PhpLinux\Sandbox::open();
+                register_shutdown_function(function () use ($session) {
+                    $session->close();
+                });
+                PHP));
+            self::assertSame('', $server->request('gc_collect_cycles();'));
+            self::assertCount($i, $server->workers());
+        }
+        self::assertSame('', $server->request('Kept::$stop = true;'));
+        self::assertSame('', $server->request(''));
+        self::assertSame([], $server->workers());
     }
 
     /**
@@ -291,13 +335,13 @@ final class WorkerModeTest extends TestCase
     {
         $server = $this->start(1, [
             'disable_functions' => 'set_time_limit',
-            'max_execution_time' => '2',
+            'max_execution_time' => '5',
             'fatal_error_backtraces' => '0',
         ]);
         $response = $server->request(<<<'PHP'
-            echo PhpLinux\Sandbox::open()->exec(['sh', '-c', 'sleep 4; echo ok'], timeoutMs: 60_000)->stdout;
+            echo PhpLinux\Sandbox::open()->exec(['sh', '-c', 'sleep 8; echo ok'], timeoutMs: 60_000)->stdout;
             PHP);
-        self::assertStringContainsString('Maximum execution time of 2 seconds exceeded', $response);
+        self::assertStringContainsString('Maximum execution time of 5 seconds exceeded', $response);
         self::assertSame("ok\n", $server->request("echo PhpLinux\Sandbox::run(['echo', 'ok'], timeoutMs: 60_000)->stdout;"));
     }
 
