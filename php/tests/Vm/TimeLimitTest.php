@@ -53,7 +53,8 @@ final class TimeLimitTest extends VmTestCase
             Limit::start(50_000);
             $cpu = getrusage();
             try {
-                $session->exec(['a'], timeoutMs: TIMEOUT_MS);
+                // 混んだマシンでも、CPU 時間を使い切れる長さにする
+                $session->exec(['a'], timeoutMs: 1500);
             } catch (PhpLinux\Exception\TimeoutException $e) {
                 echo "timeout\n";
             }

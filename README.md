@@ -163,9 +163,11 @@ ffi.preload=/srv/php-linux/php_linux_sandbox.ffi.h  ; install.sh で置いたヘ
 
 - **戻すたびに、始めから数え直す。** 上限が 30 秒なら、最後の呼び出しから 30 秒になる。全体の時間は `request_terminate_timeout` や、呼び出しごとの `timeoutMs` で制限する。
 - **止められない環境がある。** `disable_functions` に `set_time_limit` か `ini_get` があるときと、プール設定の `php_admin_value[max_execution_time]` で固定したとき。そのまま呼ぶため、途中で過ぎることがある。過ぎると、VM は閉じるが、受け取る前の出力のメモリ (最大で `outputLimitBytes` ほど) はプロセスが終わるまで残る。PHP 8.5 以上では、PHP のプロセスごと SIGSEGV で落ちる。
+  - PHP 8.5 以上で止められないときは、`php.ini` に `fatal_error_backtraces=0` を書く。落ちずに、普通の致命的エラーになる。
   - NTS (多くの PHP-FPM) は CPU 時間だけを数えるため、VM を待つ時間は入らず、過ぎることは少ない。
   - ZTS (FrankenPHP など) は実時間で数えるため、過ぎやすい。止められるようにするか、`max_execution_time` を、1 リクエストの呼び出しの期限の合計より長くする。
   - PHP の作りは `php -i | grep 'Thread Safety'` で分かる (`enabled` なら ZTS)。公式の Docker イメージは、PHP 8.6 では `8.6-cli` と `8.6-fpm` も ZTS で、NTS は `8.6-nts`。
+- **出力を受け取る途中で `memory_limit` を超えると、戻らない。** 残りの shutdown 関数には制限がかからないため、FPM では `request_terminate_timeout` を設定する。
 
 ### ライブラリの場所
 

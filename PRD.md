@@ -411,7 +411,7 @@ Session::close(): void   // 何度呼んでもよい。以後の操作は Sessio
   - 利用者やジョブごとに `open()` し、singleton や static 変数に入れないことを文書に明記する（Octane、Swoole、キューのワーカー）。
 - **長いセッション**: エージェントでの利用は数分以上続くため、CLI やキューのワーカーを基本とする。セッションはリクエストをまたげない。
 - **呼び出し中の占有**: 呼び出しは同期で、実行中は PHP-FPM のワーカー、FrankenPHP のスレッド、Swoole のプロセス全体が塞がる。非同期 API は v0.1.0 に含めない。同時実行数の上限は、利用側の設定とキューで管理する。
-- **PHP 側の期限**: `max_execution_time` は、Linux の NTS では CPU 時間、ZTS では実時間で数える。`.so` を呼ぶ間は `set_time_limit(0)` で止め、結果を受け取ってから元の値に戻す（始めから数え直しになる）。止めないと、`exec` の途中で過ぎたときに、結果のメモリが残るか、PHP 8.5 以上では PHP ごと SIGSEGV で落ちる（8.5.14 と 8.6.1 の NTS と ZTS で確認。FFI の呼び出し中の時間切れで起き、このライブラリがなくても再現する）。`disable_functions` や `php_admin_value` で止められないときは、そのまま呼ぶ。時間切れの後の shutdown 関数には PHP が制限をかけないため、そこでは戻さない。結果を写す途中で `memory_limit` を超えたときも戻らず、残りの shutdown 関数には制限がかからない。FPM の `request_terminate_timeout` は VM の期限より長くする。`.so` は `EINTR` で再試行する。
+- **PHP 側の期限**: `max_execution_time` は、Linux の NTS では CPU 時間、ZTS では実時間で数える。`.so` を呼ぶ間は `set_time_limit(0)` で止め、結果を受け取ってから元の値に戻す（始めから数え直しになる）。止めないと、`exec` の途中で過ぎたときに、結果のメモリが残るか、PHP 8.5 以上では PHP ごと SIGSEGV で落ちる（8.5.14 と 8.6.1 の NTS と ZTS で確認。FFI の呼び出し中の時間切れで起き、このライブラリがなくても再現する）。`disable_functions` や `php_admin_value` で止められないときは、そのまま呼ぶ。このとき、`fatal_error_backtraces=0`（PHP 8.5 で加わった設定）にすれば落ちず、普通の致命的エラーになる。利用者の他のエラーの表示も変わるため、ライブラリからは変えず、README で案内する。時間切れの後の shutdown 関数には PHP が制限をかけないため、そこでは戻さない。結果を写す途中で `memory_limit` を超えたときも戻らず、残りの shutdown 関数には制限がかからない。FPM の `request_terminate_timeout` は VM の期限より長くする。`.so` は `EINTR` で再試行する。
 - 対象は PHP 8.3 以上、NTS / ZTS 両対応。
 
 ### 5.3 リソース制限
