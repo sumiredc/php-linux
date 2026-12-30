@@ -44,7 +44,11 @@ ci/fuzz.sh request_frames fuzz/out/request_frames/crashes/crash-...   # クラ�
 - crate への依存: `fuzz/Cargo.toml` に書く。`sandbox-worker` は `kernel/out` があるときだけカーネルとリンクする。
 - libFuzzer の指定: 対象のファイルに `// libfuzzer: -max_len=4096` のように 1 行で書く。
 - AddressSanitizer の指定: 対象のファイルに、C の関数 `__asan_default_options` を定義する。
-- 種: `fuzz/seeds/<対象>/` に小さな物を置く。フレームの種は `UPDATE_SEEDS=1 cargo test --manifest-path fuzz/Cargo.toml --lib` で作り直す (`ci/local.sh run` の中で動かす)。
+- 種: `fuzz/seeds/<対象>/` に小さな物を置く。フレームの種は、次で作り直す (このコンテナには C++ のコンパイラーがないため、libFuzzer を空の物で代える)。
+
+  ```sh
+  ci/local.sh run 'ar rcs /tmp/libfuzzer.a; CUSTOM_LIBFUZZER_PATH=/tmp/libfuzzer.a UPDATE_SEEDS=1 cargo test --manifest-path fuzz/Cargo.toml --lib'
+  ```
 - カーネル: `heavy.yml` の `fuzz` ジョブに、`uses: ./.github/actions/kernel` を足す。
 
 nightly の版は `rust-toolchain.toml`、cargo-fuzz の版は `ci/fuzz.Dockerfile` で固定する。
