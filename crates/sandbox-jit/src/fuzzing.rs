@@ -1,5 +1,7 @@
 //! ファジングの対象 (`fuzz/`) に見せる口。製品のビルドでは、feature `fuzzing` を有効にしないため、何も残らない。
 
+pub mod verifier;
+
 use std::cell::Cell;
 use std::ops::Range;
 
