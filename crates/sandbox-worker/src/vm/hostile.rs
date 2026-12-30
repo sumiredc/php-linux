@@ -7,13 +7,14 @@
 //! - panic、範囲の外へのアクセス (`crate::hostile`)
 //! - ホスト関数が、引数で指定されていない場所のゲストのメモリを書き換えた
 //! - block が、条件を満たさない要求を成功させたか、イメージと違う内容を返した
+//! - `fd_read` が、initrd かコンソールの入力と違う内容を返した
 //! - 止まっていないタスクか、上限を超えるタスクに切り替えた
 //! - 同じ入力の結果が変わる
 //!
 //! VM が止まるのは正しい動作で、そこで終わる。
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::slice;
 
@@ -36,6 +37,7 @@ const CMDLINE: usize = 100;
 const WORK: u64 = 8 << 20;
 const TASKS: usize = 4;
 const STREAMS: usize = 20;
+const INITRD: u32 = 4;
 
 unsafe extern "C" {
     fn wasm_rt_grow_memory(memory: *mut RawMemory, delta_pages: u64) -> u64;
@@ -143,14 +145,26 @@ struct Lab<'a> {
     digest: RefCell<Digest>,
     /// 切り替えの後に、止まっているはずのタスク
     parked: RefCell<BTreeSet<u64>>,
+    /// initrd のまだ読んでいない部分。閉じたら None
+    initrd: RefCell<Option<VecDeque<u8>>>,
+    /// コンソールに入力し、まだ読まれていない物
+    stdin: RefCell<VecDeque<u8>>,
+    /// 次に入力する文字。順番の違いに気付けるよう、1 つずつ変える
+    typed: Cell<u8>,
     /// 最後の切り替えが、許される物だった
     switchable: Cell<bool>,
+}
+
+/// 場所によって違う内容
+fn initrd() -> Vec<u8> {
+    let byte = |at: u32| at.wrapping_mul(0x9e37_79b1).to_be_bytes()[0];
+    (0..5000).map(byte).collect()
 }
 
 /// カーネルを起動していない VM
 fn new_vm(broken_image: bool) -> (Vm, Guard) {
     let (memory, guard) = Guard::memory(PAGES, MAX_PAGES);
-    let wasi = Wasi::new(vec![b'c'; CMDLINE], vec![b'i'; 5000]);
+    let wasi = Wasi::new(vec![b'c'; CMDLINE], initrd());
     let mut host = Host::new(memory, Handle::new().unwrap(), wasi);
     host.image = Some(sample::shared(broken_image));
     host.set_irq_word(IRQ_WORD);
@@ -212,6 +226,9 @@ impl<'a> Lab<'a> {
             writable: RefCell::default(),
             digest: RefCell::new(Digest::new()),
             parked: RefCell::default(),
+            initrd: RefCell::new(Some(initrd().into())),
+            stdin: RefCell::default(),
+            typed: Cell::new(0),
             switchable: Cell::new(true),
         }
     }
@@ -431,7 +448,12 @@ impl<'a> Lab<'a> {
         let handle = &self.host().handle;
         let mut streams = self.streams.borrow_mut();
         match input.byte() % 6 {
-            0 => handle.console_input(&[b'k'; 300][..usize::from(input.byte())]),
+            0 => {
+                let next = |_| self.typed.replace(self.typed.get().wrapping_add(1));
+                let bytes: Vec<u8> = (0..input.byte()).map(next).collect();
+                handle.console_input(&bytes);
+                self.stdin.borrow_mut().extend(bytes);
+            }
             1 | 2 if streams.len() < STREAMS => {
                 if let Ok(stream) = handle.connect(1022) {
                     streams.push(stream);
@@ -508,17 +530,25 @@ impl<'a> Lab<'a> {
             self.note(&[previous]);
             return;
         }
-        let checked = self.prepare(name, args, low);
+        self.prepare(name, args, low);
+        let read = (name == "fd_read").then(|| self.expect_read(low));
         let request = (name == "driver_block_submit").then(|| Request::read(self, args[0]));
         let result = invoke();
         // 断った要求は、途中までも書かない。イメージを読めなければ (EIO)、それまでの分は書かれている
         if name == "driver_block_submit" && ![0, -5].contains(&(result as i32)) {
             self.writable.borrow_mut().clear();
         }
-        if checked {
+        if let Some((memory, succeeds)) = read {
+            assert_eq!(result as u32 == 0, succeeds, "fd_read の成否が違う");
+            assert!(memory == self.bytes(), "fd_read の内容か場所が違う");
+        } else {
             self.verify(name);
         }
         match name {
+            "path_open" if result as u32 == 0 => {
+                *self.initrd.borrow_mut() = Some(initrd().into());
+            }
+            "fd_close" if result as u32 == 0 => *self.initrd.borrow_mut() = None,
             // 途中で範囲を外れても、それまでの分は書かれている
             "random_get" => self.scrub(low[0], low[1].min(self.size())),
             "clock_time_get" if result as u32 == 0 => self.scrub(low[2], 8),
@@ -535,8 +565,51 @@ impl<'a> Lab<'a> {
         }
     }
 
-    /// 書いてよい範囲と、今のメモリを控える。範囲を先に決められない呼び出しなら false を返す。
-    fn prepare(&self, name: &str, args: [u64; 9], low: [u64; 9]) -> bool {
+    /// `fd_read` の後の、あるべきメモリと、成功するか。読んだ内容が、後の iovec を書き換えることもある。
+    fn expect_read(&self, [fd, table, count, read, ..]: [u64; 9]) -> (Vec<u8>, bool) {
+        let mut memory = self.bytes().to_vec();
+        let (mut initrd, mut stdin) = (self.initrd.borrow_mut(), self.stdin.borrow_mut());
+        let mut nothing = VecDeque::new();
+        let source = match fd as u32 {
+            0 => Some(&mut *stdin),
+            // 読む所がなければ、閉じていることは調べない
+            INITRD if count == 0 => Some(&mut nothing),
+            INITRD => initrd.as_mut(),
+            _ => None,
+        };
+        let done = source.filter(|_| count <= 1024).and_then(|source| {
+            let mut total = 0;
+            for index in 0..count {
+                let at = (table + 8 * index) as usize;
+                let half = |at: usize| Some(u32::from_le_bytes(*memory.get(at..)?.first_chunk()?));
+                let (address, len) = (half(at)? as usize, half(at + 4)? as usize);
+                let size = len.min(source.len());
+                let target = memory.get_mut(address..address + size);
+                // コンソールの入力は、渡す場所がなくても失われる
+                if target.is_some() || fd == 0 {
+                    let bytes: Vec<u8> = source.drain(..size).collect();
+                    target?.copy_from_slice(&bytes);
+                } else {
+                    return None;
+                }
+                total += size as u32;
+                if size < len {
+                    break;
+                }
+            }
+            if fd == 0 && total == 0 && count > 0 {
+                return None;
+            }
+            let target = memory.get_mut(read as usize..)?.first_chunk_mut()?;
+            *target = total.to_le_bytes();
+            Some(())
+        });
+        let succeeds = done.is_some();
+        (memory, succeeds)
+    }
+
+    /// 書いてよい範囲と、今のメモリを控える。
+    fn prepare(&self, name: &str, args: [u64; 9], low: [u64; 9]) {
         let mut writable = self.writable.borrow_mut();
         writable.clear();
         let mut allow = |address: u64, len: u64| {
@@ -563,27 +636,11 @@ impl<'a> Lab<'a> {
             "fd_filestat_get" => allow(low[1], 64),
             "fd_prestat_get" => allow(low[1], 8),
             "path_open" => allow(low[8], 4),
-            "fd_read" | "fd_write" => {
+            "fd_write" => {
                 allow(low[3], 4);
-                let table = low[1]..low[1] + 8 * low[2].min(1024);
-                let mut work = 0;
-                for at in table.clone().step_by(8) {
-                    let (address, len) = (self.half(at).into(), self.half(at + 4).into());
-                    if name == "fd_read" {
-                        allow(address, len);
-                    } else {
-                        work += len.min(self.size());
-                    }
-                }
+                let lengths = (0..low[2].min(1024)).map(|index| self.half(low[1] + 8 * index + 4));
+                let work: u64 = lengths.map(|len| u64::from(len).min(self.size())).sum();
                 self.work.set(self.work.get() + work);
-                // 読んだ内容が、まだ読んでいない iovec を書き換える
-                if name == "fd_read"
-                    && writable
-                        .iter()
-                        .any(|range| range.start < table.end && table.start < range.end)
-                {
-                    return false;
-                }
             }
             "poll_oneoff" => {
                 allow(IRQ_WORD, 4);
@@ -608,7 +665,6 @@ impl<'a> Lab<'a> {
         let mut before = self.before.borrow_mut();
         before.clear();
         before.extend_from_slice(self.bytes());
-        true
     }
 
     fn verify(&self, name: &str) {

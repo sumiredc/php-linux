@@ -34,7 +34,7 @@ const CODE: u64 = 8;
 const DATA: u64 = 12;
 /// ページテーブルなど、ゲストのコードには書かせないページの数
 const PRIVATE: u64 = CODE;
-/// ゲストの番地。`CODE` からの 8 ページを、ここから順に見せる
+/// ゲストの番地。`CODE` からの 7 ページと、最後のページを、ここから順に見せる
 const LOW: u64 = 0x40_0000;
 const ALL: u64 =
     PTE_VALID | PTE_READ | PTE_WRITE | PTE_EXECUTE | PTE_USER | PTE_ACCESSED | PTE_DIRTY;
@@ -56,7 +56,12 @@ struct Lab {
 
 /// libFuzzer が選んだか、乱数の入力を 1 つ動かす。
 pub fn run(data: &[u8]) {
-    check(data, |data| emulate(data).0);
+    check(data, |data| {
+        let (digest, stats) = emulate(data);
+        // 変換器の不具合は、検証器が断って kwemu が代わりに動かすため、結果には現れない
+        assert_eq!(stats.refused, 0, "変換した機械語を、検証器が断った");
+        digest
+    });
 }
 
 fn emulate(data: &[u8]) -> (Digest, JitStats) {
@@ -177,25 +182,35 @@ impl Player<'_> {
         self.put(self.cpu + MONITOR_ADDRESS, u64::MAX);
         self.host.set_irq_word(self.page(IRQ));
         let table = |page| (self.page(page) >> 12) << 10;
-        self.put(self.page(TABLES), table(TABLES + 1) | PTE_VALID);
-        self.put(self.page(TABLES + 1), table(TABLES + 2) | PTE_VALID);
-        // 3 段目は、ページテーブル自身の後ろの半分に置く
-        self.put(
-            self.page(TABLES + 2) + 8 * (LOW >> 21),
-            table(TABLES + 5) | PTE_VALID,
-        );
+        // phys_base を 8 か 2048 ずらしても、最後の段までたどれるようにする
+        for shift in [0, 8, 2048] {
+            let last = self.page(TABLES + 2) + 8 * (LOW >> 21);
+            self.put(self.page(TABLES) + shift, table(TABLES + 1) | PTE_VALID);
+            self.put(self.page(TABLES + 1) + shift, table(TABLES + 2) | PTE_VALID);
+            self.put(last + shift, table(TABLES + 5) | PTE_VALID);
+        }
         for page in 0..8 {
-            self.put(self.page(TABLES + 5) + 8 * page, table(CODE + page) | ALL);
+            for shift in [0, 2048] {
+                let at = self.page(TABLES + 5) + 8 * page + shift;
+                // 最後は、線形メモリの終わりのページにする
+                let target = if page == 7 { SCRATCH - 1 } else { CODE + page };
+                self.put(at, table(target) | ALL);
+            }
         }
         let regs = self.page(REGS);
         for register in 0..32 {
-            let place = LOW + PAGE * (DATA - CODE) + 64 * register;
+            // よく使う X8 は、ページの後ろ半分を指す
+            let place = LOW + PAGE * (DATA - CODE) + 264 * register % PAGE;
             self.put(regs + 8 * register, place);
         }
         self.put(regs + PC, LOW);
         let count = self.input.byte() % 32;
         for index in 0..u64::from(count) {
-            self.put_code(self.page(CODE) + 4 * index);
+            let at = self.page(CODE) + 4 * index;
+            self.put_code(at);
+            // phys_base を 2048 ずらしても、同じ命令を動かす
+            let word = self.host.memory.read_u32(at).unwrap();
+            self.host.memory.write_u32(at + 2048, word).unwrap();
         }
         // SAFETY: タスクの中で呼ばれる
         unsafe { w2c_kernel_kw_set_pgd(self.kernel, self.page(TABLES)) };
@@ -327,7 +342,8 @@ impl Player<'_> {
                 // kw_cpu の公開された欄と、排他モニタ
                 let offset = 8 * u64::from(input.byte() % 10);
                 let value = match offset {
-                    PHYS_BASE => input.pick(&[0, SIZE, 1 << 40, 1 << 63]),
+                    // ページの境界に揃わない物も選ぶ
+                    PHYS_BASE => input.pick(&[0, SIZE, 1 << 40, 1 << 63, 8, 2048]),
                     IRQ_PENDING => {
                         input.pick(&[self.page(IRQ), SIZE - 4, SIZE - 3, SIZE, 0, 1 << 40, !3])
                     }

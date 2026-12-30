@@ -1,7 +1,7 @@
 //! 決まりを守るとは限らないゲストと、[`VsockStream`] の利用者を、入力の順番で演じる。
 //!
 //! 接続ごとに、[`super`] の文書の決まりから、あるべき姿 ([`Peer`]) を別に求め、返る値、渡されるパケット、届くデータを
-//! 1 つずつ比べる。製品のコードから状態を読むのは、上限と知らせの確認だけ。
+//! 1 つずつ比べる。製品のコードから状態を読むのは、上限の確認だけ。
 
 use std::os::fd::AsRawFd;
 
@@ -68,6 +68,18 @@ struct Peer {
     base: u32,
     buf_alloc: u32,
     guest_fwd_cnt: u32,
+
+    /// 最後のパケットでゲストに伝えた、読んだ量
+    told: usize,
+    /// 読んだ量を伝える必要がある。ゲストが尋ねたか、枠の 1/4 を読んだ
+    update_due: bool,
+    /// 枠を使い切ったことを伝え、まだ増えていない
+    credit_asked: bool,
+    /// 渡す物があるのに、先に渡された接続
+    overtaken_by: Vec<u32>,
+    /// `WouldBlock` を返し、まだやり直していない操作
+    read_blocked: bool,
+    write_blocked: bool,
 }
 
 struct Lab<'a> {
@@ -124,6 +136,7 @@ impl Peer {
     fn hear(&mut self, header: &Header) {
         self.buf_alloc = header.buf_alloc;
         self.guest_fwd_cnt = header.fwd_cnt;
+        self.credit_asked &= self.credit() == 0;
         let len = header.len as usize;
         let is_open = self.phase == Phase::Open;
         match header.op {
@@ -144,7 +157,8 @@ impl Peer {
                     self.end(ErrorKind::BrokenPipe);
                 }
             }
-            CREDIT_UPDATE | CREDIT_REQUEST if is_open => {}
+            CREDIT_UPDATE if is_open => {}
+            CREDIT_REQUEST if is_open => self.update_due = true,
             _ => {
                 self.reset_due = true;
                 self.end(ErrorKind::InvalidData);
@@ -161,14 +175,40 @@ impl Peer {
 
     /// ゲストに渡す物が残っているか
     fn owes(&self) -> bool {
-        let unsent = self.unsent();
-        self.reset_due
-            || self.phase == Phase::New
-            || unsent > 0 && self.credit() > 0
-            || self.phase == Phase::Open
-                && unsent == 0
-                && self.shutdown_wanted
-                && !self.shutdown_seen
+        let has_data = self.unsent() > 0;
+        match self.phase {
+            _ if self.reset_due => true,
+            Phase::New => true,
+            Phase::Requested | Phase::Ended(_) => false,
+            Phase::Open => {
+                self.update_due
+                    || has_data && (self.credit() > 0 || !self.credit_asked)
+                    || !has_data && self.shutdown_wanted && !self.shutdown_seen
+            }
+        }
+    }
+
+    /// 利用者が `count` バイトを読んだ。
+    fn note_read(&mut self, count: usize) {
+        self.read += count;
+        // Linux は、自分と相手の受信バッファの小さい方までしか、続けて送らない
+        let window = RECEIVE_BUFFER.min(self.buf_alloc as usize);
+        self.update_due |= count > 0 && self.read - self.told >= window / 4;
+    }
+
+    /// `WouldBlock` を返した操作を、やり直せる
+    fn is_ready(&self) -> bool {
+        let can_read = self.arrived > self.read || self.guest_sent_all || !self.is_live();
+        let can_write = match self.phase {
+            Phase::New | Phase::Requested => false,
+            Phase::Open => {
+                self.shutdown_wanted
+                    || self.guest_is_deaf
+                    || self.written - self.delivered < SEND_BUFFER
+            }
+            Phase::Ended(_) => true,
+        };
+        self.read_blocked && can_read || self.write_blocked && can_write
     }
 
     /// ゲストに渡されたパケットが、今の姿に合うか
@@ -184,6 +224,9 @@ impl Peer {
             }
         );
         assert!(header.op == DATA || payload.is_empty());
+        // どのパケットも、読んだ量を伝える
+        self.told = self.read;
+        let update_due = mem::take(&mut self.update_due);
         if self.reset_due {
             assert_eq!(header.op, RESET, "終わった接続のパケット");
             self.reset_due = false;
@@ -202,8 +245,11 @@ impl Peer {
                 assert!(self.shutdown_wanted && !self.shutdown_seen && unsent == 0);
                 self.shutdown_seen = true;
             }
-            (CREDIT_REQUEST, Phase::Open) => assert!(unsent > 0 && self.credit() == 0),
-            (CREDIT_UPDATE, Phase::Open) => {}
+            (CREDIT_REQUEST, Phase::Open) => {
+                assert!(unsent > 0 && self.credit() == 0 && !self.credit_asked);
+                self.credit_asked = true;
+            }
+            (CREDIT_UPDATE, Phase::Open) => assert!(update_due, "用のない CREDIT_UPDATE"),
             (op, _) => panic!("今の状態では送らないはずのパケット: {op}"),
         }
     }
@@ -345,6 +391,12 @@ impl<'a> Lab<'a> {
             base,
             buf_alloc: 0,
             guest_fwd_cnt: base,
+            told: 0,
+            update_due: false,
+            credit_asked: false,
+            overtaken_by: Vec::new(),
+            read_blocked: false,
+            write_blocked: false,
         });
     }
 
@@ -373,7 +425,10 @@ impl<'a> Lab<'a> {
             _ => Err(ErrorKind::WouldBlock),
         };
         assert!(matches(peer.host_port, false, peer.read, &buffer[..ready]));
-        peer.read += ready;
+        peer.note_read(ready);
+        if len > 0 {
+            peer.read_blocked = expected == Err(ErrorKind::WouldBlock);
+        }
         self.work += ready;
         self.compare(result, expected);
     }
@@ -397,6 +452,9 @@ impl<'a> Lab<'a> {
             Phase::Open => Ok(len.min(room)),
         };
         peer.written += expected.unwrap_or(0);
+        if len > 0 {
+            peer.write_blocked = expected == Err(ErrorKind::WouldBlock);
+        }
         self.work += len;
         self.compare(result, expected);
     }
@@ -418,6 +476,8 @@ impl<'a> Lab<'a> {
             Phase::Open | Phase::Ended(ErrorKind::BrokenPipe) => Ok(0),
             Phase::Ended(kind) => Err(kind),
         };
+        // 接続の完了は、書き込みと同じ待ち方をする
+        peer.write_blocked = expected == Err(ErrorKind::WouldBlock);
         self.compare(result, expected);
     }
 
@@ -599,6 +659,16 @@ impl<'a> Lab<'a> {
         );
         let port = |peer: &Peer| peer.host_port == header.src_port;
         let index = self.peers.iter().position(port).expect("ない接続");
+        // 順に回れば、待っている間に、同じ接続が 2 度先に進むことはない
+        for (other, peer) in self.peers.iter_mut().enumerate() {
+            if other == index || !peer.owes() {
+                peer.overtaken_by.clear();
+                continue;
+            }
+            let again = peer.overtaken_by.contains(&header.src_port);
+            assert!(!again, "順番が回ってこない");
+            peer.overtaken_by.push(header.src_port);
+        }
         let peer = &mut self.peers[index];
         assert_eq!(header.dst_port, peer.guest_port);
         peer.check_packet(&header, payload, max_payload);
@@ -686,26 +756,32 @@ impl<'a> Lab<'a> {
             assert!(connection.unsent.capacity() <= 2 * SEND_BUFFER);
         }
         // 取り終えたゲストには、次の物を割り込みで知らせる
-        if self.idle && vsock.has_packet() {
+        if self.idle && (!self.replies.is_empty() || self.peers.iter().any(Peer::owes)) {
             assert!(irqs & 1 << Irq::Vsock as u32 != 0, "知らせずに待たせている");
             self.idle = false;
         }
+        drop(vsock);
         // 破棄した接続の fd を待つ者はいない
-        let held = || vsock.connections.values().filter(|c| !c.released);
-        let mut fds: Vec<libc::pollfd> = Vec::new();
-        for connection in held() {
-            fds.push(libc::pollfd {
-                fd: connection.event.as_fd().as_raw_fd(),
+        let held = || {
+            self.peers
+                .iter()
+                .filter_map(|p| Some((p, p.stream.as_ref()?)))
+        };
+        let mut fds: Vec<_> = held()
+            .map(|(_, stream)| libc::pollfd {
+                fd: stream.as_fd().as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
-            });
-        }
+            })
+            .collect();
         // SAFETY: fds は、呼び出しの間は有効
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) };
-        for (connection, fd) in held().zip(fds) {
-            let ready = connection.read_blocked && connection.can_read()
-                || connection.write_blocked && connection.can_write();
-            assert_eq!(fd.revents != 0, ready, "fd の知らせが、状態と違う");
+        for ((peer, _), fd) in held().zip(fds) {
+            assert_eq!(
+                fd.revents != 0,
+                peer.is_ready(),
+                "fd の知らせが、状態と違う"
+            );
         }
     }
 }
