@@ -112,8 +112,10 @@ abstract class VmTestCase extends TestCase
     /**
      * ワーカーが、回収を待つだけの状態になるまで true。最初のスレッドが先に終わることがあるため、残りがないことも
      * 確かめる。回収は .so がする。
+     *
+     * @phpstan-impure
      */
-    protected static function isRunning(int $worker): bool
+    public static function isRunning(int $worker): bool
     {
         return count((array) scandir("/proc/{$worker}/task")) > 3
             || !str_contains((string) file_get_contents("/proc/{$worker}/stat"), ') Z ');

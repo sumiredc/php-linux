@@ -401,7 +401,7 @@ Session::close(): void   // 何度呼んでもよい。以後の操作は Sessio
 - **版の照合**: 起動時に ABI の版と、`.so`・ワーカー間のプロトコルの版を照合し、違えば `engine_error` にする。
 - 結果は PHP の文字列へコピーし、`finally` で直ちに `sandbox_result_free` を呼ぶ。`CData` は利用者に渡さない。
 - **FFI の有効化**: `ffi.enable` の既定値は `preload` で、SAPI が `cli` の場合を除き、FFI は preload したコードからしか使えない。
-  - FFI を呼ぶ PHP クラスを全て preload の対象にし、束縛は `FFI::scope()` で取得する。クラスは `opcache.preload`、`.so` は `ffi.preload` で読み込み、両方を設定する。FPM を root で起動すると `opcache.preload_user` が必須になり、その構成では preload の中で `FFI::load()` を使えないため。
+  - FFI を呼ぶ PHP クラスを全て preload の対象にし、束縛は `FFI::scope()` で取得する。クラスは `opcache.preload`、`.so` は `ffi.preload` で読み込み、両方を設定する。FrankenPHP では `ffi.preload` が効かない。読み込んだヘッダーの一覧はスレッドごとにあり、起動時のスレッドの分しか作られないため（1.14.3、PHP 8.3.38 と 8.6.1 で確認）。スレッドごとに、preload したクラスが `lib/` のヘッダーを `FFI::load()` で読む。FPM を root で起動すると `opcache.preload_user` が必須になり、その構成では preload の中で `FFI::load()` を使えないため。
   - `opcache.preload` は 1 ファイルしか指定できないため、アプリの preload からも `require` できる `php/preload.php` を同梱する。先に読み込まれていたクラスは、読み直さない。
   - どちらも `php.ini` で指定する。プール設定の `php_admin_value` は、preload の後に働くため効かない。
   - `ffi.enable=true` は全スクリプトに FFI を開放するため推奨しない。
@@ -412,7 +412,9 @@ Session::close(): void   // 何度呼んでもよい。以後の操作は Sessio
 - **長いセッション**: エージェントでの利用は数分以上続くため、CLI やキューのワーカーを基本とする。セッションはリクエストをまたげない。
 - **呼び出し中の占有**: 呼び出しは同期で、実行中は PHP-FPM のワーカー、FrankenPHP のスレッド、Swoole のプロセス全体が塞がる。非同期 API は v0.1.0 に含めない。同時実行数の上限は、利用側の設定とキューで管理する。
 - **PHP 側の期限**: `max_execution_time` は、Linux の NTS では CPU 時間、ZTS では実時間で数える。`.so` を呼ぶ間は `set_time_limit(0)` で止め、結果を受け取ってから元の値に戻す（始めから数え直しになる）。止めないと、`exec` の途中で過ぎたときに、結果のメモリが残るか、PHP 8.5 以上では PHP ごと SIGSEGV で落ちる（8.5.14 と 8.6.1 の NTS と ZTS で確認。FFI の呼び出し中の時間切れで起き、このライブラリがなくても再現する）。`disable_functions` や `php_admin_value` で止められないときは、そのまま呼ぶ。このとき、`fatal_error_backtraces=0`（PHP 8.5 で加わった設定）にすれば落ちず、普通の致命的エラーになる（8.6.1 の ZTS の FPM と `php_admin_value`、8.5.14 と 8.6.1 の NTS の CLI で、どちらも確認）。利用者の他のエラーの表示も変わるため、ライブラリからは変えず、README で案内する。時間切れの後の shutdown 関数には PHP が制限をかけないため、そこでは戻さない。結果を写す途中で `memory_limit` を超えたときも戻らず、残りの shutdown 関数には制限がかからない。FPM の `request_terminate_timeout` は VM の期限より長くする。`.so` は `EINTR` で再試行する。
-- 対象は PHP 8.3 以上、NTS / ZTS 両対応。公式の Docker イメージで、8.3〜8.6 の NTS と ZTS の CLI、8.5（NTS）と 8.6（ZTS）の FPM を確かめる（`ci/php-docker.sh --php <版>`、`heavy.yml` の `php`）。aarch64 では 8.5（NTS）と 8.6（ZTS）だけにする。PR ごとの CI は 8.3（NTS）だけで動かす。
+- 対象は PHP 8.3 以上、NTS / ZTS 両対応。公式の Docker イメージで、8.3〜8.6 の NTS と ZTS の CLI、8.5（NTS）と 8.6（ZTS）の FPM を確かめる（`ci/php-docker.sh --php <版>`、`heavy.yml` の `php`）。aarch64 では 8.5（NTS）と 8.6（ZTS）だけにする。PR ごとの CI は 8.3（NTS）だけで動かす。FrankenPHP の worker モードは、公式イメージの 1.14.3（PHP 8.3.38 と 8.6.1）で、x86_64 と aarch64 の両方で確かめる（`ci/php-docker.sh --frankenphp <版>`、`heavy.yml` の `frankenphp`）。
+- **FrankenPHP の強制停止**: ワーカーの始め直しで 6 秒を過ぎたリクエストは、FrankenPHP が PHP の時間切れの印を直接立てて止める。`set_time_limit(0)` では防げない。`.so` の呼び出し中なら、VM は閉じるが、結果 1 つがプロセスが終わるまで残る。PHP 8.5 以上では、上と同じ PHP の欠陥で、プロセスごと SIGSEGV で落ちる（8.6.1 で確認。8.3.38 では落ちない）。`fatal_error_backtraces=0` にすれば、普通の致命的エラーになる。README で案内する。SIGTERM での終了では、34 秒の `exec` も終わるまで待つことを確かめた。
+- **スレッド**: `.so` は、プロセス全体で共有する状態も、スレッドに紐づく状態も持たない。セッションは `open()` ごとに別の領域にあり、PHP の側の static 変数（`.so` の束縛と、閉じていない物の一覧）は、ZTS ではスレッドごとに分かれる。
 
 ### 5.3 リソース制限
 
@@ -454,7 +456,10 @@ Session::close(): void   // 何度呼んでもよい。以後の操作は Sessio
 2. **オブジェクトの破棄**: `__destruct`。
 3. **リクエスト終了時**: `register_shutdown_function` で、開いたままのセッションと、受け取って写し終えていない結果を全て閉じる。致命的エラーでは `finally` と `__destruct` が実行されず、FPM ではプロセスが次のリクエストに使われて 4 も働かないため必要（ワーカーが残ることを実測した）。
    - **一覧の持ち方**: `Session` ではなく、その中の `.so` のポインタを持つオブジェクトを、強い参照で持つ。`Session` を持つと `__destruct` が動かない。`WeakMap` は使ってはいけない。致命的エラーの後は、PHP が `__destruct` を呼ばずにローカル変数を片付け、閉じる前に一覧から消えるため。特定の版の問題ではなく、8.3.6（Ubuntu）、8.3.38、8.5.14 の `memory_limit` のエラーで確認した。
-   - **リクエストごとに動かない環境**: Swoole、RoadRunner、キューのワーカー。1、2、5 に頼る。FrankenPHP の worker モード（1.14.3、PHP 8.3.38、`dunglas/frankenphp@sha256:2dcf2af5ffa289dd7914f8b2213649aeed4f04d39fa01d177803508a5f413750` で確認）も同じで、ワーカーのスクリプトが終わるときにだけ動く。
+   - **リクエストごとに動かない環境**: Swoole、RoadRunner、キューのワーカー。1、2、5 に頼る。FrankenPHP の worker モードも同じで、ワーカーのスクリプトが終わるときにだけ動く。1.14.3（PHP 8.3.38 と 8.6.1）の結合テストで、次を確かめた。
+     - リクエストの中の変数だけにある物は、どの終わり方でも閉じる。
+     - static 変数に残した物は、正常な終わりと捕まえていない例外では残り、同じスレッドの次のリクエストから使える。`exit()`、致命的エラー、時間切れ、スクリプトの終わり、管理 API による始め直しでは、スクリプトが終わるため閉じる。
+     - 残した物は 5 で終わる。回収は、次にそのセッションを使うか手放すときで、それまではゾンビになる。
    - **VM が残り、5 で止まる場合**: shutdown 関数かデストラクターが致命的エラー、例外、`exit()` で終わり、PHP が残りを呼ばないとき（先に登録された関数の失敗、その中で開いたセッションを含む。正常なリクエストの後でも起きる）。古い PHP（8.3.14 で確認）で、再帰が `memory_limit` を使い切ったとき。
    - **結果が残る場合**: `max_execution_time` を止められない環境（§5.2 の「PHP 側の期限」）だけで起きる。`.so` の関数が戻った直後、PHP がポインタを受け取る前に時間切れのエラーが起きると、VM は閉じるが、その結果 1 つはプロセスが終わるまで残る。実時間で数える ZTS で起きやすい（FrankenPHP で、3 MB の出力なら 1 回に約 2.9 MB）。これも直すには、結果を `.so` の側でもセッションに結び付ける必要があり、C ABI の変更になるため行わない。
 4. **PHP プロセスの終了**: ワーカーが通信路の切断を検知して終了する。`PR_SET_PDEATHSIG` は、親プロセスではなく起動したスレッドの終了で届き、ZTS や FrankenPHP で誤って働くため使わない。他のワーカーが通信路を引き継いで切断が伝わらなくなるのを防ぐため、`.so` が開く fd には全て close-on-exec を付ける。fork した子プロセスが通信路を持ち続ける場合は、5 で止まる。
