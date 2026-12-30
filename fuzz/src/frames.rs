@@ -145,7 +145,7 @@ fn decode<M: Side>(stream: &[u8], mut chunk: impl FnMut(usize) -> usize) -> Deco
     Decoded { messages, end }
 }
 
-/// `stream` を形式の表のとおりに読み、`actual` と合うことを確かめる。JSON の中身の正しさは調べない。
+/// `stream` を形式の表のとおりに読み、`actual` と合うことを確かめる。JSON の値が型に合うかは調べない。
 fn check_against_format<M: Side>(stream: &[u8], actual: &Decoded<M>) {
     let Some((head, mut rest)) = stream.split_first_chunk::<PREAMBLE_LEN>() else {
         assert_eq!(actual.end, Err(Error::Truncated));
@@ -195,6 +195,10 @@ fn check_against_format<M: Side>(stream: &[u8], actual: &Decoded<M>) {
         };
         let expected = (!M::is_json(kind)).then_some(payload);
         assert_eq!(message.parts(), (kind, expected));
+        if M::is_json(kind) {
+            let json = serde_json::from_slice::<serde_json::Value>(payload);
+            assert!(json.is_ok(), "JSON でない本体を受け入れた: {json:?}");
+        }
         rest = after;
     };
     assert_eq!(messages.next(), None, "余分なメッセージ");
@@ -303,6 +307,9 @@ mod tests {
                 message.encode(&mut data).unwrap();
             }
             check::<M>(&data);
+            let stream = [&preamble()[..], &data].concat();
+            let decoded = decode::<M>(&stream, |_| usize::MAX);
+            assert_eq!((decoded.messages, decoded.end), (messages, Ok(())));
             let path = dir.join(name);
             if std::env::var_os("UPDATE_SEEDS").is_some() {
                 std::fs::create_dir_all(&dir).unwrap();

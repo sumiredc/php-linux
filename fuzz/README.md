@@ -4,8 +4,8 @@
 
 ```sh
 ci/fuzz.sh request_frames 60              # 続きから 60 秒動かす
-ci/fuzz.sh request_frames --total 86400   # 合計が 24 時間になるまで動かす
-ci/fuzz.sh status                         # 対象ごとの合計
+ci/fuzz.sh request_frames --total 86400   # 今のコードで使った CPU 時間の合計が 24 時間になるまで動かす
+ci/fuzz.sh status                         # 対象とバイナリごとの合計
 ci/fuzz.sh request_frames fuzz/out/request_frames/crashes/crash-...   # クラッシュの再現
 ```
 
@@ -17,9 +17,11 @@ ci/fuzz.sh request_frames fuzz/out/request_frames/crashes/crash-...   # クラ�
 ## 止める、続ける
 
 - Ctrl-C で止めると、そこまでを記録する。同じコマンドで続きから動く。電源が切れるなどで急に止まっても、失う記録は最大 10 分。
-- PC がスリープすると止まる。長く動かすときは、macOS なら `caffeinate -i ci/fuzz.sh ...` とする。
-- `--total` の合計には、前の commit で動かした分も入る。対象のコードを変えたら、`fuzz/out/<対象>/runs.tsv` を消して数え直す。
-- 1 つの実行が、CPU を 1 つと、メモリを最大 2 GB 使う (コンテナの上限。libFuzzer は 1.5 GB で失敗にする)。並列に動かすには、別々の端末で起動する。対象が同じでもよく、見つけた入力は共有する。
+- `<秒>` は実時間、`--total` は対象が使った CPU 時間 (user + sys) で数える。スリープや、他の処理に CPU を取られた時間は、`--total` に入らない。
+- `--total` は、今のバイナリと同じ SHA-256 の記録のうち、失敗しなかった回だけを数える。対象か、その依存関係を変えると、自動で 0 から数え直す。無関係な commit では変わらない。パスがバイナリに入るため、別の場所の worktree では、同じコードでも数え直しになる。
+- CPU 時間がほとんど進まない (5% 未満の) 区切りが 3 回続いたら、止まっているとみなして失敗で終わる。
+- スリープの間は進まない。長く動かすときは、macOS なら `caffeinate -i ci/fuzz.sh ...` とする。
+- 1 つの実行が、CPU を 1 つと、メモリを最大 3 GB 使う。1.5 GB を超えたら入力を残して失敗にし、3 GB はコンテナの上限。並列に動かすには、別々の端末で起動する。対象が同じでもよく、見つけた入力は共有する。
 
 ## 結果
 
@@ -28,8 +30,10 @@ ci/fuzz.sh request_frames fuzz/out/request_frames/crashes/crash-...   # クラ�
 | 場所 | 中身 |
 | --- | --- |
 | `corpus/` | 新しい経路を通った入力。続きはここから始まる |
-| `crashes/` | 失敗した入力。1 つの入力に 10 秒を超えてかかった物と、メモリの上限を超えた物を含む |
-| `runs.tsv` | 開始した時刻、秒数、実行回数、カバレッジ (通った辺の数)、結果、commit |
+| `crashes/` | 失敗した入力。1 つの入力に 10 秒を超えてかかった物と、メモリの上限を超えた物を含む。`slow-unit-` で始まる物は、遅かっただけで、失敗ではない |
+| `runs.tsv` | 開始した時刻、CPU 時間、実時間、実行回数、カバレッジ (通った辺の数)、結果、失敗の入力、commit、バイナリの SHA-256 |
+
+`status` の「失敗」は、失敗で終わった回数。強制終了や、対象が途中で `_exit` したときは入力が残らず、「入力なし」と出る。原因は、実行したときの出力から調べる。
 
 `heavy.yml` では、`crashes/` が artifact に残る。公開リポジトリのため、GitHub にログインした誰でも取得できる。
 

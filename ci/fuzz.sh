@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # ファジングを Docker の中で動かす。対象は fuzz/src/bin/ にあり、結果は fuzz/out/<対象>/ に残る。
 #   ci/fuzz.sh <対象> <秒>          続きから、この時間だけ動かす
-#   ci/fuzz.sh <対象> --total <秒>  これまでの合計がこの時間になるまで動かす。止めたら、同じコマンドで続ける
+#   ci/fuzz.sh <対象> --total <秒>  今のコードで使った CPU 時間の合計が、この秒数になるまで動かす
 #   ci/fuzz.sh <対象> <ファイル>    1 つの入力だけを動かす (クラッシュの再現)
 #   ci/fuzz.sh list                 対象の一覧
-#   ci/fuzz.sh status               対象ごとの合計
-# 1 つの実行が、CPU を 1 つと、メモリを最大 2 GB 使う。並列に動かすには、別々に起動する (同じ対象でもよい)。
+#   ci/fuzz.sh status               対象とバイナリごとの合計
+# 1 つの実行が、CPU を 1 つと、メモリを最大 3 GB 使う。並列に動かすには、別々に起動する (同じ対象でもよい)。
 # 詳細は fuzz/README.md を参照。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,16 +19,28 @@ targets() { basename -s .rs fuzz/src/bin/*.rs; }
 
 status() {
   local target
-  echo '| 対象 | 時間 (秒) | 実行回数 | カバレッジ (辺) | クラッシュ | commit |'
-  echo '| --- | --- | --- | --- | --- | --- |'
+  echo '| 対象 | バイナリ | CPU 時間 (秒) | 実時間 (秒) | 実行回数 | カバレッジ (辺) | 失敗 | commit |'
+  echo '| --- | --- | --- | --- | --- | --- | --- | --- |'
   for target in $(targets); do
     [[ -f fuzz/out/$target/runs.tsv ]] || continue
-    # カバレッジは、コードが変わると比べられないため、最後の値を出す
-    awk -F '\t' -v target="$target" \
-      -v crashes="$(find "fuzz/out/$target/crashes" -type f | wc -l | tr -d ' ')" '
-      { seconds += $2; runs += $3; coverage = $4 }
-      !seen[$6]++ { commits = commits (commits ? ", " : "") substr($6, 1, 7) ($6 ~ /-dirty$/ ? "-dirty" : "") }
-      END { printf "| %s | %d | %d | %d | %d | %s |\n", target, seconds, runs, coverage, crashes, commits }
+    # 列は fuzz/run.sh にある。--total と同じく、失敗した回の時間は数えない
+    awk -F '\t' -v target="$target" '
+      !($9 in runs) { order[++n] = $9 }
+      { runs[$9] += $4; coverage[$9] = $5 }
+      $6 == "failed" { failed[$9]++; if ($7 == "-") lost[$9]++ }
+      $6 != "failed" { cpu[$9] += $2; wall[$9] += $3 }
+      !(($9, $8) in seen) {
+        seen[$9, $8]
+        commits[$9] = commits[$9] (commits[$9] ? ", " : "") substr($8, 1, 7) ($8 ~ /-dirty$/ ? "-dirty" : "")
+      }
+      END {
+        for (i = 1; i <= n; i++) {
+          b = order[i]
+          note = lost[b] ? sprintf(" (うち %d 回は入力なし)", lost[b]) : ""
+          printf "| %s | %s | %d | %d | %d | %d | %d%s | %s |\n",
+            target, substr(b, 1, 8), cpu[b], wall[b], runs[b], coverage[b], failed[b], note, commits[b]
+        }
+      }
     ' "fuzz/out/$target/runs.tsv"
   done
 }
@@ -61,13 +73,18 @@ commit=$(git rev-parse HEAD)
 container=(docker run --rm --init --env TINI_KILL_PROCESS_GROUP=1
   --user "$(id -u):$(id -g)" --volume "$PWD:$PWD" --workdir "$PWD/fuzz")
 
-# 依存関係も fuzz/target/ に残し、2 回目からは取得しない
+# 依存関係も fuzz/target/ に残し、2 回目からは取得しない。
+# cargo fuzz には --locked がないため、fuzz/Cargo.lock のずれは、先に cargo fetch で確かめる
 "${container[@]}" --env CARGO_HOME="$PWD/fuzz/target/cargo-home" --env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
-  "$image" cargo fuzz build --fuzz-dir . "$target"
+  "$image" sh -ec 'cargo fetch --quiet --locked; exec cargo fuzz build --fuzz-dir . "$1"' sh "$target"
 
-# ファイルの指定は、今のディレクトリではなく、リポジトリのルートから数える
-[[ ! -f ${1-} ]] || set -- "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
-# メモリの上限は、libFuzzer の -rss_limit_mb が先に働く。コンテナの上限は、それが効かないときの備え。
+# メモリの上限は、fuzz/run.sh の 1.5 GB が先に働く。コンテナの上限は、それが効かないときの備えで、
+# 速く増えても間に合うよう、差を空ける。4 つ並べても 12 GB に収まる
+container+=(--network none --memory 3g --memory-swap 3g --env COMMIT="$commit")
+
 # exec で、このスクリプトへの停止の合図をコンテナに届ける
-exec "${container[@]}" --network none --memory 2g --memory-swap 2g --env COMMIT="$commit" \
-  "$image" ./run.sh "$target" "$@"
+if [[ $1 != --total && ! $1 =~ ^[0-9]+$ ]]; then
+  # リポジトリの外のファイルも使えるよう、中身を標準入力で渡す
+  exec "${container[@]}" --interactive "$image" ./run.sh "$target" --input <"$1"
+fi
+exec "${container[@]}" "$image" ./run.sh "$target" "$@"
