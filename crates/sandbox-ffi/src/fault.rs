@@ -73,6 +73,8 @@ END"#;
 impl Drop for Install {
     fn drop(&mut self) {
         DIRECTORY.set(None);
+        // SAFETY: 引数に条件はない
+        unsafe { libc::alarm(0) };
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -160,14 +162,17 @@ fn check_call(call: fn(Raw) -> *mut sandbox_result) {
     // セッションに触る前
     assert_internal_error(with("into_raw", || call(ptr::null_mut())));
 
-    let session = opened();
-    assert_internal_error(with("call", || call(session)));
-    assert_eq!(children().len(), 0);
-    let meta = text(call(session));
-    assert!(meta.contains(r#""status":"session_closed""#), "{meta}");
-    assert!(meta.contains("内部エラー"), "{meta}");
-    // SAFETY: 1 度だけ閉じる
-    unsafe { sandbox_close(session) };
+    // input では、引数の変換の途中で panic する
+    for name in ["call", "input"] {
+        let session = opened();
+        assert_internal_error(with(name, || call(session)));
+        assert_eq!(children().len(), 0, "{name}");
+        let meta = text(call(session));
+        assert!(meta.contains(r#""status":"session_closed""#), "{meta}");
+        assert!(meta.contains("内部エラー"), "{meta}");
+        // SAFETY: 1 度だけ閉じる
+        unsafe { sandbox_close(session) };
+    }
 }
 
 fn check_close() {

@@ -146,6 +146,8 @@ fn invalid(message: impl Into<String>) -> Outcome {
 ///
 /// `data` が NULL でなければ、`len` バイトを `'a` の間読めること。
 unsafe fn bytes<'a>(data: *const c_char, len: usize, name: &str) -> Result<&'a [u8], Outcome> {
+    #[cfg(test)]
+    fault::point("input");
     let refused = |what| Err(invalid(format!("{name} {what}")));
     match (data.is_null(), len) {
         (_, 0) => Ok(&[]),
