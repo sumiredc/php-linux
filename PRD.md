@@ -56,7 +56,7 @@ PHP アプリケーションから、隔離された使い捨ての Linux VM を
 
 ### 2.3 依存関係
 
-- **unkernel**: 依存する。カーネル、ゲスト CPU の模倣 (kwemu)、VM 内の基本環境を部品として組み込む。版は固定し、配布版を SHA-256 で検証して使う。供給が止まる場合に備えてソースを保管し、自分たちでもビルドできることを確認する。
+- **unkernel**: 依存する。カーネル、ゲスト CPU の模倣 (kwemu)、VM 内の基本環境を部品として組み込む。版は固定し、配布版を SHA-256 で検証して使う。fork は作らず、上流の公開リポジトリを参照し続ける。供給が止まる場合に備えて、固定した版をビルドする材料（unkernel、Linux、LLVM のソースと、道具一式）の写しを開発者の手元に残し、リポジトリには手順と SHA-256 の一覧だけを入れる（`unkernel/`）。写しだけを使い、ネットワークなしで 1 CPU 用のカーネルをビルドできることと、そのカーネルが x86_64 でカーネル CI と同じ検査に通ることを確認した（2026-12-30）。initrd だけは、材料の busybox が配布元から消えていたため、配布版から取り出して使う。
 - **go-linux**: 依存しない。JIT や通信処理の移植元として参考にし、移植したコードには MIT の著作権表示を残す。
 
 ### 2.4 ライセンス
@@ -411,8 +411,8 @@ Session::close(): void   // 何度呼んでもよい。以後の操作は Sessio
   - 利用者やジョブごとに `open()` し、singleton や static 変数に入れないことを文書に明記する（Octane、Swoole、キューのワーカー）。
 - **長いセッション**: エージェントでの利用は数分以上続くため、CLI やキューのワーカーを基本とする。セッションはリクエストをまたげない。
 - **呼び出し中の占有**: 呼び出しは同期で、実行中は PHP-FPM のワーカー、FrankenPHP のスレッド、Swoole のプロセス全体が塞がる。非同期 API は v0.1.0 に含めない。同時実行数の上限は、利用側の設定とキューで管理する。
-- **PHP 側の期限**: `max_execution_time` は、Linux の NTS では CPU 時間、ZTS では実時間で数える。`.so` を呼ぶ間は `set_time_limit(0)` で止め、結果を受け取ってから元の値に戻す（始めから数え直しになる）。止めないと、`exec` の途中で過ぎたときに、結果のメモリが残るか、PHP 8.5 以上では PHP ごと SIGSEGV で落ちる（8.5.14 と 8.6.1 の NTS と ZTS で確認。FFI の呼び出し中の時間切れで起き、このライブラリがなくても再現する）。`disable_functions` や `php_admin_value` で止められないときは、そのまま呼ぶ。このとき、`fatal_error_backtraces=0`（PHP 8.5 で加わった設定）にすれば落ちず、普通の致命的エラーになる。利用者の他のエラーの表示も変わるため、ライブラリからは変えず、README で案内する。時間切れの後の shutdown 関数には PHP が制限をかけないため、そこでは戻さない。結果を写す途中で `memory_limit` を超えたときも戻らず、残りの shutdown 関数には制限がかからない。FPM の `request_terminate_timeout` は VM の期限より長くする。`.so` は `EINTR` で再試行する。
-- 対象は PHP 8.3 以上、NTS / ZTS 両対応。
+- **PHP 側の期限**: `max_execution_time` は、Linux の NTS では CPU 時間、ZTS では実時間で数える。`.so` を呼ぶ間は `set_time_limit(0)` で止め、結果を受け取ってから元の値に戻す（始めから数え直しになる）。止めないと、`exec` の途中で過ぎたときに、結果のメモリが残るか、PHP 8.5 以上では PHP ごと SIGSEGV で落ちる（8.5.14 と 8.6.1 の NTS と ZTS で確認。FFI の呼び出し中の時間切れで起き、このライブラリがなくても再現する）。`disable_functions` や `php_admin_value` で止められないときは、そのまま呼ぶ。このとき、`fatal_error_backtraces=0`（PHP 8.5 で加わった設定）にすれば落ちず、普通の致命的エラーになる（8.6.1 の ZTS の FPM と `php_admin_value`、8.5.14 と 8.6.1 の NTS の CLI で、どちらも確認）。利用者の他のエラーの表示も変わるため、ライブラリからは変えず、README で案内する。時間切れの後の shutdown 関数には PHP が制限をかけないため、そこでは戻さない。結果を写す途中で `memory_limit` を超えたときも戻らず、残りの shutdown 関数には制限がかからない。FPM の `request_terminate_timeout` は VM の期限より長くする。`.so` は `EINTR` で再試行する。
+- 対象は PHP 8.3 以上、NTS / ZTS 両対応。公式の Docker イメージで、8.3〜8.6 の NTS と ZTS の CLI、8.5（NTS）と 8.6（ZTS）の FPM を確かめる（`ci/php-docker.sh --php <版>`、`heavy.yml` の `php`）。aarch64 では 8.5（NTS）と 8.6（ZTS）だけにする。PR ごとの CI は 8.3（NTS）だけで動かす。
 
 ### 5.3 リソース制限
 
@@ -629,6 +629,7 @@ kernel/
 php/src/            PHP ラッパー
 php/preload.php     opcache.preload 用。php/src を全て読み込む
 php/tests/          PHPUnit
+unkernel/           配布が止まったときに備えて、保管した材料だけで unkernel.wasm を作る手順と、材料の SHA-256。普段は使わない
 images/
   fetch.sh          基本イメージの版と SHA-256、取得
   build-python.sh   基本イメージに Python を足した erofs イメージの作成

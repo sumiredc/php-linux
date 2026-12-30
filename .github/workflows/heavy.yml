@@ -8,7 +8,7 @@ on:
       job:
         description: 動かす検査
         type: choice
-        options: [all, fuzz, memory]
+        options: [all, fuzz, php, memory]
         default: all
   # 60 日間リポジトリに動きがないと、GitHub が止める
   schedule:
@@ -67,6 +67,58 @@ jobs:
           name: crashes-${{ matrix.target }}-${{ runner.arch }}
           path: fuzz/out/${{ matrix.target }}/crashes/
           if-no-files-found: ignore
+
+  # 版ごとのジョブで使う lib/ を 1 度だけ作る
+  php-lib:
+    if: github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'php'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45 # カーネルのキャッシュがないときの上限
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/kernel
+      - run: rustup toolchain install # 版は rust-toolchain.toml に従う
+      - run: images/fetch.sh
+      - run: ci/ffi.sh build
+      # 公開リポジトリの artifact は誰でも取得でき、バイナリの配布になるため (PRD §2.4)、キャッシュで渡す。
+      # キャッシュを読めるのは、このリポジトリの workflow (fork からの PR を含む) だけ
+      # 失敗したジョブだけを再実行しても見つかるように、キーに実行の回数は入れない
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: lib
+          key: php-lib-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}
+
+  php:
+    needs: php-lib
+    # 片方の CPU のビルドが失敗しても、もう片方は動かす。失敗した方は、下の復元で失敗する
+    if: ${{ !cancelled() && needs.php-lib.result != 'skipped' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [8.3-nts, 8.3-zts, 8.4-nts, 8.4-zts, 8.5-nts, 8.5-zts, 8.6-nts, 8.6-zts]
+        runner: [ubuntu-latest]
+        include: # FPM も動かす 2 つ
+          - { version: 8.5-nts, runner: ubuntu-24.04-arm }
+          - { version: 8.6-zts, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: lib
+          key: php-lib-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - run: ci/php-docker.sh --php "$VERSION"
 
   # .so のメモリ検査 (ci/memory/README.md)
   memory:
