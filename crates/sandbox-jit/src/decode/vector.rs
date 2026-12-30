@@ -5,7 +5,7 @@
 
 use super::*;
 
-/// 整数の演算、比較、シフトと、浮動小数点の演算は None にする
+/// 整数の計算 ([`super::arithmetic`]) と、浮動小数点の演算は None にする
 pub(super) fn vector(word: u32) -> Option<Vector> {
     let q = bit(word, 30);
     let size = bits(word, 23, 22) as u8;
@@ -96,7 +96,7 @@ pub(super) fn vector(word: u32) -> Option<Vector> {
     })
 }
 
-fn register(word: u32, low: u32) -> u8 {
+pub(super) fn register(word: u32, low: u32) -> u8 {
     bits(word, low + 4, low) as u8
 }
 

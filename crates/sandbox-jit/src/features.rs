@@ -11,6 +11,8 @@ impl Features {
     pub const LSE: Self = Self(1 << 5);
     /// FJCVTZS
     pub const JSCVT: Self = Self(1 << 8);
+    /// SDOT、UDOT
+    pub const DOTPROD: Self = Self(1 << 9);
 
     /// `kw_set_isa` などの値から作る。
     pub const fn from_bits(bits: u64) -> Self {

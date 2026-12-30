@@ -73,7 +73,7 @@ pub enum Insn {
     },
     /// スカラーの浮動小数点
     Float(Float),
-    /// ベクトルの移動、並べ替え、論理演算
+    /// ベクトルの移動、並べ替え、論理演算、整数の計算
     Vector(Vector),
     /// LD1〜LD4、ST1〜ST4、LD1R〜LD4R
     Structure(Structure),
@@ -568,7 +568,7 @@ pub enum IntegerRegister {
     Vector(u8),
 }
 
-/// ベクトルの移動、並べ替え、論理演算。FPCR にも FPSR にも触らない。
+/// ベクトルの移動、並べ替え、論理演算、整数の計算。FPCR に関係なく、FPSR は [`Arithmetic`] の飽和でだけ変わる。
 ///
 /// `q` なら 128 ビット、違えば下位の 64 ビットを計算し、上位を 0 にする。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -648,6 +648,8 @@ pub enum Vector {
         rn: u8,
         rm: u8,
     },
+    /// 整数の計算
+    Arithmetic(Arithmetic),
 }
 
 /// V レジスタの、`1 << size` バイトの要素の `index` 番目
@@ -690,6 +692,347 @@ pub enum PermuteOp {
     Unzip,
     /// 偶数番 (`second` なら奇数番) の要素の組
     Transpose,
+}
+
+/// ベクトルの整数の計算。要素は `1 << size` バイトで、断りがなければ、要素の幅であふれた分を捨てる。
+///
+/// 書かない残りの上位は 0 になる。「飽和する」演算では、範囲の外の結果を一番近い端の値にし、1 つでもそうなれば
+/// FPSR の QC を 1 にする。0 には戻さない。`signed` は、要素を符号付きと見るか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arithmetic {
+    /// ADD、CMEQ、SMAX など。`rn` と `rm` の、同じ位置の要素から
+    Binary {
+        lanes: Lanes,
+        size: u8,
+        op: LaneOp,
+        rd: u8,
+        rn: u8,
+        rm: LaneOperand,
+    },
+    /// ADDP、SMAXP など。`rm:rn` の、隣り合う 2 つずつから
+    Pairwise {
+        q: bool,
+        size: u8,
+        op: PairOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// ABS、CLZ など
+    Unary {
+        lanes: Lanes,
+        size: u8,
+        op: LaneUnary,
+        rd: u8,
+        rn: u8,
+    },
+    /// SSHR、SHL など。`amount` は、右なら 1〜要素のビット数、左なら 0〜その 1 つ前
+    Shift {
+        lanes: Lanes,
+        size: u8,
+        op: LaneShift,
+        amount: u8,
+        rd: u8,
+        rn: u8,
+    },
+    /// SADDLP、UADDLP と、`accumulate` なら、和を `rd` に足す SADALP、UADALP。
+    /// 隣り合う 2 つの和を、2 倍の幅で作る
+    AddPairs {
+        q: bool,
+        size: u8,
+        signed: bool,
+        accumulate: bool,
+        rd: u8,
+        rn: u8,
+    },
+    /// ADDV、SMAXV など。全ての要素から 1 つを作る。`size` が 3 なのは、スカラーの ADDP
+    Across {
+        q: bool,
+        size: u8,
+        op: AcrossOp,
+        rd: u8,
+        rn: u8,
+    },
+    /// SADDL、UMLAL など。`source` の要素を 2 倍の幅に広げて計算する。`size` は、広げる前の大きさ
+    Widen {
+        source: Part,
+        size: u8,
+        signed: bool,
+        op: WidenOp,
+        rd: u8,
+        rn: u8,
+        rm: LaneOperand,
+    },
+    /// SSHLL、USHLL と SHLL。2 倍の幅に広げてから、左に `amount` (0〜広げる前のビット数) ずらす
+    WidenShift {
+        /// `rn` の上位 64 ビットを使う
+        high: bool,
+        size: u8,
+        signed: bool,
+        amount: u8,
+        rd: u8,
+        rn: u8,
+    },
+    /// XTN、SHRN、SQXTN など。2 倍の幅の要素を右に `amount` (0〜狭めた後のビット数) ずらして、狭める。
+    /// `size` は、狭めた後の大きさ。`result` が上位なら、`rd` の下位は残る
+    Narrow {
+        result: Part,
+        size: u8,
+        amount: u8,
+        /// 捨てるビットを四捨五入する。`amount` が 0 なら false
+        round: bool,
+        op: NarrowOp,
+        rd: u8,
+        rn: u8,
+    },
+    /// ADDHN、SUBHN (`sub`) と、`round` なら RADDHN、RSUBHN。2 倍の幅の計算の、上位の半分。
+    /// `high` なら `rd` の上位に書き、下位は残る
+    NarrowHigh {
+        high: bool,
+        size: u8,
+        sub: bool,
+        round: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// SDOT、UDOT。32 ビットの要素に、同じ位置の 4 つのバイトの積を足す。`rm` の要素は 4 バイト
+    Dot {
+        q: bool,
+        signed: bool,
+        rd: u8,
+        rn: u8,
+        rm: LaneOperand,
+    },
+}
+
+impl Arithmetic {
+    /// FPSR の QC を 1 にすることがある
+    pub fn saturates(&self) -> bool {
+        match self {
+            Self::Binary { op, .. } => matches!(
+                op,
+                LaneOp::SaturatingAdd { .. }
+                    | LaneOp::SaturatingSubtract { .. }
+                    | LaneOp::DoublingHigh { .. }
+                    | LaneOp::ShiftBy { saturate: true, .. }
+            ),
+            Self::Unary { op, .. } => matches!(
+                op,
+                LaneUnary::Absolute { saturate: true }
+                    | LaneUnary::Negate { saturate: true }
+                    | LaneUnary::Accumulate { .. }
+            ),
+            Self::Shift { op, .. } => matches!(op, LaneShift::SaturatingLeft { .. }),
+            Self::Widen { op, .. } => matches!(
+                op,
+                WidenOp::Doubling | WidenOp::DoublingAdd | WidenOp::DoublingSubtract
+            ),
+            Self::Narrow { op, .. } => matches!(op, NarrowOp::Saturate { .. }),
+            Self::Pairwise { .. }
+            | Self::AddPairs { .. }
+            | Self::Across { .. }
+            | Self::WidenShift { .. }
+            | Self::NarrowHigh { .. }
+            | Self::Dot { .. } => false,
+        }
+    }
+}
+
+/// 計算する要素
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lanes {
+    /// 一番下の 1 つ (スカラーの形)
+    One,
+    /// 下位の 64 ビット
+    Half,
+    Full,
+}
+
+/// 狭い方の要素がある場所
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// 一番下の 1 つ (スカラーの形)
+    One,
+    Low,
+    /// 上位の 64 ビット。SADDL2、XTN2 など
+    High,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneOperand {
+    Register(u8),
+    /// どの要素にも、同じ 1 つを使う。掛け算だけにある
+    Element(Element),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneOp {
+    Add,
+    Subtract,
+    Multiply,
+    /// MLA: rd + rn × rm
+    MultiplyAdd,
+    /// MLS: rd - rn × rm
+    MultiplySubtract,
+    /// PMUL。桁上がりのない積の下位
+    MultiplyPolynomial,
+    /// SHADD、URHADD (`round`) など。あふれない幅での和の半分。`round` なら 1 を足してから半分にする
+    HalvingAdd {
+        signed: bool,
+        round: bool,
+    },
+    HalvingSubtract {
+        signed: bool,
+    },
+    /// 飽和する
+    SaturatingAdd {
+        signed: bool,
+    },
+    SaturatingSubtract {
+        signed: bool,
+    },
+    /// 成り立てば全てのビットが 1、違えば 0
+    Compare(LaneCompare),
+    /// SSHL、UQRSHL など。`rm` の要素の下位 8 ビットを符号付きの数と見て、正なら左、負なら右にずらす。
+    /// `round` なら、右にずらすときに四捨五入する。`saturate` なら飽和する
+    ShiftBy {
+        signed: bool,
+        round: bool,
+        saturate: bool,
+    },
+    Maximum {
+        signed: bool,
+    },
+    Minimum {
+        signed: bool,
+    },
+    /// SABD、UABD と、`accumulate` なら、差の絶対値を `rd` に足す SABA、UABA
+    Difference {
+        signed: bool,
+        accumulate: bool,
+    },
+    /// SQDMULH、SQRDMULH (`round`)。積の 2 倍の、上位の半分。飽和する
+    DoublingHigh {
+        round: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneCompare {
+    Equal,
+    /// CMTST: rn & rm が 0 でない
+    AnyBit,
+    Greater {
+        signed: bool,
+    },
+    GreaterOrEqual {
+        signed: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairOp {
+    Add,
+    Maximum { signed: bool },
+    Minimum { signed: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneUnary {
+    /// CLS。符号ビットと同じ値が続く数。符号ビット自身は数えない
+    LeadingSigns,
+    LeadingZeros,
+    /// CNT。1 のビットの数
+    CountOnes,
+    /// ABS、SQABS。`saturate` なら飽和する
+    Absolute {
+        saturate: bool,
+    },
+    Negate {
+        saturate: bool,
+    },
+    /// 符号付きの要素と 0 の比較
+    CompareZero(ZeroCompare),
+    /// SUQADD (`signed`) は符号付きの `rd` に符号なしの `rn` を、USQADD はその逆を足す。`rd` の範囲に飽和する
+    Accumulate {
+        signed: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZeroCompare {
+    Greater,
+    GreaterOrEqual,
+    Equal,
+    LessOrEqual,
+    Less,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneShift {
+    /// SSHR、URSRA など。`round` なら四捨五入し、`accumulate` なら `rd` に足す
+    Right {
+        signed: bool,
+        round: bool,
+        accumulate: bool,
+    },
+    Left,
+    /// SRI。`rd` の、ずらした値が入らない上位のビットは残る
+    InsertRight,
+    /// SLI。`rd` の下位のビットは残る
+    InsertLeft,
+    /// SQSHL、UQSHL、SQSHLU。`from` と `to` は、元と結果が符号付きか。飽和する
+    SaturatingLeft {
+        from: bool,
+        to: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcrossOp {
+    Add,
+    /// SADDLV、UADDLV。2 倍の幅の和
+    AddLong {
+        signed: bool,
+    },
+    Maximum {
+        signed: bool,
+    },
+    Minimum {
+        signed: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WidenOp {
+    Add,
+    /// SADDW。`rn` の要素は、始めから 2 倍の幅
+    AddWide,
+    Subtract,
+    SubtractWide,
+    /// SABDL、SABAL (`accumulate`)
+    Difference {
+        accumulate: bool,
+    },
+    Multiply,
+    MultiplyAdd,
+    MultiplySubtract,
+    /// SQDMULL。積の 2 倍。飽和する
+    Doubling,
+    /// SQDMLAL。飽和させた積の 2 倍を `rd` に足し、もう 1 度飽和させる
+    DoublingAdd,
+    DoublingSubtract,
+    /// PMULL。桁上がりのない積
+    Polynomial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NarrowOp {
+    /// 上位を捨てる
+    Truncate,
+    /// 飽和する。`from` と `to` は、元と結果が符号付きか
+    Saturate { from: bool, to: bool },
 }
 
 /// 構造体の読み書き。フォールトした命令は何も変えない。番地は揃っていなくてよい
@@ -756,6 +1099,7 @@ impl Insn {
             Self::Data(Data::Crc32 { .. }) => Features::CRC32,
             Self::Atomic { .. } | Self::CompareSwap { .. } => Features::LSE,
             Self::Float(Float::ToJavaScript { .. }) => Features::JSCVT,
+            Self::Vector(Vector::Arithmetic(Arithmetic::Dot { .. })) => Features::DOTPROD,
             _ => Features::NONE,
         }
     }

@@ -1,6 +1,6 @@
 //! ホストの CPU にある命令。
 
-use super::{Inst, ShuffleOp};
+use super::{Inst, Lane, PackedOp, ShuffleOp};
 
 /// 起動時に確かめる、x86_64 の全ての CPU にあるとは限らない命令。ないのに動かすと、プロセスが止まる
 #[derive(Clone, Copy, Debug)]
@@ -44,10 +44,22 @@ impl Processor {
                 op: ShuffleOp::Bytes,
                 ..
             } => self.ssse3,
-            Inst::RoundFloat { .. } => self.sse4_1,
+            Inst::Packed { op, lane, .. } => self.sse4_1 || is_sse2(*op, *lane),
+            Inst::RoundFloat { .. } | Inst::WidenPacked { .. } => self.sse4_1,
             Inst::MultiplyAdd { .. } => self.fma,
             Inst::HalfToSingle { .. } | Inst::SingleToHalf { .. } => self.f16c,
             _ => true,
         }
+    }
+}
+
+/// どの x86_64 の CPU にもある。他は SSE4.1
+fn is_sse2(op: PackedOp, lane: Lane) -> bool {
+    match op {
+        PackedOp::Add | PackedOp::Subtract | PackedOp::Equal | PackedOp::Greater => true,
+        PackedOp::MaximumSigned | PackedOp::MinimumSigned | PackedOp::Multiply => {
+            lane == Lane::Word
+        }
+        PackedOp::MaximumUnsigned | PackedOp::MinimumUnsigned => lane == Lane::Byte,
     }
 }

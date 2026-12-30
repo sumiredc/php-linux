@@ -6,6 +6,7 @@
 //! `src/jit/differential.rs` も、同じ表から 1 命令ずつの組み合わせを作る ([`any_word`])。
 
 use std::fmt::Write;
+use std::sync::LazyLock;
 
 /// 命令の形。どの組み合わせも正しい符号になるように、使えない値のある欄は行を分ける
 pub struct Form {
@@ -226,11 +227,139 @@ pub const VECTORS: &[Form] = &[
     form(0x2e20_5800, 0x4040_0000, &[Rd, Rn]),
 ];
 
+/// ベクトルの整数の計算。SDOT と UDOT の他は、どの CPU にもある
+pub static ARITHMETIC: LazyLock<Vec<Form>> = LazyLock::new(|| {
+    const Q: u32 = 1 << 30;
+    const U: u32 = 1 << 29;
+    /// Q の位置も 1 になる
+    const SCALAR: u32 = 0x5000_0000;
+    const PAIR: &[Field] = &[Rd, Rn];
+    const THREE: &[Field] = &[Rd, Rn, Rm];
+    let mut forms = Vec::new();
+    // `sizes` の要素の大きさごとに 1 行。8 バイトの要素は、Q が 1 のときだけ
+    let mut add = |bits: u32, free: u32, sizes: &[u32], registers| {
+        for &size in sizes {
+            let (one, free) = if size == 3 { (Q, free & !Q) } else { (0, free) };
+            forms.push(form(bits | one | size << 22, free, registers));
+        }
+    };
+
+    // SQADD と SQSUB、CMGT と CMGE、SSHL など、ADD と CMTST。U が 1 の、符号なしや別の演算も
+    for (op, free) in [(1, 4), (6, 1), (8, 3), (16, 1)] {
+        let bits = 0x0e20_0400 | op << 11;
+        add(bits, Q | U | free << 11, &[0, 1, 2, 3], THREE);
+        let sizes: &[_] = if op == 1 { &[0, 1, 2, 3] } else { &[3] };
+        add(bits | SCALAR, U | free << 11, sizes, THREE);
+    }
+    add(0x5e20_4c00, U | 0x1000, &[0, 1, 2, 3], THREE); // スカラーの SQSHL と SQRSHL
+    // SHADD と SRHADD、SHSUB、SMAX と SMIN、SABD と SABA、MLA、SMAXP と SMINP
+    for (op, free) in [(0, 2), (4, 0), (12, 1), (14, 1), (18, 0), (20, 1)] {
+        let bits = 0x0e20_0400 | op << 11;
+        add(bits, Q | U | free << 11, &[0, 1, 2], THREE);
+    }
+    add(0x0e20_9c00, Q, &[0, 1, 2], THREE); // MUL
+    add(0x2e20_9c00, Q, &[0], THREE); // PMUL
+    add(0x0e20_b400, Q | U, &[1, 2], THREE); // SQDMULH
+    add(0x5e20_b400, U, &[1, 2], THREE);
+    add(0x0e20_bc00, Q, &[0, 1, 2, 3], THREE); // ADDP
+
+    // SUQADD、SQABS と SQNEG、0 との比較 (CMLT は U が 0 だけ)、ABS と NEG
+    for (op, free) in [(3, U), (7, U), (8, U), (9, U), (10, 0), (11, U)] {
+        let bits = 0x0e20_0800 | op << 12;
+        add(bits, Q | free, &[0, 1, 2, 3], PAIR);
+        let sizes: &[_] = if op < 8 { &[0, 1, 2, 3] } else { &[3] };
+        add(bits | SCALAR, free, sizes, PAIR);
+    }
+    // SADDLP と SADALP、CLS と CLZ、XTN と SQXTUN、SQXTN
+    for (op, free) in [(2, 4), (4, 0), (18, 0), (20, 0)] {
+        let bits = 0x0e20_0800 | op << 12;
+        add(bits, Q | U | free << 12, &[0, 1, 2], PAIR);
+    }
+    add(0x0e20_5800, Q, &[0], PAIR); // CNT
+    add(0x2e21_3800, Q, &[0, 1, 2], PAIR); // SHLL
+    add(0x7e21_2800, 0, &[0, 1, 2], PAIR); // スカラーの SQXTUN、SQXTN
+    add(0x5e21_4800, U, &[0, 1, 2], PAIR);
+    // SADDLV、SMAXV、SMINV、ADDV
+    for (op, free) in [(3, U), (10, U), (26, U), (27, 0)] {
+        let bits = 0x0e30_0800 | op << 12;
+        add(bits, Q | free, &[0, 1], PAIR);
+        add(bits | Q, free, &[2], PAIR);
+    }
+    add(0x5e31_b800, 0, &[3], PAIR); // スカラーの ADDP
+
+    // SADDL、SADDW、SSUBL、SSUBW、ADDHN、SABAL、SUBHN、SABDL と、SMLAL と SMLSL、SMULL
+    for (op, free) in [(0, 7), (8, 2), (12, 0)] {
+        let bits = 0x0e20_0000 | op << 12;
+        add(bits, Q | U | free << 12, &[0, 1, 2], THREE);
+    }
+    // SQDMLAL と SQDMLSL、SQDMULL
+    for (op, free) in [(9, 2), (13, 0)] {
+        let bits = 0x0e20_0000 | op << 12;
+        add(bits, Q | free << 12, &[1, 2], THREE);
+        add(bits | SCALAR, free << 12, &[1, 2], THREE);
+    }
+    add(0x0e20_e000, Q, &[0], THREE); // PMULL
+
+    // MLA と MLS、SMLAL と SMLSL、MUL、SMULL の、要素を指定する形。M の位置は Rm の一番上のビット
+    const PLACE: u32 = 0x0020_0800;
+    for (op, one, free) in [(0, U, 4 << 12), (2, 0, U | 4 << 12), (8, 0, 0), (10, 0, U)] {
+        let bits = 0x0f00_0000 | one | op << 12;
+        add(bits, Q | PLACE | free, &[1, 2], THREE);
+    }
+    // SQDMLAL と SQDMLSL、SQDMULL、SQDMULH と SQRDMULH
+    for (op, free) in [(3, 4), (11, 0), (12, 1)] {
+        let bits = 0x0f00_0000 | op << 12;
+        add(bits, Q | PLACE | free << 12, &[1, 2], THREE);
+        add(bits | SCALAR, PLACE | free << 12, &[1, 2], THREE);
+    }
+    // SDOT と UDOT
+    add(0x0e00_9400, Q | U, &[2], THREE);
+    add(0x0f00_e000, Q | U | PLACE, &[2], THREE);
+
+    // 即値のシフト。一番上の 1 のビットが、要素の大きさになる
+    let mut add = |bits: u32, free: u32, sizes: &[u32]| {
+        for &size in sizes {
+            let (one, free) = if size == 3 { (Q, free & !Q) } else { (0, free) };
+            let width = 8 << size;
+            let free = free | (width - 1) << 16;
+            forms.push(form(bits | one | width << 16, free, PAIR));
+        }
+    };
+    // SSHR、SSRA、SRSHR、SRSRA と、SRI、SHL と SLI、SQSHLU、SQSHL
+    for (op, one, free) in [
+        (0, 0, U | 6 << 11),
+        (8, U, 0),
+        (10, 0, U),
+        (12, U, 0),
+        (14, 0, U),
+    ] {
+        let bits = 0x0f00_0400 | one | op << 11;
+        add(bits, Q | free, &[0, 1, 2, 3]);
+        let sizes: &[_] = if op >= 12 { &[0, 1, 2, 3] } else { &[3] };
+        add(bits | SCALAR, free, sizes);
+    }
+    // SHRN と RSHRN、SQSHRN など。スカラーでは飽和する物だけ
+    add(0x0f00_8400, Q | U | 0x1800, &[0, 1, 2]);
+    add(0x7f00_8400, 0x0800, &[0, 1, 2]);
+    add(0x5f00_9400, U | 0x0800, &[0, 1, 2]);
+    add(0x0f00_a400, Q | U, &[0, 1, 2]); // SSHLL
+    forms
+});
+
 /// 1 命令ずつ確かめるための、[`VECTORS`] の番号と語
 pub fn any_vector_word(random: &mut Random) -> (Option<usize>, u32) {
-    let number = random.below(VECTORS.len() as u32) as usize;
+    any_of(VECTORS, random)
+}
+
+/// [`ARITHMETIC`] の番号と語
+pub fn any_arithmetic_word(random: &mut Random) -> (Option<usize>, u32) {
+    any_of(&ARITHMETIC, random)
+}
+
+fn any_of(table: &[Form], random: &mut Random) -> (Option<usize>, u32) {
+    let number = random.below(table.len() as u32) as usize;
     let same = (random.below(4) == 0).then(|| random.register());
-    let word = VECTORS[number].fill(random, |random, _| {
+    let word = table[number].fill(random, |random, _| {
         same.unwrap_or_else(|| random.register())
     });
     (Some(number), word)
@@ -244,6 +373,30 @@ pub fn vector_value(random: &mut Random) -> u64 {
         1 => value & 0x7f7f_7f7f_7f7f_7f7f,
         _ => value,
     }
+}
+
+/// 整数の計算に使う 64 ビット。どれかの要素の大きさで見て、範囲の端の値や、シフトの量の端が並ぶ
+pub fn lanes_value(random: &mut Random) -> u64 {
+    if random.below(4) == 0 {
+        return random.next();
+    }
+    let bits = 8 << random.below(4);
+    let sign = 1 << (bits - 1);
+    let mut value = 0;
+    for at in (0..64).step_by(bits) {
+        let near = u64::from(random.below(5)).wrapping_sub(2);
+        let lane = match random.below(6) {
+            0 => near,
+            1 => sign ^ near,
+            2 => 1 << random.below(bits as u32),
+            // 左右のシフトの量。要素のビット数の辺りも
+            3 => (u64::from(random.below(3)) * bits as u64).wrapping_add(near),
+            4 => (bits as u64).wrapping_neg().wrapping_add(near),
+            _ => random.next(),
+        };
+        value |= (lane & u64::MAX >> (64 - bits)) << at;
+    }
+    value
 }
 
 /// [`FLOATS`] の中の、倍精度から半精度への FCVT の番号
@@ -705,6 +858,13 @@ pub fn float(groups: u32) -> String {
 pub fn vector(groups: u32) -> String {
     with_vectors("vector", VECTORS, groups, Random(0x58), |random| {
         (vector_value(random), vector_value(random))
+    })
+}
+
+/// [`integer`] と同じ形の、ベクトルの整数の計算の命令列。
+pub fn arithmetic(groups: u32) -> String {
+    with_vectors("arithmetic", &ARITHMETIC, groups, Random(0x59), |random| {
+        (lanes_value(random), lanes_value(random))
     })
 }
 

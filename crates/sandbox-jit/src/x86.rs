@@ -102,6 +102,35 @@ pub enum ShuffleOp {
     Bytes,
 }
 
+/// XMM の要素の大きさ
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    Byte,
+    Word,
+    Doubleword,
+}
+
+/// XMM の、同じ位置の要素どうしの計算。`dst` と `src` の両方を読み、`dst` の 128 ビットを書く
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackedOp {
+    /// PADDB など。あふれた分は捨てる
+    Add,
+    /// PSUBB など: dst - src
+    Subtract,
+    /// PCMPEQB など。等しければ全てのビットが 1、違えば 0
+    Equal,
+    /// PCMPGTB など。符号付きで dst > src
+    Greater,
+    /// PMAXSB など。[`Lane::Word`] の他は SSE4.1
+    MaximumSigned,
+    MinimumSigned,
+    /// PMAXUB など。[`Lane::Byte`] の他は SSE4.1
+    MaximumUnsigned,
+    MinimumUnsigned,
+    /// PMULLW、PMULLD (SSE4.1)。積の下位。[`Lane::Byte`] はない
+    Multiply,
+}
+
 /// 演算の幅。32 ビットの結果は、64 ビットにゼロ拡張して書かれる
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Width {
@@ -470,6 +499,21 @@ pub enum Inst {
         dst: Xmm,
         src: Xmm,
     },
+    /// 整数の計算。MXCSR には触らない。ない組は [`PackedOp`] にある
+    Packed {
+        op: PackedOp,
+        lane: Lane,
+        dst: Xmm,
+        src: Xmm,
+    },
+    /// PMOVSXBW、PMOVZXWD など (SSE4.1)。`src` の下位 64 ビットの要素を 2 倍の幅に広げる。
+    /// `from` は元の大きさで、[`Lane::Doubleword`] は使わない
+    WidenPacked {
+        signed: bool,
+        from: Lane,
+        dst: Xmm,
+        src: Xmm,
+    },
     /// STMXCSR
     StoreControl {
         mem: Mem,
@@ -696,6 +740,8 @@ impl Inst {
             | Self::HalfToSingle { .. }
             | Self::SingleToHalf { .. }
             | Self::Shuffle { .. }
+            | Self::Packed { .. }
+            | Self::WidenPacked { .. }
             | Self::XmmToGpr { .. }
             | Self::DoubleToInteger { .. }
             | Self::StoreControl { .. }
@@ -767,6 +813,8 @@ impl Inst {
             | Self::HalfToSingle { .. }
             | Self::SingleToHalf { .. }
             | Self::Shuffle { .. }
+            | Self::Packed { .. }
+            | Self::WidenPacked { .. }
             | Self::GprToXmm { .. }
             | Self::IntegerToFloat { .. }
             | Self::StoreControl { .. }
@@ -832,6 +880,8 @@ impl Inst {
             | Self::HalfToSingle { .. }
             | Self::SingleToHalf { .. }
             | Self::Shuffle { .. }
+            | Self::Packed { .. }
+            | Self::WidenPacked { .. }
             | Self::DoubleToInteger { .. }
             | Self::IntegerToFloat { .. }
             | Self::Jump { .. }
@@ -848,9 +898,11 @@ impl Inst {
             Self::XmmToGpr { src, .. }
             | Self::DoubleToInteger { src, .. }
             | Self::HalfToSingle { src, .. }
-            | Self::SingleToHalf { src, .. } => [Some(src), None, None],
+            | Self::SingleToHalf { src, .. }
+            | Self::WidenPacked { src, .. } => [Some(src), None, None],
             Self::Float { dst, src, .. }
             | Self::Shuffle { dst, src, .. }
+            | Self::Packed { dst, src, .. }
             | Self::ConvertFloat { dst, src, .. }
             | Self::RoundFloat { dst, src, .. } => [Some(dst), Some(src), None],
             Self::CompareFloat { a, b, .. } => [Some(a), Some(b), None],
@@ -868,6 +920,8 @@ impl Inst {
             | Self::ClearXmm { reg: dst }
             | Self::Float { dst, .. }
             | Self::Shuffle { dst, .. }
+            | Self::Packed { dst, .. }
+            | Self::WidenPacked { dst, .. }
             | Self::MultiplyAdd { dst, .. }
             | Self::ConvertFloat { dst, .. }
             | Self::RoundFloat { dst, .. }
@@ -923,6 +977,8 @@ impl Inst {
             | Self::HalfToSingle { .. }
             | Self::SingleToHalf { .. }
             | Self::Shuffle { .. }
+            | Self::Packed { .. }
+            | Self::WidenPacked { .. }
             | Self::DoubleToInteger { .. }
             | Self::IntegerToFloat { .. }
             | Self::StoreControl { .. }
@@ -1044,6 +1100,8 @@ impl Inst {
             | Self::HalfToSingle { .. }
             | Self::SingleToHalf { .. }
             | Self::Shuffle { .. }
+            | Self::Packed { .. }
+            | Self::WidenPacked { .. }
             | Self::DoubleToInteger { .. }
             | Self::IntegerToFloat { .. }
             | Self::StoreControl { .. }

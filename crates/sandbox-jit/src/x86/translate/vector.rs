@@ -1,4 +1,4 @@
-//! ベクトルの移動、並べ替え、論理演算。
+//! ベクトルの移動、並べ替え、論理演算。整数の計算は [`super::arithmetic`] にある。
 //!
 //! go-linux の `internal/translate` の `x86simd.go` と `x86adv.go` を手本にした (`LICENSE-go-linux`)。
 //!
@@ -23,6 +23,7 @@ impl Processor {
                 ..
             }
             | Vector::Lookup { .. } => self.ssse3,
+            Vector::Arithmetic(arithmetic) => self.supports_arithmetic(arithmetic),
             _ => true,
         }
     }
@@ -43,7 +44,8 @@ pub(super) fn keeps_flags(vector: &Vector) -> bool {
         | Vector::Reverse { .. }
         | Vector::ReverseBits { .. }
         | Vector::Extract { .. }
-        | Vector::Lookup { .. } => false,
+        | Vector::Lookup { .. }
+        | Vector::Arithmetic(_) => false,
     }
 }
 
@@ -215,6 +217,7 @@ impl Builder {
                 rn,
                 rm,
             } => self.lookup(q, keep, count, (rd, rn, rm)),
+            Vector::Arithmetic(arithmetic) => self.lane_arithmetic(arithmetic),
         }
     }
 
@@ -263,7 +266,7 @@ impl Builder {
     }
 
     /// RAX に、ゼロ拡張して読む
-    fn load_element(&mut self, from: Element) {
+    pub(super) fn load_element(&mut self, from: Element) {
         self.asm.emit(Inst::Load {
             size: memory::size_of_log2(from.size),
             extend: Extend::Zero,
@@ -359,7 +362,7 @@ impl Builder {
         }
     }
 
-    fn put_xmm(&mut self, dst: Xmm, src: Gpr) {
+    pub(super) fn put_xmm(&mut self, dst: Xmm, src: Gpr) {
         self.asm.emit(Inst::GprToXmm {
             width: Width::W64,
             dst,
@@ -367,7 +370,7 @@ impl Builder {
         });
     }
 
-    fn take_xmm(&mut self, dst: Gpr, src: Xmm) {
+    pub(super) fn take_xmm(&mut self, dst: Gpr, src: Xmm) {
         self.asm.emit(Inst::XmmToGpr {
             width: Width::W64,
             dst,
@@ -375,12 +378,12 @@ impl Builder {
         });
     }
 
-    fn shuffle(&mut self, op: ShuffleOp, dst: Xmm, src: Xmm) {
+    pub(super) fn shuffle(&mut self, op: ShuffleOp, dst: Xmm, src: Xmm) {
         self.asm.emit(Inst::Shuffle { op, dst, src });
     }
 
     /// `low` と `high` の 64 ビットをつないで `dst` に入れる。RAX と `scratch` を使う
-    fn load_xmm(&mut self, dst: Xmm, scratch: Xmm, low: Mem, high: Mem) {
+    pub(super) fn load_xmm(&mut self, dst: Xmm, scratch: Xmm, low: Mem, high: Mem) {
         self.asm.load(Rax, low);
         self.put_xmm(dst, Rax);
         self.asm.load(Rax, high);

@@ -79,6 +79,8 @@ impl Decoded {
             | Inst::HalfToSingle { .. }
             | Inst::SingleToHalf { .. }
             | Inst::Shuffle { .. }
+            | Inst::Packed { .. }
+            | Inst::WidenPacked { .. }
             | Inst::StoreControl { .. } => Flow::Next,
         }
     }
@@ -236,6 +238,48 @@ fn shift_op(digit: u8) -> Option<ShiftOp> {
         7 => Some(ShiftOp::ArithmeticRight),
         _ => None,
     }
+}
+
+/// 66 0F に続く命令
+fn packed_op(opcode: u8) -> Option<(PackedOp, Lane)> {
+    use Lane::{Byte, Doubleword, Word};
+    Some(match opcode {
+        0x64 => (PackedOp::Greater, Byte),
+        0x65 => (PackedOp::Greater, Word),
+        0x66 => (PackedOp::Greater, Doubleword),
+        0x74 => (PackedOp::Equal, Byte),
+        0x75 => (PackedOp::Equal, Word),
+        0x76 => (PackedOp::Equal, Doubleword),
+        0xd5 => (PackedOp::Multiply, Word),
+        0xda => (PackedOp::MinimumUnsigned, Byte),
+        0xde => (PackedOp::MaximumUnsigned, Byte),
+        0xea => (PackedOp::MinimumSigned, Word),
+        0xee => (PackedOp::MaximumSigned, Word),
+        0xf8 => (PackedOp::Subtract, Byte),
+        0xf9 => (PackedOp::Subtract, Word),
+        0xfa => (PackedOp::Subtract, Doubleword),
+        0xfc => (PackedOp::Add, Byte),
+        0xfd => (PackedOp::Add, Word),
+        0xfe => (PackedOp::Add, Doubleword),
+        _ => return None,
+    })
+}
+
+/// 66 0F 38 に続く命令
+fn extended_packed_op(opcode: u8) -> Option<(PackedOp, Lane)> {
+    use Lane::{Byte, Doubleword, Word};
+    Some(match opcode {
+        0x38 => (PackedOp::MinimumSigned, Byte),
+        0x39 => (PackedOp::MinimumSigned, Doubleword),
+        0x3a => (PackedOp::MinimumUnsigned, Word),
+        0x3b => (PackedOp::MinimumUnsigned, Doubleword),
+        0x3c => (PackedOp::MaximumSigned, Byte),
+        0x3d => (PackedOp::MaximumSigned, Doubleword),
+        0x3e => (PackedOp::MaximumUnsigned, Word),
+        0x3f => (PackedOp::MaximumUnsigned, Doubleword),
+        0x40 => (PackedOp::Multiply, Doubleword),
+        _ => return None,
+    })
 }
 
 impl Decoder<'_> {
@@ -620,8 +664,12 @@ impl Decoder<'_> {
                 0x62 => self.shuffle(ShuffleOp::InterleaveDoublewords),
                 0x6c => self.shuffle(ShuffleOp::JoinLow),
                 0x6d => self.shuffle(ShuffleOp::JoinHigh),
-                0x38 if self.byte()? == 0 => self.shuffle(ShuffleOp::Bytes),
-                _ => None,
+                0x38 => match self.byte()? {
+                    0 => self.shuffle(ShuffleOp::Bytes),
+                    opcode @ (0x20 | 0x23 | 0x30 | 0x33) => self.widen_packed(opcode),
+                    opcode => self.packed(extended_packed_op(opcode)?),
+                },
+                _ => self.packed(packed_op(opcode)?),
             };
         }
         let precision = if prefix == 0xf2 {
@@ -678,6 +726,27 @@ impl Decoder<'_> {
         self.narrow()?;
         let (dst, src) = self.xmm_pair()?;
         Some(Inst::Shuffle { op, dst, src })
+    }
+
+    fn packed(&mut self, (op, lane): (PackedOp, Lane)) -> Option<Inst> {
+        self.narrow()?;
+        let (dst, src) = self.xmm_pair()?;
+        Some(Inst::Packed { op, lane, dst, src })
+    }
+
+    fn widen_packed(&mut self, opcode: u8) -> Option<Inst> {
+        self.narrow()?;
+        let (dst, src) = self.xmm_pair()?;
+        Some(Inst::WidenPacked {
+            signed: opcode & 0x10 == 0,
+            from: if opcode & 0xf == 0 {
+                Lane::Byte
+            } else {
+                Lane::Word
+            },
+            dst,
+            src,
+        })
     }
 
     fn round_float(&mut self) -> Option<Inst> {

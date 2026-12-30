@@ -2056,7 +2056,7 @@ fn holes_of_the_model_in_floats() {
     use Reason::{HostValue, ReservedRegister, StateAccess};
     type Body = fn(&mut Block);
     const DOUBLE: Precision = Precision::Double;
-    let cases: [(&str, Reason, Body); 29] = [
+    let cases: [(&str, Reason, Body); 33] = [
         ("書いていない XMM を読む", HostValue, |b| {
             b.read_xmm(Rax, Xmm2)
         }),
@@ -2139,6 +2139,24 @@ fn holes_of_the_model_in_floats() {
         ("引く番号の表", HostValue, |b| {
             b.shuffle(ShuffleOp::Bytes, Xmm2, Xmm0);
         }),
+        ("計算の元", HostValue, |b| {
+            b.packed(PackedOp::Add, Lane::Byte, Xmm0, Xmm2);
+        }),
+        ("計算の先", HostValue, |b| {
+            b.packed(PackedOp::Subtract, Lane::Doubleword, Xmm2, Xmm0);
+        }),
+        // 値によらず 0 や 1 の並びになる形も、許さない
+        ("自分どうしの比較", HostValue, |b| {
+            b.packed(PackedOp::Equal, Lane::Word, Xmm2, Xmm2);
+        }),
+        ("広げる元", HostValue, |b| {
+            b.emit(Inst::WidenPacked {
+                signed: false,
+                from: Lane::Byte,
+                dst: Xmm0,
+                src: Xmm2,
+            });
+        }),
         ("片方の道だけで書いた XMM", HostValue, |b| {
             let over = b.label();
             b.test(W64, Rbx);
@@ -2211,7 +2229,7 @@ fn holes_of_the_model_in_floats() {
 #[test]
 fn instructions_the_processor_lacks_are_refused() {
     type Body = fn(&mut Block);
-    let cases: [(Processor, Body); 5] = [
+    let cases: [(Processor, Body); 7] = [
         (
             Processor {
                 sse4_1: false,
@@ -2233,6 +2251,27 @@ fn instructions_the_processor_lacks_are_refused() {
                 ..Processor::ALL
             },
             |b| b.shuffle(ShuffleOp::Bytes, Xmm0, Xmm0),
+        ),
+        (
+            Processor {
+                sse4_1: false,
+                ..Processor::ALL
+            },
+            |b| b.packed(PackedOp::MaximumSigned, Lane::Byte, Xmm0, Xmm0),
+        ),
+        (
+            Processor {
+                sse4_1: false,
+                ..Processor::ALL
+            },
+            |b| {
+                b.emit(Inst::WidenPacked {
+                    signed: true,
+                    from: Lane::Word,
+                    dst: Xmm0,
+                    src: Xmm0,
+                });
+            },
         ),
         (
             Processor {

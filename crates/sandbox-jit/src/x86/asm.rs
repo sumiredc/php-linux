@@ -442,6 +442,27 @@ impl Assembler {
                 self.code.push(0x66);
                 self.op(W32, opcode, Field::Xmm(dst), Rm::Xmm(src));
             }
+            Inst::Packed { op, lane, dst, src } => {
+                self.code.push(0x66);
+                self.op(W32, packed(op, lane), Field::Xmm(dst), Rm::Xmm(src));
+            }
+            Inst::WidenPacked {
+                signed,
+                from,
+                dst,
+                src,
+            } => {
+                let opcode = match (signed, from) {
+                    (true, Lane::Byte) => 0x20,
+                    (true, Lane::Word) => 0x23,
+                    (false, Lane::Byte) => 0x30,
+                    (false, Lane::Word) => 0x33,
+                    (_, Lane::Doubleword) => panic!("4 バイトの要素は広げられない"),
+                };
+                self.code.push(0x66);
+                let opcode = [0x0f, 0x38, opcode];
+                self.op(W32, &opcode, Field::Xmm(dst), Rm::Xmm(src));
+            }
             Inst::StoreControl { mem } => {
                 self.op(W32, &[0x0f, 0xae], Field::Digit(3), Rm::Mem(mem));
             }
@@ -560,6 +581,39 @@ impl Assembler {
             (_, Ok(displacement)) => self.imm8(displacement),
             (_, Err(_)) => self.imm32(mem.displacement),
         }
+    }
+}
+
+fn packed(op: PackedOp, lane: Lane) -> &'static [u8] {
+    use Lane::{Byte, Doubleword, Word};
+    match (op, lane) {
+        (PackedOp::Add, Byte) => &[0x0f, 0xfc],
+        (PackedOp::Add, Word) => &[0x0f, 0xfd],
+        (PackedOp::Add, Doubleword) => &[0x0f, 0xfe],
+        (PackedOp::Subtract, Byte) => &[0x0f, 0xf8],
+        (PackedOp::Subtract, Word) => &[0x0f, 0xf9],
+        (PackedOp::Subtract, Doubleword) => &[0x0f, 0xfa],
+        (PackedOp::Equal, Byte) => &[0x0f, 0x74],
+        (PackedOp::Equal, Word) => &[0x0f, 0x75],
+        (PackedOp::Equal, Doubleword) => &[0x0f, 0x76],
+        (PackedOp::Greater, Byte) => &[0x0f, 0x64],
+        (PackedOp::Greater, Word) => &[0x0f, 0x65],
+        (PackedOp::Greater, Doubleword) => &[0x0f, 0x66],
+        (PackedOp::MaximumSigned, Byte) => &[0x0f, 0x38, 0x3c],
+        (PackedOp::MaximumSigned, Word) => &[0x0f, 0xee],
+        (PackedOp::MaximumSigned, Doubleword) => &[0x0f, 0x38, 0x3d],
+        (PackedOp::MinimumSigned, Byte) => &[0x0f, 0x38, 0x38],
+        (PackedOp::MinimumSigned, Word) => &[0x0f, 0xea],
+        (PackedOp::MinimumSigned, Doubleword) => &[0x0f, 0x38, 0x39],
+        (PackedOp::MaximumUnsigned, Byte) => &[0x0f, 0xde],
+        (PackedOp::MaximumUnsigned, Word) => &[0x0f, 0x38, 0x3e],
+        (PackedOp::MaximumUnsigned, Doubleword) => &[0x0f, 0x38, 0x3f],
+        (PackedOp::MinimumUnsigned, Byte) => &[0x0f, 0xda],
+        (PackedOp::MinimumUnsigned, Word) => &[0x0f, 0x38, 0x3a],
+        (PackedOp::MinimumUnsigned, Doubleword) => &[0x0f, 0x38, 0x3b],
+        (PackedOp::Multiply, Word) => &[0x0f, 0xd5],
+        (PackedOp::Multiply, Doubleword) => &[0x0f, 0x38, 0x40],
+        (PackedOp::Multiply, Byte) => panic!("バイトの積を作る命令はない"),
     }
 }
 
