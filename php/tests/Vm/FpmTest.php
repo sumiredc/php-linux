@@ -10,7 +10,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
- * README の「PHP-FPM」の設定で、本物の FPM から VM を使う。FPM は root で起動し、全てのテストで 1 つを使う。
+ * README の「PHP-FPM」の設定で、本物の FPM から VM を使う。FPM は root で起動し、メモリを測るテスト以外は 1 つを使い回す。
  */
 final class FpmTest extends TestCase
 {
@@ -21,24 +21,37 @@ final class FpmTest extends TestCase
 
     public static function setUpBeforeClass(): void
     {
-        self::$dir = sys_get_temp_dir() . '/php-linux-fpm-' . bin2hex(random_bytes(8));
-        mkdir(self::$dir);
-        chmod(self::$dir, 0777); // www-data も書く
+        self::$dir = self::directory();
+        self::$fpm = self::start(self::$dir, self::CHILDREN);
+    }
+
+    private static function directory(): string
+    {
+        $dir = sys_get_temp_dir() . '/php-linux-fpm-' . bin2hex(random_bytes(8));
+        mkdir($dir);
+        chmod($dir, 0777); // www-data も書く
+
+        return $dir;
+    }
+
+    private static function start(string $dir, int $children): Fpm
+    {
         $root = ChildPhp::root();
         // Composer のオートローダーを使い、このパッケージの一部を先に読み込む、アプリの preload
-        file_put_contents(self::$dir . '/preload.php', <<<PHP
+        file_put_contents("{$dir}/preload.php", <<<PHP
             <?php
             require '{$root}/vendor/autoload.php';
             class_exists(PhpLinux\Exception\FileException::class);
             require '{$root}/php/preload.php';
             PHP);
-        self::$fpm = new Fpm(self::$dir, [
+
+        return new Fpm($dir, [
             'ffi.preload' => "{$root}/lib/php_linux_sandbox.ffi.h",
-            'opcache.preload' => self::$dir . '/preload.php',
+            'opcache.preload' => "{$dir}/preload.php",
             'opcache.preload_user' => 'www-data',
             'display_errors' => '1',
             'log_errors' => '0',
-        ], self::CHILDREN);
+        ], $children);
     }
 
     public static function tearDownAfterClass(): void
@@ -182,22 +195,28 @@ final class FpmTest extends TestCase
      */
     public function testFatalErrorsLeakNoResults(): void
     {
-        $fail = static function (): void {
-            $response = self::request(<<<'PHP'
-                ini_set('memory_limit', '4M');
-                PhpLinux\Sandbox::run(['head', '-c', '3000000', '/dev/zero'], timeoutMs: 60_000);
-                PHP);
-            self::assertStringContainsString('Allowed memory size', $response);
-            self::assertSame([], self::$fpm->workers());
-        };
-        for ($i = 0; $i < self::CHILDREN + 1; $i++) {
-            $fail();
+        // プロセスごとに、始めの数回は漏れがなくても増える。1 つだけにして、どれが受けるかで結果を変えない
+        $fpm = self::start(self::directory(), 1);
+        try {
+            $fail = static function () use ($fpm): void {
+                $response = $fpm->response($fpm->send(<<<'PHP'
+                    ini_set('memory_limit', '4M');
+                    PhpLinux\Sandbox::run(['head', '-c', '3000000', '/dev/zero'], timeoutMs: 60_000);
+                    PHP));
+                self::assertStringContainsString('Allowed memory size', $response);
+                self::assertSame([], $fpm->workers());
+            };
+            for ($i = 0; $i < 3; $i++) {
+                $fail();
+            }
+            $before = $fpm->rssKb();
+            for ($i = 0; $i < 5; $i++) {
+                $fail();
+            }
+            self::assertLessThan(8192, $fpm->rssKb() - $before, 'RSS (KiB) が増えた');
+        } finally {
+            $fpm->stop();
         }
-        $before = self::$fpm->rssKb();
-        for ($i = 0; $i < 5; $i++) {
-            $fail();
-        }
-        self::assertLessThan(8192, self::$fpm->rssKb() - $before, 'RSS (KiB) が増えた');
     }
 
     /**
