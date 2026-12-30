@@ -70,7 +70,8 @@ pub enum Code {
 /// 1 命令ごとに引く版の、[`Blocks`] の中の番号
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metered {
-    Unmade,
+    /// まだ作っていない。値は、作らずに kwemu で済ませた回数
+    Unmade(u8),
     Made(u32),
     Refused,
 }
@@ -281,7 +282,7 @@ mod tests {
     }
 
     const WHOLE: Code = Code::Whole {
-        metered: Metered::Unmade,
+        metered: Metered::Unmade(0),
     };
 
     #[test]

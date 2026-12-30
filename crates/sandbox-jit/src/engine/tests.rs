@@ -274,6 +274,25 @@ fn false_budgets_are_survived() {
     }
 }
 
+/// ブロックの途中で尽きるとき、aarch64 では、続けて起きるまで 1 命令ごとに引く版を作らない。どちらで動いても同じ所で止まる。
+#[test]
+fn rare_ends_are_left_to_kwemu() {
+    let mut machine = Machine::new(1, Limits::DEFAULT);
+    machine.engine.translate_from = 2;
+    machine.code(0, &[NOP, NOP, NOP, SVC]);
+    for _ in 0..3 {
+        machine.run(PC0, 100);
+    }
+    let kwemu = [(); 40].map(|()| {
+        let (actual, stats) = machine.counted(PC0, 2);
+        assert_eq!(actual, end(KIND_BUDGET, PC0 + 8, 0, 2));
+        stats.kwemu
+    });
+    let left = kwemu.iter().take_while(|count| **count == 2).count();
+    assert_eq!(left, usize::from(METERED_AFTER));
+    assert!(kwemu[left..].iter().all(|count| *count == 0), "{kwemu:?}");
+}
+
 /// 内容が変われば、フラッシュの後は新しい物が動く。元に戻れば、前の物を使う。
 #[test]
 fn changed_code_is_translated_again() {
