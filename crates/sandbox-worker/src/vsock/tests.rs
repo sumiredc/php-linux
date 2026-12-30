@@ -1,5 +1,6 @@
 //! カーネルの代わりに、ホスト関数を直接呼ぶ模擬のゲストを使う。
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
@@ -789,4 +790,141 @@ fn the_end_of_the_vm_wakes_every_waiter() {
     assert_eq!(kind(handle.connect(PORT)), ErrorKind::ConnectionAborted);
     drop(open);
     assert!(handle.vsock().connections.is_empty());
+}
+
+/// 乗っ取られたカーネルが好きな順にホスト関数を呼ぶ間に、別のスレッドが [`Handle`] と接続を触る。止まらず、panic せず、
+/// VM が終われば全ての待ちが解ける。ファジング (`vsock/hostile.rs`) は 1 つのスレッドで動かすため、競合はここで見る。
+#[test]
+fn other_threads_race_with_a_hostile_kernel() {
+    /// 開く接続の数。全てのスレッドの合計
+    const CONNECTIONS: u32 = 2000;
+    const OUTSIDERS: u32 = 4;
+    let next = |state: &mut u32| {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state >> 8
+    };
+    /// 失敗したときも、他のスレッドを終わらせる
+    struct Stop<'a>(&'a Handle);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.vsock().close();
+        }
+    }
+    let guest = Guest::new();
+    let opened = AtomicU32::new(0);
+    let exchanged = AtomicU32::new(0);
+    thread::scope(|scope| {
+        let outsiders: Vec<_> = (1..=OUTSIDERS)
+            .map(|seed| {
+                let handle = guest.host.handle.clone();
+                let (opened, exchanged) = (&opened, &exchanged);
+                scope.spawn(move || {
+                    let mut state = seed;
+                    let mut buffer = vec![0; 3000];
+                    loop {
+                        let stream = match handle.connect(PORT) {
+                            Ok(stream) => stream,
+                            Err(error) if error.kind() == ErrorKind::ConnectionAborted => {
+                                return;
+                            }
+                            // 破棄した接続も、カーネルが RESET を引き取るまで数える
+                            Err(error) => {
+                                assert!(error.to_string().contains("多すぎる"), "{error}");
+                                thread::yield_now();
+                                continue;
+                            }
+                        };
+                        opened.fetch_add(1, Ordering::Relaxed);
+                        for _ in 0..next(&mut state) % 40 {
+                            let result = match next(&mut state) % 8 {
+                                0 => stream.finish_connect().map(|()| 0),
+                                1..=3 => (&stream).write(&buffer),
+                                4..=5 => (&stream).read(&mut buffer),
+                                6 => {
+                                    handle.console_input(b"x");
+                                    let _ = handle.console_tail();
+                                    Ok(0)
+                                }
+                                _ => {
+                                    if next(&mut state) % 8 == 0 {
+                                        stream.shutdown_write();
+                                    }
+                                    Ok(0)
+                                }
+                            };
+                            match result.map_err(|error| error.kind()) {
+                                Err(ErrorKind::WouldBlock) => {
+                                    stream.wait(Some(Duration::from_micros(200)));
+                                }
+                                Err(ErrorKind::ConnectionAborted) => return,
+                                Ok(3000) => {
+                                    exchanged.fetch_add(1, Ordering::Relaxed);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let stop = Stop(&guest.host.handle);
+        let mut state = 99;
+        let start = Instant::now();
+        while opened.load(Ordering::Relaxed) < CONNECTIONS {
+            assert!(start.elapsed() < 6 * TIMEOUT, "進まない");
+            let random = next(&mut state);
+            // 送る方が多いと、返事が溜まり続けて接続が片付かない
+            for _ in 0..random % 4 {
+                guest.receive();
+            }
+            if random % 16 == 0 {
+                guest.host.handle.take_input(8);
+                guest.host.handle.push_output(b"y");
+                guest.host.handle.take_irqs();
+            }
+            let ports: Vec<_> = guest
+                .host
+                .handle
+                .vsock()
+                .connections
+                .keys()
+                .copied()
+                .collect();
+            assert!(ports.len() <= MAX_CONNECTIONS);
+            let Some(port) = ports.get(next(&mut state) as usize % ports.len().max(1)) else {
+                continue;
+            };
+            // 0 と 8 は、ない種類
+            let op = match next(&mut state) % 16 {
+                0..=5 => packet::RESPONSE,
+                6..=11 => packet::DATA,
+                _ => (next(&mut state) % 9) as u16,
+            };
+            let payload = pattern(if op == packet::DATA { 700 } else { 0 });
+            let header = Header {
+                src_cid: GUEST_CID.into(),
+                dst_cid: HOST_CID,
+                src_port: PORT,
+                dst_port: *port,
+                len: payload.len() as u32,
+                kind: TYPE_STREAM,
+                op,
+                flags: next(&mut state) % 4,
+                buf_alloc: next(&mut state) % 5000,
+                fwd_cnt: next(&mut state) % 5000,
+            };
+            let result = guest.send_raw(&header, &payload);
+            assert!([0, EAGAIN].contains(&result), "{result}");
+        }
+        drop(stop);
+        for outsider in outsiders {
+            outsider.join().unwrap();
+        }
+    });
+    // 接続できた後の動きも、十分に通っている
+    assert!(exchanged.into_inner() > CONNECTIONS / 10);
+    assert!(guest.host.handle.vsock().connections.is_empty());
 }

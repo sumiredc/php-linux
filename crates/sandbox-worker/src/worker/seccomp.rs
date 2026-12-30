@@ -194,7 +194,14 @@ fn rules(pid: u32) -> Vec<Rule> {
                 },
             ],
         ),
-        allow(libc::SYS_mprotect, vec![long_within(2, data)]),
+        // 書いた後に書き込み権限を外せると、RLIMIT_DATA に数えられないメモリを増やせる
+        allow(
+            libc::SYS_mprotect,
+            vec![Condition {
+                wide: true,
+                ..int(2, &[data])
+            }],
+        ),
         any(libc::SYS_munmap),
         allow(libc::SYS_mremap, vec![long_within(3, libc::MREMAP_MAYMOVE)]),
         allow(
@@ -537,10 +544,20 @@ pub(crate) mod tests {
         let private = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
         for prot in [0, r, w, r | w] {
             assert!(mmap(prot, private | libc::MAP_NORESERVE), "{prot}");
-            assert!(allowed(libc::SYS_mprotect, [0, 0, prot, 0, 0, 0]), "{prot}");
+            let mprotect = allowed(libc::SYS_mprotect, [0, 0, prot, 0, 0, 0]);
+            assert_eq!(mprotect, prot == r | w, "{prot}");
         }
         assert!(mmap(r | w, MAP_DROPPABLE | libc::MAP_ANONYMOUS));
-        for prot in [x, r | x, r | w | x, r | HIGH, x | HIGH, 0x10, 0x0100_0000] {
+        for prot in [
+            x,
+            r | x,
+            r | w | x,
+            r | HIGH,
+            r | w | HIGH,
+            x | HIGH,
+            r | w | 0x10,
+            r | w | 0x0100_0000,
+        ] {
             assert!(!mmap(prot, private), "{prot:x}");
             let mprotect = [0, 0, prot, 0, 0, 0];
             assert!(!allowed(libc::SYS_mprotect, mprotect), "{prot:x}");
@@ -708,6 +725,38 @@ pub(crate) mod tests {
         };
         // SAFETY: limit は読み取れる
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_DATA, &limit) }, 0);
+    }
+
+    /// 書いたメモリを読み取り専用やアクセス不可にすると、中身は残るのに `RLIMIT_DATA` から外れる。繰り返して、
+    /// 上限より多くのメモリを使えないこと。
+    #[test]
+    fn protection_does_not_hide_memory_from_the_limit() {
+        if !alone("worker::seccomp::tests::protection_does_not_hide_memory_from_the_limit") {
+            return;
+        }
+        const LEN: usize = 16 << 20;
+        for prot in [libc::PROT_NONE, libc::PROT_READ] {
+            let status = confined(limit_memory, |()| {
+                // limit_memory の 4 倍
+                for _ in 0..16 {
+                    // SAFETY: 場所を指定しない新しい割り当てで、書くのはその中だけ
+                    unsafe {
+                        let at = libc::mmap(
+                            ptr::null_mut(),
+                            LEN,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                            -1,
+                            0,
+                        );
+                        assert_ne!(at, libc::MAP_FAILED);
+                        at.write_bytes(1, LEN);
+                        assert_eq!(libc::mprotect(at, LEN, prot), 0);
+                    }
+                }
+            });
+            assert_eq!(status.signal(), Some(libc::SIGSYS), "{prot}: {status}");
+        }
     }
 
     fn allocate(size: usize) {

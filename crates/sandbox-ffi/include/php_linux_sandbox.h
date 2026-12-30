@@ -213,7 +213,7 @@ void sandbox_close(sandbox_session *session);
 // `{"code": "...", "message": "..."}` になる。`code` は、細かい分類がなければ `status` と同じ値。
 //
 // `error.message`、終了コード、シグナル、stdout、stderr は、ゲストが自由に決められる。信頼せず、表示や
-// ログの前にエスケープする。`error.message` は、約 512 KiB まで長くなりうる。
+// ログの前にエスケープする。ゲストが決められる `error.message` は、64 KiB より短い。
 //
 // 返すポインタは NULL にならず、`sandbox_result_free` まで有効。`len` は NULL でもよい。
 //

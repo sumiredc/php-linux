@@ -1151,7 +1151,24 @@ mod linked {
             let first = (0, IMAGE_FD as u32 + 1, true);
             deny(command, libc::SYS_close_range, first, libc::ENOSYS);
         };
-        for change in [leak_descriptors as fn(&mut Command), no_close_range] {
+        // 引き継いだ上限が緩くても、ワーカーが下げる
+        let endless_stack = |command: &mut Command| {
+            leak_descriptors(command);
+            // SAFETY: fork の後で、getrlimit と setrlimit だけを呼ぶ
+            unsafe {
+                command.pre_exec(|| {
+                    let mut limit = std::mem::zeroed::<libc::rlimit>();
+                    libc::getrlimit(libc::RLIMIT_STACK, &mut limit);
+                    limit.rlim_cur = limit.rlim_max;
+                    match libc::setrlimit(libc::RLIMIT_STACK, &limit) {
+                        0 => Ok(()),
+                        _ => Err(io::Error::last_os_error()),
+                    }
+                });
+            }
+        };
+        let changes: [fn(&mut Command); 3] = [leak_descriptors, no_close_range, endless_stack];
+        for change in changes {
             let mut worker = Worker::opened_with(128, change);
             let pid = worker.child.id();
             let mut found = inspect(pid);
@@ -1188,6 +1205,9 @@ mod linked {
                 ("Max file size", 0),
                 ("Max processes", 0),
                 ("Max open files", 64),
+                ("Max stack size", 8 << 20),
+                // open の session_timeout_ms は 10 分。3 スレッド分と余裕
+                ("Max cpu time", 3 * 601 + 60),
             ] {
                 assert_eq!(worker.limits(name), (limit, limit), "{name}");
             }

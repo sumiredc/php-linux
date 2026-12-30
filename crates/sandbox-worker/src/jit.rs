@@ -444,6 +444,7 @@ mod tests {
 
     mod code {
         use std::os::unix::process::ExitStatusExt;
+        use std::time::Duration;
 
         use super::*;
         use crate::vm::{Config, Vm};
@@ -461,7 +462,7 @@ mod tests {
             };
             let budget = MemoryBudget::new(config.memory_mb, true);
             let vm = Vm::new(config, Handle::new().unwrap()).unwrap();
-            limit_resources(&budget).unwrap();
+            limit_resources(&budget, Duration::from_secs(600)).unwrap();
             vm
         }
 

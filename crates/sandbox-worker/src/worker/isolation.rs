@@ -7,15 +7,13 @@
 //!
 //! - `PR_SET_PDEATHSIG`: 親プロセスではなく、起動した*スレッド*が終わると届く。ZTS や FrankenPHP では、
 //!   セッションが残っていてもスレッドが入れ替わりうる。PHP の終了は、通信路の切断で分かる。
-//! - `RLIMIT_CPU`: 長いセッションでは、正常でも使う時間の上限が決まらない。ワーカーは
-//!   `session_timeout_ms` を知らない。時間は実時間の期限で止める (#23)。
-//! - `RLIMIT_STACK`: メインスレッドのスタックも `RLIMIT_AS` に入る。
 //! - `RLIMIT_MEMLOCK`、`RLIMIT_MSGQUEUE` など: 使わない機能なので、量を絞らず、seccomp で呼び出しごと
 //!   断る。
 //! - umask: ファイルを作らない。`RLIMIT_FSIZE` が 0 なので、作れても書けない。
 
 use std::ffi::{c_char, c_int, c_uint};
 use std::os::fd::{AsRawFd, RawFd};
+use std::time::Duration;
 use std::{env, fs, io};
 
 use crate::memory::RESERVE_BYTES;
@@ -25,6 +23,12 @@ const MIB: u64 = 1024 * 1024;
 
 /// 標準入出力 3、通信路、イメージ、`Event` 2 つ、vsock の接続ごとに 1 つ (最大 16) で 23。残りは余裕
 const OPEN_FILES: u64 = 64;
+
+/// メインスレッドのスタック。タスクは別のスタックで動くため、少しで足りる。Linux の既定値と同じ
+const STACK_BYTES: u64 = 8 * MIB;
+
+/// VM、control、deadline
+const THREADS: u64 = 3;
 
 /// `keep` より大きい番号の fd を全て閉じ、起動した側との他の繋がりも切る。
 ///
@@ -67,8 +71,9 @@ pub(super) fn discard_standard_streams() -> io::Result<()> {
 
 /// rlimit をかける。後から緩められないように、ハードリミットも下げる。
 ///
-/// `memory` は、このワーカーが使ってよい量。以後は、スレッドを増やせず、ファイルにも書けない。
-pub(crate) fn limit_resources(memory: &MemoryBudget) -> io::Result<()> {
+/// `memory` は、このワーカーが使ってよい量、`session` はセッション全体の期限。以後は、スレッドを増やせず、
+/// ファイルにも書けない。
+pub(crate) fn limit_resources(memory: &MemoryBudget, session: Duration) -> io::Result<()> {
     let limits = [
         // 予備。PR_SET_DUMPABLE でも止まる
         ("CORE", libc::RLIMIT_CORE, 0),
@@ -83,11 +88,22 @@ pub(crate) fn limit_resources(memory: &MemoryBudget) -> io::Result<()> {
         ("DATA", libc::RLIMIT_DATA, memory.data()),
         // DATA に入らない共有メモリなども含む、アドレス空間の全体
         ("AS", libc::RLIMIT_AS, memory.address_space()),
+        // メインスレッドのスタックは DATA に入らない。`ulimit -s unlimited` を引き継ぐと、AS まで伸ばせてしまう
+        ("STACK", libc::RLIMIT_STACK, STACK_BYTES),
+        // 期限はワーカー自身が守るため、乗っ取られると働かない。PHP も終わっていれば、止める者がいなくなるので、
+        // CPU を使い続けることだけはカーネルに止めさせる。眠ったまま残る物には効かない
+        ("CPU", libc::RLIMIT_CPU, cpu_seconds(session)),
     ];
     for (name, resource, value) in limits {
         limit(resource, value).map_err(failed(&format!("RLIMIT_{name} をかけられない")))?;
     }
     Ok(())
+}
+
+/// 期限どおりに終わるワーカーが、使い切ることのない CPU 時間 (秒)
+fn cpu_seconds(session: Duration) -> u64 {
+    const MARGIN: u64 = 60;
+    THREADS * (session.as_secs() + 1) + MARGIN
 }
 
 /// ワーカーが使うメモリの内訳 (バイト)。PRD §5.3 の「ゲスト RAM + タスクのスタック + JIT のコード領域 +
@@ -252,6 +268,17 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
     }
 
+    /// ソフトリミットとハードリミット
+    fn limits(resource: libc::__rlimit_resource_t) -> (u64, u64) {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: limit は書き込める
+        assert_eq!(unsafe { libc::getrlimit(resource, &mut limit) }, 0);
+        (limit.rlim_cur, limit.rlim_max)
+    }
+
     fn check_limits() {
         let path = env::temp_dir().join(format!("php-linux-limits-{}", std::process::id()));
         let mut file = fs::File::create_new(&path).unwrap();
@@ -265,19 +292,12 @@ mod tests {
             jit: 0,
             jit_data: 0,
         };
-        limit_resources(&budget).unwrap();
+        limit_resources(&budget, Duration::from_millis(2500)).unwrap();
+        // 3 スレッドの 3 秒ずつと、余裕の 60 秒
+        assert_eq!(limits(libc::RLIMIT_CPU), (69, 69));
         // 引き継いだ上限より緩めない
         limit(libc::RLIMIT_NOFILE, OPEN_FILES + 1).unwrap();
-        let mut files = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: files は書き込める
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) },
-            0
-        );
-        assert_eq!((files.rlim_cur, files.rlim_max), (OPEN_FILES, OPEN_FILES));
+        assert_eq!(limits(libc::RLIMIT_NOFILE), (OPEN_FILES, OPEN_FILES));
 
         // vsock の接続は、fd ではなく接続数の上限まで作れる
         let handle = Handle::new().unwrap();

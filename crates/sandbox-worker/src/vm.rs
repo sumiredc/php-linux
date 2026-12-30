@@ -560,6 +560,26 @@ pub(crate) mod tests {
         assert_eq!(run(itself), Exit::Halt(Halt::Halt));
     }
 
+    /// カーネルが数を守らなくても、スタックは上限の数までしか作らない。
+    #[test]
+    fn the_number_of_tasks_is_bounded() {
+        let mut vm = vm();
+        vm.max_tasks = 3;
+        let host = &raw const *vm.host;
+        let made = Cell::new(0);
+        // どのタスクも、止まったまま次のタスクを作らせる
+        let task = |number: u64| {
+            made.set(made.get() + 1);
+            assert!(made.get() < 10, "上限が働かない");
+            vm.task(move || {
+                // SAFETY: vm は、タスクを捨てるまで生きている
+                unsafe { w2c_unkernel_wasm_switch_to(&*host, number, number + 1, 1, 0) };
+            })
+        };
+        let exit = vm.schedule(task(1).unwrap(), |_, next| task(next)).unwrap();
+        assert_eq!((exit, made.get()), (Exit::TooManyTasks, 3));
+    }
+
     #[test]
     fn unknown_exit_codes_are_violations() {
         let vm = vm();
