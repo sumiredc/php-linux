@@ -47,19 +47,6 @@ impl Session {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn closed(reason: &str) -> Self {
-        Self {
-            state: State::Closed {
-                reason: reason.into(),
-                cause: Cause::Died,
-                leftover: None,
-            },
-            io_timeout: Duration::ZERO,
-            expires: Deadline::new(Instant::now(), SESSION_TIMEOUT, Duration::ZERO),
-        }
-    }
-
     /// この呼び出し元が、まだ使えるか。
     pub(crate) fn is_alive(&self) -> bool {
         matches!(&self.state, State::Open(worker) if !worker.is_forked())
