@@ -4,6 +4,7 @@ pub mod alloc;
 pub mod frames;
 pub mod jit;
 pub mod usage;
+pub mod verifier;
 
 /// カーネルとリンクする対象の、AddressSanitizer の指定。
 ///

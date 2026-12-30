@@ -29,26 +29,33 @@ fn charge(asm: &mut Assembler, insns: usize) -> usize {
     })
 }
 
-/// 必ず飛ぶが、検証器には続きもあるように見える分岐。続きを確かめない x86_64 では None
+/// 必ず飛ぶが、検証器には続きもあるように見える分岐
 #[cfg(target_arch = "x86_64")]
-fn always(_: &mut Assembler) -> Option<usize> {
-    None
+fn always(asm: &mut Assembler) -> usize {
+    use crate::x86::{AluOp, Cond, Inst, Width};
+    asm.emit(Inst::Alu {
+        width: Width::W32,
+        op: AluOp::Xor,
+        dst: ARGUMENT,
+        src: ARGUMENT,
+    });
+    asm.jump_if(Cond::Equal)
 }
 
 #[cfg(target_arch = "aarch64")]
-fn always(asm: &mut Assembler) -> Option<usize> {
+fn always(asm: &mut Assembler) -> usize {
     use crate::insn::{Insn, Reg};
-    Some(asm.open(Insn::CompareBranch {
+    asm.open(Insn::CompareBranch {
         sf: true,
         nonzero: false,
         rt: Reg::Zr,
         offset: 0,
-    }))
+    })
 }
 
 /// 全て課金した後、`insn` 番目の命令から `stub` で戻るブロック
 ///
-/// aarch64 の検証器は、1 命令ごとに引く版に、全ての命令の課金を求める。そのため、動かない残りの課金も置く。
+/// 検証器は、1 命令ごとに引く版に、全ての命令の課金を求める。そのため、動かない残りの課金も置く。
 fn leaving(insns: usize, metered: bool, insn: usize, stub: Stub) -> Translation {
     let mut asm = Assembler::default();
     let mut sites = Vec::new();
@@ -68,7 +75,7 @@ fn leaving(insns: usize, metered: bool, insn: usize, stub: Stub) -> Translation 
             site = asm.position();
             sites.push(Site { at: site, insn });
             if metered && insn + 1 < insns {
-                out = always(&mut asm);
+                out = Some(always(&mut asm));
             }
             if out.is_none() {
                 break;
