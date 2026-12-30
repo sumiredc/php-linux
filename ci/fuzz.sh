@@ -3,7 +3,7 @@
 #   ci/fuzz.sh <対象> <秒>          続きから、この時間だけ動かす
 #   ci/fuzz.sh <対象> --total <秒>  今のコードで使った CPU 時間の合計が、この秒数になるまで動かす
 #   ci/fuzz.sh <対象> <ファイル>    1 つの入力だけを動かす (クラッシュの再現)
-#   ci/fuzz.sh list                 対象の一覧
+#   ci/fuzz.sh list [kernel]        対象の一覧。kernel なら、先に kernel/build.sh が要る物だけ
 #   ci/fuzz.sh status               対象とバイナリごとの合計
 # 1 つの実行が、CPU を 1 つと、メモリを最大 3 GB 使う。並列に動かすには、別々に起動する (同じ対象でもよい)。
 # 詳細は fuzz/README.md を参照。
@@ -16,6 +16,7 @@ usage() {
 }
 
 targets() { basename -s .rs fuzz/src/bin/*.rs; }
+needs_kernel() { grep -A1 -xF "name = \"$1\"" fuzz/Cargo.toml | grep -qxF 'required-features = ["kernel"]'; }
 
 status() {
   local target
@@ -46,7 +47,13 @@ status() {
 }
 
 case ${1-} in
-  list) targets; exit ;;
+  list)
+    for target in $(targets); do
+      [[ ${2-} != kernel ]] || needs_kernel "$target" || continue
+      echo "$target"
+    done
+    exit
+    ;;
   status) status; exit ;;
 esac
 
@@ -73,10 +80,17 @@ commit=$(git rev-parse HEAD)
 container=(docker run --rm --init --env TINI_KILL_PROCESS_GROUP=1
   --user "$(id -u):$(id -g)" --volume "$PWD:$PWD" --workdir "$PWD/fuzz")
 
+features=
+if needs_kernel "$target"; then
+  features=kernel
+  [[ -f kernel/out/key ]] || { echo "$target にはカーネルが要る。先に kernel/build.sh を実行する" >&2; exit 1; }
+fi
+
 # 依存関係も fuzz/target/ に残し、2 回目からは取得しない。
 # cargo fuzz には --locked がないため、fuzz/Cargo.lock のずれは、先に cargo fetch で確かめる
 "${container[@]}" --env CARGO_HOME="$PWD/fuzz/target/cargo-home" --env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
-  "$image" sh -ec 'cargo fetch --quiet --locked; exec cargo fuzz build --fuzz-dir . "$1"' sh "$target"
+  --env SANDBOX_REQUIRE_KERNEL="${features:+1}" \
+  "$image" sh -ec 'cargo fetch --quiet --locked; exec cargo fuzz build --fuzz-dir . --features "$2" "$1"' sh "$target" "$features"
 
 # メモリの上限は、fuzz/run.sh の 1.5 GB が先に働く。コンテナの上限は、それが効かないときの備えで、
 # 速く増えても間に合うよう、差を空ける。4 つ並べても 12 GB に収まる

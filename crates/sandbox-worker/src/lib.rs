@@ -43,6 +43,8 @@ mod devices;
 mod event;
 mod handle;
 mod host;
+#[cfg(any(all(test, kernel_linked), feature = "fuzzing"))]
+mod hostile;
 mod jit;
 mod log;
 mod mapping;
@@ -55,6 +57,15 @@ mod vm;
 mod vsock;
 mod wasi;
 pub mod worker;
+
+/// `fuzz/` の対象が呼ぶ入口。製品のビルドにはない (実行ファイルは、この機能ではビルドできない)。
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    pub use crate::jit::hostile::run as host_jit;
+    pub use crate::vm::hostile::run as host_calls;
+    pub use crate::vsock::hostile::run as vsock;
+}
 
 pub use block::{Image, ImageError};
 pub use handle::{Handle, Irq};

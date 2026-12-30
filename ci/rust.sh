@@ -32,7 +32,8 @@ target=${CARGO_TARGET_DIR:-$PWD/target}
 ar rcs "$target/libfuzzer.a"
 in_fuzz() { CARGO_TARGET_DIR=$target CUSTOM_LIBFUZZER_PATH=$target/libfuzzer.a cargo "$1" --manifest-path fuzz/Cargo.toml "${@:2}"; }
 in_fuzz fmt --check
-in_fuzz clippy --all-targets --locked -- -D warnings
+# カーネルが要る対象は、ここではリンクしない。中身は、カーネル CI の sandbox-worker のテストが動かす
+in_fuzz clippy --all-targets --features kernel --locked -- -D warnings
 in_fuzz test --lib --locked
 # 製品と違う版の依存関係を試さない
 awk '/^name = / { name = $3 }

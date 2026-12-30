@@ -1,16 +1,10 @@
 //! カーネルの代わりに、ホスト関数を直接呼ぶ。
 
-use std::io::Write;
-use std::os::fd::FromRawFd;
-
+use super::sample::{BLOCK, SIZE, content, file, image};
 use super::*;
 use crate::handle::Handle;
 use crate::memory::Memory;
 use crate::wasi::Wasi;
-
-const BLOCK: u64 = 4096;
-const BLOCKS: u64 = 160;
-const SIZE: u64 = BLOCK * BLOCKS;
 
 const MEMORY: u64 = 32 * 65536;
 const REQUEST_AT: u64 = 0;
@@ -23,28 +17,6 @@ const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const EROFS: i32 = -30;
 const EOPNOTSUPP: i32 = -95;
-
-fn file(content: &[u8]) -> File {
-    // SAFETY: 名前は NUL で終わる
-    let fd = unsafe { libc::memfd_create(c"image".as_ptr(), libc::MFD_CLOEXEC) };
-    assert!(fd >= 0);
-    // SAFETY: 今作った fd で、他に持つ者はいない
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(content).unwrap();
-    file
-}
-
-/// セクターごとに中身が違う、スーパーブロックだけが正しいイメージ
-fn content() -> Vec<u8> {
-    let mut content: Vec<u8> = (0..SIZE).map(|i| (i / SECTOR * 7 + i) as u8).collect();
-    let superblock = &mut content[SUPERBLOCK as usize..][..SUPERBLOCK_SIZE];
-    superblock.fill(0);
-    superblock[..4].copy_from_slice(&MAGIC.to_le_bytes());
-    superblock[BLOCK_BITS_AT] = 12;
-    superblock[BLOCKS_AT..BLOCKS_AT + 4].copy_from_slice(&(BLOCKS as u32).to_le_bytes());
-    superblock[LABEL_AT..LABEL_AT + 16].copy_from_slice(LABEL);
-    content
-}
 
 /// スーパーブロックの `at` から書き換えたイメージを検査する。
 fn check(at: usize, bytes: &[u8]) -> Result<Image, ImageError> {
@@ -62,10 +34,6 @@ fn host(image: Option<Image>) -> Host {
     );
     host.image = image;
     host
-}
-
-pub(crate) fn image() -> Image {
-    Image::new(file(&content())).unwrap()
 }
 
 fn host_with_image() -> Host {

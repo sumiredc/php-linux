@@ -13,6 +13,15 @@ ci/fuzz.sh request_frames fuzz/out/request_frames/crashes/crash-...   # クラ�
 | --- | --- |
 | `request_frames` | PHP → ワーカーのフレームの解読 |
 | `reply_frames` | ワーカー → PHP のフレームの解読 |
+| `host_calls` | 乗っ取られたカーネルからの、全てのホスト関数の呼び出しの列。タスクの切り替えを含む |
+| `vsock` | 同じカーネルと、ホスト側の利用者による、vsock の接続の操作の列。決まりから別に求めた姿と比べる |
+| `host_jit` | 同じカーネルからの、JIT につなぐ 4 つの関数の呼び出しの列。ページテーブルとゲストのコードも壊す |
+
+下の 3 つはカーネルとリンクするため、先に `kernel/build.sh` を実行する。中身は `crates/sandbox-worker/src/` の `hostile.rs` (共通)、`vm/hostile.rs`、`vsock/hostile.rs`、`jit/hostile.rs` にあり、カーネル CI の `cargo test` も、種と乱数で動かす。それぞれが何を欠陥とするかも、そこに書く。
+
+ゲストのメモリは AddressSanitizer に見えない。外側は、手前の 1 MiB と、後ろの予約の終わりまでにアクセスできないため、はみ出すと「アクセス違反」と出て、入力が残る。内側は、引数で指定されていない所が変わっていないかを、呼び出しごとに比べる。
+
+VM が止まる (trap など) のは、正しい拒否で、欠陥ではない。入力ごとに VM を作り直し、一部の入力は 2 回動かして、結果が同じことを確かめる。時計と乱数の値は、比べる前に消す。
 
 ## 止める、続ける
 
@@ -41,18 +50,19 @@ ci/fuzz.sh request_frames fuzz/out/request_frames/crashes/crash-...   # クラ�
 
 `fuzz/src/bin/<対象>.rs` を置く。一覧、`heavy.yml`、PR の検査には自動で入る。必要なら次も足す。
 
-- crate への依存: `fuzz/Cargo.toml` に書く。`sandbox-worker` は `kernel/out` があるときだけカーネルとリンクする。
+- crate への依存: `fuzz/Cargo.toml` に書く。
+- カーネル: `fuzz/Cargo.toml` に、`required-features = ["kernel"]` の付いた `[[bin]]` を書く。`heavy.yml` も、その対象だけでカーネルを用意する。カーネルなしではビルドが失敗する。
 - libFuzzer の指定: 対象のファイルに `// libfuzzer: -max_len=4096` のように 1 行で書く。
-- AddressSanitizer の指定: 対象のファイルに、C の関数 `__asan_default_options` を定義する。
+- AddressSanitizer の指定: 対象のファイルに、C の関数 `__asan_default_options` を定義する。カーネルが要る対象は `kernel_asan_options!` を使う。
 - 種: `fuzz/seeds/<対象>/` に小さな物を置く。フレームの種は、次で作り直す (このコンテナには C++ のコンパイラーがないため、libFuzzer を空の物で代える)。
 
   ```sh
   ci/local.sh run 'ar rcs /tmp/libfuzzer.a; CUSTOM_LIBFUZZER_PATH=/tmp/libfuzzer.a UPDATE_SEEDS=1 cargo test --manifest-path fuzz/Cargo.toml --lib'
   ```
-- カーネル: `heavy.yml` の `fuzz` ジョブに、`uses: ./.github/actions/kernel` を足す。
+- 種 (カーネルが要る対象): 操作の読み方を変えたら、新しく集めた `corpus/` から、多くの辺を通る物を 12〜20 個選び直す。libFuzzer の `-set_cover_merge=1` と `-merge_control_file` で、入力ごとに通った所が分かる。
 
 nightly の版は `rust-toolchain.toml`、cargo-fuzz の版は `ci/fuzz.Dockerfile` で固定する。
 
 ## ライセンス
 
-対象は配布しない。libFuzzer と AddressSanitizer は Apache-2.0 WITH LLVM-exception で、例外の条項が GPLv2 のコードとのリンクを認めている。他の依存関係は MIT で使える。
+対象は配布しない。libFuzzer と AddressSanitizer は Apache-2.0 WITH LLVM-exception で、例外の条項が GPLv2 のコードとのリンクを認めている。ワーカーとカーネル (GPL-2.0-only) の他の依存関係は MIT で使える。

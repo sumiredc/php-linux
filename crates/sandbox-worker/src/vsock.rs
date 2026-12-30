@@ -21,6 +21,8 @@
 //! - 長さやアドレスが不正なパケット: 捨てて、エラー番号を返す
 //! - 接続に答えない、受信枠を返さない: 接続が進まないだけ。期限は呼ぶ側が決める
 
+#[cfg(any(all(test, kernel_linked), feature = "fuzzing"))]
+pub(crate) mod hostile;
 mod packet;
 #[cfg(test)]
 mod tests;
