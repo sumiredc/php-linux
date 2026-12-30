@@ -7,3 +7,4 @@
 /lib/
 /fuzz/out/
 /fuzz/target/
+/php/tests/Endurance/out/

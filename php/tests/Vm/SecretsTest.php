@@ -24,7 +24,7 @@ final class SecretsTest extends VmTestCase
             pcntl_signal(SIGALRM, fn() => throw new RuntimeException("alarm"));
             $killer = proc_open(["sh", "-c", "sleep 0.2; kill -ALRM " . getmypid()], [], $pipes);
             $exec(["TOKEN" => "SECRET"]);',
-            'withoutSignalHandlers',
+            'uninterrupted',
         ];
         yield 'writeFile の前に閉じてある' => ['$session->close(); $session->writeFile("/f", "SECRET");', 'writeFile'];
         yield 'writeFile 中のハンドラーの例外' => [

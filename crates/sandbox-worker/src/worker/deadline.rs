@@ -16,7 +16,7 @@ use sandbox_proto::{Failure, Message, Reply, Timeout, exit_status};
 use super::terminate;
 
 /// 起動してから `Open` が届くまでの期限。`.so` は、起動してすぐに送る
-const UNOPENED: Duration = Duration::from_secs(60);
+pub(super) const UNOPENED: Duration = Duration::from_secs(60);
 
 pub(super) struct Watchdog {
     socket: Arc<OwnedFd>,
@@ -35,13 +35,19 @@ struct State {
 
 impl Watchdog {
     /// 監視を始め、スレッドが動き出すまで待つ。rlimit と seccomp の前に呼ぶ。
-    pub(super) fn start(socket: Arc<OwnedFd>, started: Instant) -> io::Result<Arc<Self>> {
+    ///
+    /// `unopened` は、`started` から [`set`](Self::set) までの期限。
+    pub(super) fn start(
+        socket: Arc<OwnedFd>,
+        started: Instant,
+        unopened: Duration,
+    ) -> io::Result<Arc<Self>> {
         let watchdog = Arc::new(Self {
             socket,
             started,
             state: Mutex::new(State {
-                session: UNOPENED,
-                idle: UNOPENED,
+                session: unopened,
+                idle: unopened,
                 idle_since: None,
             }),
             changed: Condvar::new(),
