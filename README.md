@@ -98,7 +98,7 @@ echo Sandbox::run(['id'])->stdout;
 次の場合は 2 が動かないことがあり、1 が働かなければ 4 まで残る。`close()` を必ず呼び、`idleTimeoutMs` を短くする。
 
 - **1 つの PHP のプロセスが、続けてリクエストやジョブを処理する環境** (Octane、Swoole、RoadRunner、キューのワーカー)。リクエストごとには動かない。
-- **FrankenPHP の worker モード**。`frankenphp_handle_request()` が戻っても動かず、ワーカーのスクリプトが終わるとき (致命的エラーと `exit()` を含む) にまとめて動く。リクエストの処理の中だけで使う変数に入れた `Session` は、処理が終わると閉じる。static 変数などに入れた物は残る。FrankenPHP 1.14.3 (PHP 8.3.38) で確認した。worker モードでなければ、リクエストごとに動く。
+- **FrankenPHP の worker モード**。スクリプトが続けてリクエストを処理するため、リクエストごとには動かない。詳しくは [FrankenPHP](#frankenphp) を参照。
 - **shutdown 関数かデストラクターが、致命的エラー、例外、`exit()` で終わったとき**。PHP が、残りの shutdown 関数やデストラクターを呼ばずに終わることがある。リクエストが正常に終わった後でも起きる。
 - **終わらない再帰による `memory_limit` の超過**。古い PHP (8.3.14 で確認) は、shutdown 関数を呼ぶメモリも使い切る。
 
@@ -169,11 +169,46 @@ ffi.preload=/srv/php-linux/php_linux_sandbox.ffi.h  ; install.sh で置いたヘ
   - PHP の作りは `php -i | grep 'Thread Safety'` で分かる (`enabled` なら ZTS)。公式の Docker イメージは、PHP 8.6 では `8.6-cli` と `8.6-fpm` も ZTS で、NTS は `8.6-nts`。
 - **出力を受け取る途中で `memory_limit` を超えると、戻らない。** 残りの shutdown 関数には制限がかからないため、FPM では `request_terminate_timeout` を設定する。
 
+### FrankenPHP
+
+FrankenPHP 1.14.3 (PHP 8.3.38 と 8.6.1) の worker モードで、複数のスレッドから別々のセッションを同時に使えることを確かめている。1 つのプロセスのスレッドの間でも、VM は `open()` ごとに分かれる。
+
+```ini
+; php.ini か conf.d/*.ini
+opcache.enable=1
+opcache.preload=/srv/app/vendor/sumiredc/php-linux/php/preload.php
+opcache.preload_user=www-data  ; FrankenPHP を root で起動するなら必須 (公式の Docker イメージの既定)
+fatal_error_backtraces=0       ; PHP 8.5 以上で、プロセスごと落ちるのを防ぐ (下記)
+```
+
+- **`.so` は、パッケージの `lib/` に置く** (`./install.sh lib`)。`ffi.preload` で読み込んだヘッダーは、リクエストを処理するスレッドからは見えない。`lib/` のヘッダーを、preload したクラスが読む。別の場所に置くときは、`lib` をそこへのシンボリックリンクにする。Composer がパッケージを更新したら、作り直す。
+- `opcache.preload` は PHP-FPM と同じ。`ffi.enable` も変えない。
+
+**VM の後始末。** worker モードでは、次のようになる。
+
+| 起きたこと | リクエストの終わりに参照がなくなる `Session` | static 変数、グローバル変数、登録した shutdown 関数や例外ハンドラーなどに残した `Session` |
+| --- | --- | --- |
+| リクエストの正常な終わり、捕まえていない例外 (`TypeError` などの `Error` と、`eval` の構文エラーを含む) | 閉じる | **残る** |
+| `exit()`、`memory_limit`、`max_execution_time`、その他の致命的エラー | 閉じる | 閉じる |
+| ワーカーのスクリプトの終わり、管理 API などによる始め直し、FrankenPHP の終了 (SIGKILL を含む) | 閉じる | 閉じる |
+
+- **必ず `finally` で `close()` する。`register_shutdown_function` で `close()` しない。** PHP-FPM ではリクエストの終わりに動くが、worker モードではスクリプトが終わるまで動かない。登録した関数が `Session` を持ち続けるため、正常に終わるリクエストのたびに、VM が 1 つずつ増える。
+- 循環参照の中にある `Session` (自分を参照するオブジェクトや、`$this` を使うクロージャをプロパティに持つオブジェクトが持つ物) は、リクエストが終わっても、PHP の GC が動くまで残る。これも `finally` の `close()` で防ぐ。
+- **static 変数やグローバル変数に残した VM は、同じスレッドの次のリクエストから使える。** 別の利用者に渡るため、`Session` は static 変数、singleton、アプリのコンテナに入れない。
+- 残った VM は、`idleTimeoutMs` (既定で 2 分) か `sessionTimeoutMs` (既定で 10 分) で終わる。他のリクエストを受けていても延びない。メモリは空くが、終わったプロセスは、その `Session` を次に使うか手放すまで、ゾンビとして残る。
+- worker モードでなければ、PHP-FPM と同じく、リクエストごとに全て閉じる。
+
+**期限。** `max_execution_time` は実時間で数える。VM を呼ぶ間は、そのスレッドの分だけ止める。止められない環境は、PHP-FPM の「期限」と同じ。
+
+**始め直しと終了。** 管理 API やファイルの監視 (`watch`) でワーカーを始め直すとき、FrankenPHP は、動いているリクエストを 6 秒だけ待ち、過ぎると PHP の時間切れとして止める。これは `set_time_limit(0)` では防げず、VM を呼んでいる途中なら、結果を受け取れずに `Maximum execution time` の致命的エラーになる。PHP 8.5 以上では、`fatal_error_backtraces=0` がないと、FrankenPHP のプロセスごと SIGSEGV で落ちる。SIGTERM で終了するときは、リクエストが終わるまで待つ (Caddy の `grace_period` を設定していないとき)。
+
+**VM の数。** リクエストごとに 1 つを開き、必ず `close()` するなら、最大でスレッドの数だけ動く。閉じずに残した物は、期限で終わるまでこれに加わり、上限はない。メモリは PHP-FPM と同じように見込む。
+
 ### ライブラリの場所
 
 ヘッダーは次の順で探す。環境変数や設定用の API はない。
 
-1. preload されたスコープ (`FFI::scope()`)。`lib/` 以外に置くときは、`./install.sh <ディレクトリ>` で置き、`php.ini` の `ffi.preload` にヘッダー (`php_linux_sandbox.ffi.h`) の絶対パスを書く。PHP-FPM では、`lib/` に置くときも指定する。
+1. preload されたスコープ (`FFI::scope()`)。`lib/` 以外に置くときは、`./install.sh <ディレクトリ>` で置き、`php.ini` の `ffi.preload` にヘッダー (`php_linux_sandbox.ffi.h`) の絶対パスを書く。PHP-FPM では、`lib/` に置くときも指定する。FrankenPHP では使えない (上記)。
 2. このパッケージの `lib/php_linux_sandbox.ffi.h` (`FFI::load()`)。CLI では設定がいらない。
 
 ヘッダーには `.so` の絶対パスが入るため、ディレクトリを移したら `install.sh` を実行し直す。Composer がパッケージを更新すると `lib/` は消えるため、`vendor/` の下で使うときは 1 を勧める。
@@ -188,11 +223,13 @@ images/fetch.sh          # 基本イメージを取得する。ワーカーの�
 ci/local.sh kernel       # カーネル CI と同じ検査 (ワーカーと、PHP から VM を動かすテストを含む) を Docker の中で動かす
 ci/php-docker.sh --vm    # PHP から VM を動かすテストだけを動かす。先に ci/local.sh kernel で lib/ を作っておく
 ci/php-docker.sh --php 8.6-zts   # PHP の版 (8.3〜8.6) と nts / zts を選んで動かす。lib/ は上と同じ
+ci/php-docker.sh --frankenphp 8.6   # FrankenPHP (PHP 8.3 か 8.6) の worker モードのテストを動かす。lib/ は上と同じ
 bench/run.sh             # Python 入りのイメージで、速度を JIT なし、JIT あり、ネイティブで比べる (PR ごとの CI では動かさない)
 bench/run.sh kw-run      # 実行時間のうち、JIT が速くできる部分の割合を測る
 gh workflow run bench.yml   # 上の 2 つを、GitHub の aarch64 のランナーで動かす
 ci/fuzz.sh request_frames 60   # ファジングを 60 秒動かす。対象は ci/fuzz.sh list、結果は ci/fuzz.sh status
 ci/memory.sh             # .so のメモリ検査 (AddressSanitizer と Valgrind)
+ci/endurance.sh 1000     # 1 つの PHP プロセスで VM を使い続け、プロセス、fd、メモリ、ファイルが残らないことを確かめる
 gh workflow run heavy.yml   # 時間のかかる検査を GitHub で動かす。週 1 回、自動でも動く
 
 cargo run -p sandbox-headers   # .so の C ABI を変えたときに、crates/sandbox-ffi/include/ のヘッダーを作り直す
@@ -201,9 +238,9 @@ ci/php-docker.sh vendor/bin/pint php   # PHP の整形
 ci/php-docker.sh composer update       # PHP の開発用パッケージの更新
 ```
 
-カーネルのビルドの詳細は [kernel/README.md](kernel/README.md)、イメージは [images/README.md](images/README.md)、ファジングは [fuzz/README.md](fuzz/README.md)、メモリ検査は [ci/memory/README.md](ci/memory/README.md) を参照。
+カーネルのビルドの詳細は [kernel/README.md](kernel/README.md)、イメージは [images/README.md](images/README.md)、ファジングは [fuzz/README.md](fuzz/README.md)、連続実行の検査は [php/tests/Endurance/README.md](php/tests/Endurance/README.md)、メモリ検査は [ci/memory/README.md](ci/memory/README.md) を参照。
 
-Rust の版は `rust-toolchain.toml` で固定している。PR ごとの CI では、PHP は対応する最も低い版 (8.3) で検査する。8.3〜8.6 の NTS と ZTS、8.5 (NTS) と 8.6 (ZTS) の PHP-FPM は、`heavy.yml` の `php` で検査する。版とイメージは `ci/php-versions.Dockerfile` に置く。
+Rust の版は `rust-toolchain.toml` で固定している。PR ごとの CI では、PHP は対応する最も低い版 (8.3) で検査する。8.3〜8.6 の NTS と ZTS、8.5 (NTS) と 8.6 (ZTS) の PHP-FPM は、`heavy.yml` の `php` で検査する。版とイメージは `ci/php-versions.Dockerfile` に置く。FrankenPHP は `heavy.yml` の `frankenphp` で検査し、イメージは `ci/frankenphp.Dockerfile` に置く。
 
 `.so` とワーカーは Linux 5.4 以上で動く。`images/fetch.sh` と `cargo build --release` の後に `./install.sh <ディレクトリ>` を実行すると、`.so`、ワーカー、基本イメージ、イメージの設定、`.so` の絶対パスを埋め込んだ FFI 用ヘッダーを置く。PHP の FFI の制約により、置く場所のパスには、空白と `"` を除く、表示できる ASCII だけを使える。
 
