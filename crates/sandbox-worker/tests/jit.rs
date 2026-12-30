@@ -33,7 +33,7 @@ mod linked {
     use std::thread;
 
     use sandbox_worker::session::ExitStatus;
-    use sandbox_worker::{JitCalls, JitSettings, JitStats};
+    use sandbox_worker::{JitCalls, JitFeatures, JitSettings, JitStats};
 
     use super::common::{End, Machine, Output, SUCCESS, config};
     use super::guest::{ROUNDS, WRITTEN, build, compare, source};
@@ -47,6 +47,8 @@ mod linked {
         /// 1 周には、ケースの命令だけでなく、どのケースにも共通の部分 (始めの値の用意、CHECK、周の終わり) も
         /// 入る。0 にするには、それらも変換できる必要がある
         kwemu_per_round: fn() -> Option<u64>,
+        /// FJCVTZS を変換しないホストで、[`Case::kwemu_per_round`] に足す数。x86_64 と aarch64
+        fjcvtzs_per_round: (u64, u64),
     }
 
     const INSTRUCTIONS: &[Case] = &[
@@ -87,6 +89,7 @@ mod linked {
         Case {
             // x86_64 では、FZ が 1 の 1 周分、NaN と範囲の外の値
             kwemu_per_round: || float_kwemu(92, 0),
+            fjcvtzs_per_round: (4, 33),
             ..Case::new("float")
         },
         Case {
@@ -108,6 +111,7 @@ mod linked {
             source: |_| random::float(16),
             // x86_64 では、NaN、範囲の外の値、FZ
             kwemu_per_round: || float_kwemu(45, 1),
+            fjcvtzs_per_round: (1, 3),
             ..Case::new("random-float")
         },
         Case {
@@ -146,7 +150,7 @@ mod linked {
         translates_floats().then_some(insns)
     }
 
-    /// 浮動小数点の、どの命令も変換するホストか。CPU か OS が対応しなければ、一部を kwemu に任せる
+    /// 浮動小数点の、FJCVTZS 以外のどの命令も変換するホストか。CPU か OS が対応しなければ、一部を kwemu に任せる
     fn translates_floats() -> bool {
         #[cfg(target_arch = "x86_64")]
         return is_x86_feature_detected!("sse4.1")
@@ -154,7 +158,16 @@ mod linked {
             && is_x86_feature_detected!("fma")
             && is_x86_feature_detected!("f16c");
         #[cfg(target_arch = "aarch64")]
-        std::arch::is_aarch64_feature_detected!("jsconv")
+        true
+    }
+
+    /// FJCVTZS を変換するホストか。aarch64 では、拡張があっても動きの違う CPU があるため、製品の判定に従う。判定が正しい
+    /// ことは、`src/jit/differential.rs` が kwemu と比べて確かめる
+    fn translates_fjcvtzs() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return true;
+        #[cfg(target_arch = "aarch64")]
+        sandbox_worker::host_extensions().contains(JitFeatures::JSCVT)
     }
 
     /// ベクトルの命令があるケースの、kwemu で動いてよい命令の数。要る拡張のないホストなら確かめない
@@ -185,7 +198,21 @@ mod linked {
                 name,
                 source: |name| source(&format!("cases/{name}.S")),
                 kwemu_per_round: || None,
+                fjcvtzs_per_round: (0, 0),
             }
+        }
+
+        /// `jit` の VM で、1 周のうち kwemu で動いてよい命令の数
+        fn limit(&self, jit: JitSettings) -> Option<u64> {
+            let (x86_64, aarch64) = self.fjcvtzs_per_round;
+            let more = if translates_fjcvtzs() && !jit.absent.contains(JitFeatures::JSCVT) {
+                0
+            } else if cfg!(target_arch = "x86_64") {
+                x86_64
+            } else {
+                aarch64
+            };
+            (self.kwemu_per_round)().map(|insns| insns + more)
         }
 
         fn build(&self) -> Vec<u8> {
@@ -370,8 +397,13 @@ mod linked {
     /// `src/jit/differential.rs` が `kw_run` の 1 回ごとに確かめる
     const COUNTS: bool = !cfg!(debug_assertions);
 
-    /// 置いてあるケースの 1 周の命令の数が、kwemu と同じで、機械語で動いているか。
-    fn check_counts(kwemu: &Machine, jit: &Machine, case: &Case) -> Vec<String> {
+    /// 置いてあるケースの 1 周の命令の数が、kwemu と同じで、kwemu で動いた数が `limit` までか。
+    fn check_counts(
+        kwemu: &Machine,
+        jit: &Machine,
+        case: &Case,
+        limit: Option<u64>,
+    ) -> Vec<String> {
         let (expected, actual) = thread::scope(|scope| {
             let expected = scope.spawn(|| per_round(kwemu));
             let actual = per_round(jit);
@@ -379,14 +411,14 @@ mod linked {
         });
         report(&format!("{}: 1 周あたり {actual:?}", case.name));
         let mut problems = Vec::from_iter(check_count(expected, actual).err());
-        if let Some(limit) = (case.kwemu_per_round)() {
+        if let Some(limit) = limit {
             problems.extend(check_rounds(actual, limit).err());
         }
         problems
     }
 
     /// 1 つのケースを、全て kwemu で動かす VM と JIT の VM で動かし、問題を全て返す。
-    fn check_case(kwemu: &Machine, jit: &Machine, case: &Case) -> Vec<String> {
+    fn check_case(kwemu: &Machine, jit: &Machine, case: &Case, limit: Option<u64>) -> Vec<String> {
         let program = case.build();
         for machine in [kwemu, jit] {
             install(machine, &program);
@@ -394,7 +426,7 @@ mod linked {
         let mut problems = check_results(kwemu, jit);
         // 結果が違えば、終わらないこともあるため、数えない
         if problems.is_empty() && COUNTS {
-            problems = check_counts(kwemu, jit, case);
+            problems = check_counts(kwemu, jit, case, limit);
         }
         named(case.name, problems)
     }
@@ -445,7 +477,8 @@ mod linked {
         assert!((JitSettings::REPEATED.translate_from as usize) < ROUNDS);
         let mut problems = Vec::new();
         for case in INSTRUCTIONS {
-            problems.extend(check_case(&kwemu, &jit, case));
+            let limit = case.limit(JitSettings::FIRST_RUN);
+            problems.extend(check_case(&kwemu, &jit, case, limit));
             install(&default, &case.build());
             let found = check_results(&kwemu, &default);
             problems.extend(named(&format!("{} (既定の設定)", case.name), found));
@@ -454,6 +487,25 @@ mod linked {
         assert_eq!(kwemu.handle.jit_stats().translated, 0);
         check_totals(&jit);
         check_totals(&default);
+    }
+
+    /// FEAT_JSCVT はあるが、FZ での動きが違う CPU と同じ設定。製品は、その CPU では FJCVTZS だけを kwemu に任せる。
+    #[test]
+    fn instructions_match_kwemu_without_the_host_fjcvtzs() {
+        let settings = JitSettings {
+            absent: JitFeatures::JSCVT,
+            ..JitSettings::FIRST_RUN
+        };
+        let [kwemu, jit] = [JitSettings::NEVER, settings].map(|settings| boot(Some(settings)));
+        let mut problems = Vec::new();
+        for case in INSTRUCTIONS {
+            if case.fjcvtzs_per_round == (0, 0) {
+                continue;
+            }
+            problems.extend(check_case(&kwemu, &jit, case, case.limit(settings)));
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+        check_totals(&jit);
     }
 
     /// 違うプログラムが、同じ番地を交代で使う。前のプログラムのコードは残らない。
@@ -596,14 +648,16 @@ mod linked {
     #[test]
     fn code_that_was_not_translated_is_found() {
         let [kwemu, jit] = [(); 2].map(|()| boot(Some(JitSettings::NEVER)));
-        let mut case = Case {
+        let case = Case {
             source: |_| source("cases/integer.S"),
             ..Case::new("untranslated")
         };
-        assert_eq!(check_case(&kwemu, &jit, &case), Vec::<String>::new());
-        assert_eq!(check_counts(&kwemu, &jit, &case), Vec::<String>::new());
-        case.kwemu_per_round = || Some(u64::MAX);
-        let problems = check_counts(&kwemu, &jit, &case);
+        assert_eq!(check_case(&kwemu, &jit, &case, None), Vec::<String>::new());
+        assert_eq!(
+            check_counts(&kwemu, &jit, &case, None),
+            Vec::<String>::new()
+        );
+        let problems = check_counts(&kwemu, &jit, &case, Some(u64::MAX));
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("何も変換していない"), "{problems:?}");
 
