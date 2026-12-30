@@ -464,6 +464,8 @@ struct Verifier<'a> {
     /// 前の命令を全て調べ終えた命令
     ready: Vec<usize>,
     versions: Version,
+    /// 1 命令ごとに引く版で、課金のあった命令
+    charged: Vec<bool>,
 }
 
 fn refuse<T>(at: usize, reason: Reason) -> Result<T, Refusal> {
@@ -568,6 +570,7 @@ impl<'a> Verifier<'a> {
             free: Vec::new(),
             ready: Vec::new(),
             versions: 0,
+            charged: vec![false; if metered { translation.insns } else { 0 }],
         };
         verifier.read_stubs()?;
         verifier.read_sites()?;
@@ -772,6 +775,9 @@ impl<'a> Verifier<'a> {
             let at = stuck.map_or(0, |index| self.insts[index].start);
             return refuse(at, Reason::UnchargedLoop);
         }
+        if self.charged.contains(&false) {
+            return refuse(0, Reason::Charge);
+        }
         Ok(())
     }
 
@@ -806,6 +812,11 @@ impl<'a> Verifier<'a> {
         let old = &mut self.states[held];
         if old.exhausted != new.exhausted {
             return refuse(from, Reason::BudgetExit);
+        }
+        // 課金の直後に、他の道からは入れない。合流で忘れると、足りるかを確かめずに進める
+        let charged = [old.fact, new.fact].map(|fact| matches!(fact, Fact::Charged(_)));
+        if old.fact != new.fact && charged.contains(&true) {
+            return refuse(from, Reason::BudgetTest);
         }
         let mut merge = Merge {
             pairs: Vec::new(),
@@ -1022,7 +1033,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn charge(&self, index: usize, state: &mut State, imm: i32) -> Result<Next, Refusal> {
+    fn charge(&mut self, index: usize, state: &mut State, imm: i32) -> Result<Next, Refusal> {
         let at = self.insts[index].start;
         if self.translation.metered {
             let Some(insn) = self.site(at) else {
@@ -1038,6 +1049,7 @@ impl<'a> Verifier<'a> {
             }
             state.floor = insn;
             state.insn = Some(insn);
+            self.charged[insn] = true;
         } else if usize::try_from(imm) != Ok(self.translation.insns)
             || self.site(at).is_some_and(|insn| insn != 0)
         {
