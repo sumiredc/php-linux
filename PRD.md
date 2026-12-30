@@ -688,7 +688,7 @@ bench/              Python 入りのイメージの確認と、速度の測定�
 ### Phase 4: 堅牢化と v0.1.0 の公開
 - CLI と FPM での 1 万回の連続実行で、ゾンビプロセスと fd の漏れがなく、1,000 回目以降の PHP プロセスの RSS の増加が 5 MB 以内。
 - PHP 8.3 以上の各版、NTS / ZTS で結合テストが通る。FrankenPHP の worker モードで、複数スレッドから別々のセッションを同時に使える。
-- JIT の検証器、ホスト関数、フレーム解析のファジング（対象ごとに 24 時間でクラッシュ 0）、`.so` の AddressSanitizer / Valgrind 検査。
+- JIT の検証器、ホスト関数、フレーム解析のファジング（対象ごとに 24 時間でクラッシュ 0）、`.so` の AddressSanitizer / Valgrind 検査（`ci/memory.sh`。範囲、除いた物、受け入れる漏れは `ci/memory/README.md`）。
 - `catch_unwind` による panic 防御を、全ての公開関数でテストする。
 - x86_64 / aarch64 のビルド手順とライセンス文書の整備。ビルド済みバイナリの配布は、安定後に改めて判断する。
 - unkernel をソースからビルドしたカーネルでも起動することを確認する。

@@ -398,9 +398,13 @@ impl Drop for Install {
 }
 
 /// `program.c` を、公開するヘッダーでコンパイルし、`dir` の `.so` を使って動かす。
+///
+/// `SANDBOX_TEST_CC_ARGS` (空白区切り) は、`cc` に足す引数。ASan で作った `.so` は、実行ファイルの側に
+/// ASan のランタイムがないと読み込めない (`ci/memory.sh`)。
 pub fn run_c_program(dir: &Path, mode: &str) -> String {
     let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/program.c");
     let program = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{mode}", process::id()));
+    let cc_args = std::env::var("SANDBOX_TEST_CC_ARGS").unwrap_or_default();
     let status = Command::new("cc")
         .args(["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror"])
         .args(["-I", concat!(env!("CARGO_MANIFEST_DIR"), "/include")])
@@ -408,6 +412,7 @@ pub fn run_c_program(dir: &Path, mode: &str) -> String {
         .arg(dir.join(LIBRARY))
         .arg(format!("-Wl,-rpath,{}", dir.display()))
         .arg("-pthread")
+        .args(cc_args.split_whitespace())
         .arg("-o")
         .arg(&program)
         .status()
