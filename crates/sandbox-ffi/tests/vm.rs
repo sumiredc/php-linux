@@ -6,6 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
@@ -460,19 +461,25 @@ fn endless_commands_end_at_the_deadline() {
 fn exec_measured(session: &Session, request: &Value) -> (Outcome, u64) {
     let status = format!("/proc/{}/status", only_child());
     let done = AtomicBool::new(false);
+    let (ready, started) = mpsc::channel();
     thread::scope(|scope| {
-        let peak = scope.spawn(|| {
+        let (status, done) = (&status, &done);
+        // 測る側が落ちたら、待つ側も止まらずに失敗するように、ready は渡してしまう
+        let peak = scope.spawn(move || {
             let mut peak = 0;
             while !done.load(Ordering::Relaxed) {
                 // 終わった後は、読めないか、行がない
-                let status = fs::read_to_string(&status).unwrap_or_default();
+                let status = fs::read_to_string(status).unwrap_or_default();
                 let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
                 let kib = line.map(|l| l.trim_end_matches("kB").trim().parse::<u64>().unwrap());
                 peak = peak.max(kib.unwrap_or(0) / 1024);
+                let _ = ready.send(());
                 thread::sleep(Duration::from_millis(1));
             }
             peak
         });
+        // CPU が混んでいても、測り始める前に終わらないようにする
+        started.recv().unwrap();
         let outcome = session.exec(request, b"");
         done.store(true, Ordering::Relaxed);
         (outcome, peak.join().unwrap())
