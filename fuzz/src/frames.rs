@@ -323,7 +323,6 @@ mod tests {
         }
     }
 
-    /// 並列に動くと、確保した量が混ざるため、1 つのテストにまとめる。
     #[test]
     fn seeds_are_current_and_memory_bound_is_loose_enough() {
         check_seeds("request_frames", requests());

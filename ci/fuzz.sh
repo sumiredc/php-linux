@@ -73,10 +73,13 @@ commit=$(git rev-parse HEAD)
 container=(docker run --rm --init --env TINI_KILL_PROCESS_GROUP=1
   --user "$(id -u):$(id -g)" --volume "$PWD:$PWD" --workdir "$PWD/fuzz")
 
+# 対象ごとの、ビルドの指定
+read -ra flags < <(sed -n 's,^// cargo-fuzz: ,,p' "fuzz/src/bin/$target.rs") || true
+
 # 依存関係も fuzz/target/ に残し、2 回目からは取得しない。
 # cargo fuzz には --locked がないため、fuzz/Cargo.lock のずれは、先に cargo fetch で確かめる
 "${container[@]}" --env CARGO_HOME="$PWD/fuzz/target/cargo-home" --env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
-  "$image" sh -ec 'cargo fetch --quiet --locked; exec cargo fuzz build --fuzz-dir . "$1"' sh "$target"
+  "$image" sh -ec 'cargo fetch --quiet --locked; exec cargo fuzz build --fuzz-dir . "$@"' sh ${flags[@]+"${flags[@]}"} "$target"
 
 # メモリの上限は、fuzz/run.sh の 1.5 GB が先に働く。コンテナの上限は、それが効かないときの備えで、
 # 速く増えても間に合うよう、差を空ける。4 つ並べても 12 GB に収まる
