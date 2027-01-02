@@ -1,17 +1,62 @@
 # php-linux
 
-PHP から FFI で使う、Linux サンドボックスのエンジン。開発中。仕様は [PRD.md](PRD.md) を参照。
+PHP から FFI で使う、Linux サンドボックスのエンジン。使い捨ての Linux VM の中で、コマンドの実行とファイルの読み書きをする。KVM、root、常駐するデーモンは要らない。
 
-## 使い方
+最初の版は v0.1.0 ([変更履歴](CHANGELOG.md))。v0.x の間は、API が変わることがある。信頼できないコードに使う前に、[残る制約](#信頼できないコードを動かす前に)を読む。脆弱性の報告は [SECURITY.md](SECURITY.md)、仕様は [PRD.md](PRD.md) を参照。
 
-Linux 5.4 以上 (x86_64 / aarch64、glibc 2.34 以上)、PHP 8.3 以上 (NTS / ZTS) と ffi 拡張が要る。8.3〜8.6 でテストしている。
+## 始め方
+
+ビルド済みのバイナリは配っていないため、使う PC でビルドする。
+
+| 要る物 | 条件 |
+| --- | --- |
+| OS と CPU | Linux 5.4 以上、glibc 2.34 以上 (Ubuntu 22.04、Debian 12 など。Alpine は使えない)。x86_64 か aarch64 で、動かす PC と同じ CPU |
+| PHP | 8.3 以上 (NTS / ZTS) と ffi 拡張。8.3〜8.6 でテストしている |
+| ビルドの道具 | Docker (カーネルのビルドだけで使い、動かすときは要らない)、Rust、C コンパイラー、curl、Composer |
+| 時間と容量 | 4 CPU の PC で 5〜10 分、約 3 GB (x86_64 での測定。Docker のイメージと Rust を含む) |
+
+次の手順は Ubuntu 24.04 の例で、x86_64 と aarch64 で同じ。
+
+**1. 道具を入れる。** 既にある物は除く。公式の Docker を使っているなら `docker.io` と `docker-buildx` は入れない。
 
 ```sh
-kernel/build.sh && images/fetch.sh && cargo build --release
-./install.sh lib   # .so、ワーカー、基本イメージ、FFI 用ヘッダーを、このパッケージの lib/ に置く
+sudo apt-get update
+sudo apt-get install -y build-essential curl git docker.io docker-buildx php-cli composer
+sudo usermod -aG docker "$USER"   # sudo なしで Docker を使えるようにする。root と同じ権限になる
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
 ```
 
+終わったら、ログインし直す (Docker のグループと、Rust のパスを反映するため)。
+
+**2. ビルドする。** 取得する unkernel、wabt、基本イメージは、SHA-256 で確かめる。
+
+```sh
+git clone https://github.com/sumiredc/php-linux.git
+cd php-linux
+rustup toolchain install          # 版は rust-toolchain.toml で決まる
+kernel/build.sh                   # カーネルを C に変換し、静的ライブラリにする。並列数は JOBS (既定 4)
+images/fetch.sh                   # 基本イメージ (Alpine) を取得する
+cargo build --release --locked
+./install.sh lib                  # .so、ワーカー、基本イメージ、FFI 用ヘッダーを、このパッケージの lib/ に置く
+```
+
+リリースした版を使うには、`git clone` に `--branch <タグ>` を付ける。
+
+**3. アプリから使う。** Packagist には登録していないため、`composer.json` にリポジトリを書く。`path` は、今のディレクトリへのシンボリックリンクを `vendor/` に作る。
+
+```sh
+mkdir ../my-app
+cd ../my-app
+composer init --no-interaction --name example/my-app
+composer config repositories.php-linux path ../php-linux
+composer require sumiredc/php-linux:@dev
+```
+
+次を `app.php` に保存する。
+
 ```php
+<?php
+
 require 'vendor/autoload.php';
 
 use PhpLinux\Config;
@@ -55,6 +100,27 @@ try {
 echo Sandbox::run(['id'])->stdout;
 ```
 
+```sh
+php app.php
+```
+
+### 別の場所に置く
+
+GitHub から直接 `vendor/` に入れるときや、本番の環境に置くときは、`lib/` ではなく、`vendor/` の外に置く。Composer がパッケージを更新すると、`vendor/` の中の `lib/` は消えるため。
+
+```sh
+# ビルドしたリポジトリで。PHP の実行ユーザーが書き込めない場所に置く
+sudo ./install.sh /srv/php-linux
+# アプリで。ビルドした物と同じ版にする (タグなら :0.1.0 のように書く)
+composer config repositories.php-linux vcs https://github.com/sumiredc/php-linux
+composer require sumiredc/php-linux:dev-main
+php -d ffi.preload=/srv/php-linux/php_linux_sandbox.ffi.h app.php
+```
+
+`ffi.preload` は、普通は `php.ini` に書く。詳しくは[ライブラリの場所](#ライブラリの場所)と [PHP-FPM](#php-fpm) を参照。
+
+## 使い方
+
 ファイルは、絶対パスの通常のファイルだけを、`user` の権限で読み書きする。書き込みは、全てを書き終えてから置き換えるため、失敗しても元のファイルが残る。`FileException` の `getErrorCode()` は `not_found`、`permission_denied`、`not_regular_file`、`no_space`、`too_large` のどれか。詳しい条件は [PRD.md](PRD.md) の §5.1 を参照。
 
 ### 期限、出力、プロセス数、メモリの上限
@@ -81,9 +147,14 @@ echo Sandbox::run(['id'])->stdout;
 
 例外は全て `PhpLinux\Exception\SandboxException` で、途中までの出力 (`getStdout()`、`getStderr()`)、種類 (`getErrorCode()`)、VM がまだ使えるか (`isSessionAlive()`) を持つ。
 
-まだできないこと:
+### 信頼できないコードを動かす前に
 
-- **信頼できないコードの本番での実行。** 制限と隔離はそろったが、ファジングなどの検証 (PRD の Phase 4) が、まだ済んでいない。どの境界を何で確かめ、何が残るかは、[PRD.md](PRD.md) の「境界の一覧」にある。それでも試すなら、PHP ごと、メモリの上限を付けたコンテナなどの中で動かす。VM のプロセスを乗っ取られても使えるメモリはその上限で止まるが、届くと PHP も止められることがある。同時に開く VM の数は、その上限から PHP の分を引き、`memoryLimitMb` + 64 MB (JIT ありでは + 160 MB) で割った数までを目安にする。この目安は、正常に動く VM の量で決めている。乗っ取られた VM は 1 つでこれを大きく超えて使えるため (128 MB の設定で約 1 GiB)、目安を守っても、上限に届くことはある。
+**安全を保証する物ではない。** 第三者の監査は受けていない。ファジングと 1 万回の連続実行で製品の欠陥は見つからなかったが、長時間の検査は x86_64 だけで、aarch64 の実機では短い検査だけをしている (結果は [PRD.md](PRD.md) の §7「Phase 4」)。どの境界を何で確かめ、何が残るかは、PRD の §4「境界の一覧」にある。
+
+使うなら、PHP ごと、メモリの上限を付けたコンテナなどの中で動かす。
+
+- VM のプロセスを乗っ取られても、使えるメモリはその上限で止まる。ただし、届くと PHP も止められることがある。
+- 同時に開く VM の数は、上限から PHP の分を引き、`memoryLimitMb` + 64 MB (JIT ありでは + 160 MB) で割った数までを目安にする。これは正常に動く VM の量で決めた値で、乗っ取られた VM は 1 つで大きく超えて使えるため (128 MB の設定で約 1 GiB)、守っても上限に届くことはある。
 
 ### VM の後始末
 
@@ -170,6 +241,8 @@ ffi.preload=/srv/php-linux/php_linux_sandbox.ffi.h  ; install.sh で置いたヘ
 
 **メモリ。** VM 1 つで、起動した直後は約 40 MB、最大で `memoryLimitMb` + 約 20 MB を使う (x86_64 での実測。64〜2048 MB で、メモリを使い切り、プロセスを上限の近くまで増やしたとき)。PHP の `memory_limit` には数えられない。1 リクエストで 1 つを開くなら、`pm.max_children` × (`memoryLimitMb` + 20 MB) を、PHP 自身の分とは別に見込む。既定の 128 MB で 10 プロセスなら、約 1.5 GB。
 
+JIT ありでは、20 MB の代わりに、設計上の上限の 160 MB で見込む (同じ条件で約 2.9 GB)。実測では、JIT なしより 50〜70 MiB ほど多かった (x86_64。[PRD.md](PRD.md) の §5.4)。
+
 **期限。** 呼び出しの間、FPM のプロセスは塞がる。
 
 | 設定 | VM を待つ時間 | 過ぎたとき |
@@ -249,6 +322,7 @@ bench/run.sh kw-run      # 実行時間のうち、JIT が速くできる部分�
 gh workflow run bench.yml   # 上の 2 つを、GitHub の aarch64 のランナーで動かす
 ci/fuzz.sh request_frames 60   # ファジングを 60 秒動かす。対象は ci/fuzz.sh list、結果は ci/fuzz.sh status
 ci/memory.sh             # .so のメモリ検査 (AddressSanitizer と Valgrind)
+ci/readme.sh             # 「始め方」を、何もない Ubuntu の中で、書いてあるとおりに動かす
 ci/endurance.sh 1000     # 1 つの PHP プロセスで VM を使い続け、プロセス、fd、メモリ、ファイルが残らないことを確かめる
 gh workflow run heavy.yml   # 時間のかかる検査を GitHub で動かす。週 1 回、自動でも動く
 
@@ -288,4 +362,4 @@ audit が有効なホストでは、カーネルのログ (`dmesg`) にも、`ty
 | `.so` (`sandbox-ffi`)、`sandbox-proto`、`sandbox-headers`、JIT (`sandbox-jit`)、PHP パッケージ | [MIT](LICENSE-MIT) |
 | ワーカー (`sandbox-worker`)。組み込むカーネルと、その変換後のコードを含む | [GPL-2.0-only](LICENSE-GPL-2.0) |
 
-上の表には、これから追加するものも含む。crate ごとのライセンスは、それぞれの `Cargo.toml` の `license` に書く。
+crate ごとのライセンスは、それぞれの `Cargo.toml` の `license` に書く。移植元の著作権表示、ビルドで取得する物とリンクする物、**ビルドした物を再配布するときに要る事**は [THIRD-PARTY.md](THIRD-PARTY.md) にまとめる。
