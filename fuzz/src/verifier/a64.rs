@@ -5,7 +5,7 @@
 
 use sandbox_jit::fuzzing::verifier::{Stub, Translation, home};
 
-use super::world::{End, Outcome, Tag, Visible, World, blend, mask};
+use super::world::{End, Outcome, Tag, Visible, World, blend, mask, mix};
 
 /// 共通コードに渡す理由と、番地か番号
 const REASON: usize = 16;
@@ -1184,11 +1184,24 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    /// メモリの他の計算が書く、汎用レジスタの番号。比較の命令では、同じ欄にフラグの値などが入る
+    fn written(inst: Inst) -> Option<usize> {
+        let writes = match inst.kind {
+            Kind::Integer(kind) => kind != Integer::CompareIf,
+            Kind::Vector(form) => {
+                let shape = refine(inst.word, form);
+                shape.is_some_and(|shape| shape.form == Vector::ToGeneral)
+            }
+            kind => matches!(kind, Kind::ReadFlags | Kind::ReadStatus),
+        };
+        writes.then(|| register(inst.word, 0))
+    }
+
     fn compute(&mut self, at: usize, inst: Inst) -> Outcome {
         Self::check_registers(inst)?;
         let word = inst.word;
         let [rd, rn, rm] = [0, 5, 16].map(|from| register(word, from));
-        let vectors = self.cpu.vectors;
+        let (general, vectors) = (self.cpu.general, self.cpu.vectors);
         let mut origin = Origin::Nothing;
         match inst.kind {
             Kind::Integer(Integer::CodeAddress) => {
@@ -1213,15 +1226,27 @@ impl<'a> Machine<'a> {
             Kind::Vector(form) => {
                 let shape = refine(word, form).ok_or("使われない符号")?;
                 self.cpu.vector(word, shape);
+                // 代わりの値は、ほぼ 0 にならない。照合の結果を書き換えた形も見つけるため、ときどき 0 にする。
+                // 状態ごとに変わり、2 台では同じになる
+                let value = self.cpu.get(rd);
+                let noise = self.world.noise.0;
+                if shape.form == Vector::ToGeneral && mix(noise, value).is_multiple_of(4) {
+                    self.cpu.set(rd, 0);
+                }
             }
             Kind::ReadFlags => self.cpu.set(rd, u64::from(self.cpu.flags) << 28),
             Kind::ReadStatus => self.cpu.set(rd, self.cpu.status),
             Kind::WriteFlags => self.cpu.flags = (self.cpu.get(rd) >> 28) as u32 & 15,
             _ => return Err("計算でない".into()),
         }
-        let general = !matches!(inst.kind, Kind::Vector(_) | Kind::WriteFlags);
-        if general || self.cpu.vectors == vectors {
+        let written = Self::written(inst);
+        if let Some(rd) = written {
             self.origins[rd] = origin;
+        }
+        // 書いたのに印を残すと、照合していないページを見逃す
+        let mut changed = (0..32).filter(|reg| self.cpu.general[*reg] != general[*reg]);
+        if let Some(reg) = changed.find(|reg| Some(*reg) != written) {
+            return Err(format!("解釈器の誤り: 書かないはずの {reg} 番に書いた"));
         }
         self.check_kept(&vectors)
     }
