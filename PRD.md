@@ -64,7 +64,7 @@ PHP アプリケーションから、隔離された使い捨ての Linux VM を
 `unkernel.wasm` は Linux と BusyBox を含む GPL-2.0-only で、変換後のコードも同じ扱いになる。
 
 - **ワーカー**: GPL-2.0-only。配布時は対応ソースの提供が必要。Apache-2.0 のみの crate は GPL-2.0 と両立しないため使わない（MIT とのデュアルは可）。wasm2c 付属のランタイム (`wasm-rt*`、ヘッダーを含む) も Apache-2.0 のため組み込まず、メモリ、テーブル、trap の処理は Rust で自作する。
-- **`.so` と PHP パッケージ**: MIT を想定。プロセスを分けることで GPL 部分との境界が明確になる。
+- **`.so` と PHP パッケージ**: MIT。プロセスを分けることで GPL 部分との境界が明確になる。
 - **公開方針（決定）**: 最初は public リポジトリでソースだけを公開し、ビルド済みバイナリは配らない。カーネルはビルド時に取得し、リポジトリに含めない。バイナリを配る場合は、事前に専門家の確認を取る（生成された C に残る wasm2c のテンプレート部分の扱いを含む）。
 
 ## 3. 技術検証の結果 (2026-12-28)
@@ -192,7 +192,7 @@ wasm2c のメモリ検査を無効にするビルド設定は使わない。
 
 ### 境界の一覧
 
-攻撃側が動ける所ごとに、守る処理と、それを確かめる物をまとめる（#100）。外側の行は、内側の行が破られた前提で読む。上の 3 つの層、JIT のコード領域、`.so`、PHP の主な守る処理は、1 つずつ外してテストが落ちることを見た（落ちなかった物は「残る制約」に書く）。供給網、時間差の情報漏れ、変換器と検証器の中身は、この試験に含まない。場所の `worker/` は `crates/sandbox-worker/src/`、`ffi/` は `crates/sandbox-ffi/src/`、`jit/` は `crates/sandbox-jit/src/` を指す。ファジングは [fuzz/README.md](fuzz/README.md) の対象の名前で書く。Phase 4 の条件（対象ごとに 24 時間）を満たすまでは、途中の結果である。
+攻撃側が動ける所ごとに、守る処理と、それを確かめる物をまとめる（#100）。外側の行は、内側の行が破られた前提で読む。上の 3 つの層、JIT のコード領域、`.so`、PHP の主な守る処理は、1 つずつ外してテストが落ちることを見た（落ちなかった物は「残る制約」に書く）。供給網、時間差の情報漏れ、変換器と検証器の中身は、この試験に含まない。場所の `worker/` は `crates/sandbox-worker/src/`、`ffi/` は `crates/sandbox-ffi/src/`、`jit/` は `crates/sandbox-jit/src/` を指す。ファジングは [fuzz/README.md](fuzz/README.md) の対象の名前で書く。Phase 4 の条件（対象ごとに 24 時間）は x86_64 のホストで満たした（結果は §7「Phase 4」）。aarch64 の実機では短い実行だけで、第三者の監査は受けていない。
 
 | 境界 | 攻撃側が決められる入力 | 守る処理（場所） | 確かめるテスト・ファジング | 結果と残る制約 |
 | --- | --- | --- | --- | --- |
@@ -216,7 +216,7 @@ wasm2c のメモリ検査を無効にするビルド設定は使わない。
 | 資源: CPU と時間 | 終わらない計算、終わらない待ち | `.so` の期限と SIGKILL、ワーカー自身の期限、切断での終了。乗っ取りに備えて、`session_timeout_ms` + 60 秒でカーネルが SIGKILL を送るタイマーと、予備の `RLIMIT_CPU`。他のワーカーのタイマーを妨げないように、`RLIMIT_SIGPENDING` = 0（`ffi/worker.rs`、`worker/deadline.rs`、`isolation.rs`） | `tests/worker.rs` の `disconnection_ends_the_worker_in_every_state` と `the_session_deadline_ends_the_worker_in_every_state`、`isolation.rs` の `a_sleeping_worker_is_killed` と `limits_take_effect`、`seccomp.rs` の `queued_signals_do_not_block_other_workers`、`LimitTest.php` | 呼び出しの間と `close()` では、必ず止まる。呼び出しがない間と PHP が終わった後は、ワーカーが自分で終わる。**乗っ取られたワーカーは、切断と `idle_timeout_ms` を無視でき、`session_timeout_ms` を約 60 秒過ぎるまで残りうる。** その間は、CPU とメモリを上限まで使える。#100 で、乗っ取られたワーカーが、同じユーザーの他のワーカーの起動を失敗させられる欠陥を直した。同じユーザーの、ワーカー以外のプロセスがシグナルを溜めた場合は、今も `open` が `engine_error` になりうる。`session_timeout_ms` を、要るだけの長さにする |
 | 資源: 出力、プロセス、ディスク | 終わらない出力、fork、大きなファイル | `output_limit_bytes`、コンソールの末尾だけの保存、`pids.max` とタスクの数、`RLIMIT_NPROC`、`RLIMIT_FSIZE`、`RLIMIT_CORE`（`ffi/session.rs`、`worker/handle.rs`、`vm.rs`、`isolation.rs`） | `tests/abi.rs` の `endless_output_is_cut_off`、`tests/vm.rs`、`LimitTest.php`、`FpmTest.php` の `testNothingIsLeftOnTheDisk` | 破れなかった。ゲストの変更はゲストの RAM だけに残る。ゲストの root が `pids.max` を外せることは §5.3 |
 | 時間差の情報漏れ（Spectre、キャッシュ、時計） | ゲストの計算と、ナノ秒の時計 | JIT の、条件分岐と、無条件の分岐の直後の投機実行だけ（§5.4） | 検証器のテスト | **対象外。** 間接分岐の投機実行、別のプロセスや VM へのキャッシュの測定、SMT、電力などは防がない。ホストの CPU、カーネル、マイクロコードの対策に頼る。ワーカーのメモリに PHP の秘密を置かないことで、影響を減らす。秘密を扱う他のサービスと、同じ物理コアを分け合わない |
-| 供給網 | unkernel、wabt、crates、CI の Actions、イメージの配布元 | unkernel、wabt、基本イメージは SHA-256 で、crates は `Cargo.lock` で、Actions は commit で固定。CI の権限は読み取りだけで、秘密を使わない（`kernel/pins.toml`、`images/fetch.sh`、`.github/`） | カーネルの部品の照合は `kernel/test.sh`。`images/fetch.sh` の照合、`--locked`、Actions の固定には、自動のテストなし | 守る処理を外す試験はしていない。固定した版が安全なことは確かめていない。unkernel はビルド済みの wasm を使い、ソースとの一致は未確認（Phase 4 で起動まで確かめる）。検査用のイメージのうち、digest で固定した元のイメージは `ci/Dockerfile` とカーネルのビルドの物で、apt のパッケージは固定していない。脆弱性の自動の通知もない |
+| 供給網 | unkernel、wabt、crates、CI の Actions、イメージの配布元 | unkernel、wabt、基本イメージは SHA-256 で、crates は `Cargo.lock` で、Actions は commit で固定。CI の権限は読み取りだけで、秘密を使わない（`kernel/pins.toml`、`images/fetch.sh`、`.github/`） | カーネルの部品の照合は `kernel/test.sh`。`images/fetch.sh` の照合、`--locked`、Actions の固定には、自動のテストなし | 守る処理を外す試験はしていない。固定した版が安全なことは確かめていない。unkernel はビルド済みの wasm を使う。ソースからビルドした物も x86_64 で同じ検査に通り、配布版との違いは比べた範囲で説明が付いたが、initrd の中の 3 つの ELF とソースの一致は未確認（`unkernel/README.md`）。検査用のイメージのうち、digest で固定した元のイメージは `ci/Dockerfile` とカーネルのビルドの物で、apt のパッケージは固定していない。脆弱性の自動の通知もない |
 
 **組み合わせ**
 
@@ -735,7 +735,7 @@ bench/              Python 入りのイメージの確認と、速度の測定�
 - PHP 8.3 以上の各版、NTS / ZTS で結合テストが通る。FrankenPHP の worker モードで、複数スレッドから別々のセッションを同時に使える。
 - JIT の検証器、ホスト関数、フレーム解析のファジング（対象ごとに 24 時間でクラッシュ 0）、`.so` の AddressSanitizer / Valgrind 検査（`ci/memory.sh`。範囲、除いた物、受け入れる漏れは `ci/memory/README.md`）。
 - `catch_unwind` による panic 防御を、全ての公開関数でテストする。
-- x86_64 / aarch64 のビルド手順とライセンス文書の整備。ビルド済みバイナリの配布は、安定後に改めて判断する。
+- x86_64 / aarch64 のビルド手順とライセンス文書（`THIRD-PARTY.md`）の整備。手順は README の「始め方」に置き、`ci/readme.sh` が、何もない Ubuntu の中で書いてあるとおりに動かす（`heavy.yml` の `readme`、両方の CPU）。ビルド済みバイナリの配布は、安定後に改めて判断する。
 - unkernel をソースからビルドしたカーネルでも起動することを確認する。
 - `v0.1.0` のタグを付け、ソースを公開する。
 

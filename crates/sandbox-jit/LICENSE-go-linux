@@ -1,4 +1,4 @@
-src/ には、go-linux (https://github.com/goccy/go-linux) の JIT を移植していく。次はそのライセンス。
+src/ には、go-linux (https://github.com/goccy/go-linux) の JIT を移植した物がある (どのファイルかは、各ファイルのコメントにある)。次はそのライセンス。
 
 MIT License
 

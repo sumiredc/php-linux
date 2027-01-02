@@ -51,7 +51,7 @@ final class LoadingTest extends VmTestCase
     public function testReadmeExampleWorks(): void
     {
         $readme = (string) file_get_contents(ChildPhp::root() . '/README.md');
-        $example = preg_match('/^```php\n(.*?)^```$/ms', $readme, $m) === 1 ? $m[1] : self::fail('例がない');
+        $example = preg_match('/^```php\n<\?php\n(.*?)^```$/ms', $readme, $m) === 1 ? $m[1] : self::fail('例がない');
         [$status, $stdout] = ChildPhp::run($example);
         self::assertSame(0, $status, $stdout);
         self::assertStringStartsWith('Linux ', $stdout);

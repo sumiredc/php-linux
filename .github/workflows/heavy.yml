@@ -8,7 +8,7 @@ on:
       job:
         description: 動かす検査
         type: choice
-        options: [all, fuzz, php, frankenphp, endurance, memory]
+        options: [all, fuzz, php, frankenphp, endurance, memory, readme]
         default: all
   # 60 日間リポジトリに動きがないと、GitHub が止める
   schedule:
@@ -191,3 +191,18 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/kernel
       - run: ci/memory.sh
+
+  # README の「始め方」を、何もない Ubuntu の中で、書いてあるとおりに動かす。キャッシュは使わない
+  readme:
+    if: github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'readme'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/readme.sh
