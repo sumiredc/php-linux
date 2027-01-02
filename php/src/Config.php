@@ -18,7 +18,8 @@ final readonly class Config
      *     1 から 86400000
      * @param int $ioTimeoutMs `writeFile()` と `readFile()` 1 回の期限。1 から 86400000
      * @param bool $jit ゲストの計算に JIT を使う。結果は変わらない。繰り返しの多い計算は数倍以上速くなるが、起動が
-     *     遅くなり、メモリも多く使うため、短い処理を 1 回だけ動かすなら、使わない方が速い
+     *     遅くなり、メモリも多く使うため、短い処理を 1 回だけ動かすなら、使わない方が速い。
+     *     実行できるメモリを確保できない環境では、`Sandbox::open()` が失敗する
      */
     public function __construct(
         public ?string $image = null,
