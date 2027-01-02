@@ -4,7 +4,7 @@
 
 ## ソースに入っている物
 
-リポジトリのソースを配るときは、次の表示と `LICENSE-MIT`、`LICENSE-GPL-2.0` を残せばよい。
+リポジトリのソースを配るときは、次の表示と `LICENSE-MIT`、`LICENSE-GPL-2.0` を残す。
 
 | 移植元 | 使っている所 | ライセンスと表示 |
 | --- | --- | --- |
@@ -12,7 +12,7 @@
 | 同上 | `crates/sandbox-worker/` の一部のソースとテスト。場所は表示の始めにある | MIT。[`LICENSE-go-linux`](crates/sandbox-worker/LICENSE-go-linux) |
 | [unkernel](https://github.com/pithings/unkernel) の JavaScript の部分 | `crates/sandbox-worker/src/worker/files.rs` | MIT。[`LICENSE-unkernel-js`](crates/sandbox-worker/LICENSE-unkernel-js) |
 
-unkernel のカーネル、wasm2c のランタイム、イメージ、crate のソースは入っていない。
+unkernel のカーネル、wasm2c のランタイム、イメージ、crate のソースは入っていない。`crates/sandbox-jit/src/contract.rs` は、カーネルとつなぐための定数と構造体の位置を、unkernel の `kw_emu.h` に合わせている。
 
 ## ビルドで取得する物
 
